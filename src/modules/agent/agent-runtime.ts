@@ -192,7 +192,7 @@ const REPEATED_CLOSING_EVENT = "cierre repetido descartado: el cliente escribió
  * Nunca deben llegar al cliente.
  */
 const INTERNAL_NOTE_RE =
-  /(respuesta vac[ií]a|mi respuesta anterior|respuesta anterior (tuvo|ten[ií]a|fue)|el cliente (solo |s[oó]lo )?(envi[oó]|escribi[oó]|mand[oó])|nota interna|texto (final )?vac[ií]o|dej(o|ar[eé]|é) (el |mi )?(texto|mensaje|respuesta)( final)? (vac[ií]|en blanco)|el sistema ya (se )?le (respond|ped|pid|envi|avis|mand)|ya (le (respond[ií]|ped[ií]|envi[eé]|avis[eé]|mand[eé])|se le (respondi[oó]|pidi[oó]|envi[oó]|avis[oó]|mand[oó])) (el [a-záéíóú ]{0,25})?al cliente|no hay nada nuevo que|lo [uú]ltimo que me dijiste fue|\(sin respuesta\)|\bSIN_RESPUESTA\b.+|.+\bSIN_RESPUESTA\b)/i;
+  /(respuesta vac[ií]a|mi respuesta anterior|respuesta anterior (tuvo|ten[ií]a|fue)|el cliente (solo |s[oó]lo )?(envi[oó]|escribi[oó]|mand[oó])|nota interna|texto (final )?vac[ií]o|dej(o|ar[eé]|é) (el |mi )?(texto|mensaje|respuesta)( final)? (vac[ií]|en blanco)|el sistema ya (se )?le (respond|ped|pid|envi|avis|mand)|ya (le (respond[ií]|ped[ií]|envi[eé]|avis[eé]|mand[eé])|se le (respondi[oó]|pidi[oó]|envi[oó]|avis[oó]|mand[oó])) (el [a-záéíóú ]{0,25})?al cliente|no hay nada nuevo que|lo [uú]ltimo que me dijiste fue|pausa (ya )?(programada|activa)|(dejo|dejar[eé]|dej[eé]|mantengo|queda|qued[oó]) el seguimiento (para|pospuesto|programado|en pausa|pausado)|seguimiento (est[aá] |qued[oó] |queda )?(pospuesto|pausado)|el seguimiento (ya )?(est[aá]|qued[oó]|queda) programado|\(sin respuesta\)|\bSIN_RESPUESTA\b.+|.+\bSIN_RESPUESTA\b)/i;
 export function isInternalNote(text: string | null | undefined): boolean {
   const t = (text ?? "").trim();
   if (!t) return false;
@@ -700,6 +700,7 @@ export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Pr
     if (final && isInternalNote(final)) {
       if (!internalNoteRetried) {
         internalNoteRetried = true;
+        (ctx.guardEvents ??= []).push(`comentario interno en el texto: no se envió y se le pidió al modelo reescribir («${final.slice(0, 160)}»)`);
         console.warn(`[agent] nota interna del modelo (reintento) convo=${ctx.conversationId}: ${final.slice(0, 160)}`);
         messages.push({ role: "user", content: INTERNAL_NOTE_RETRY });
         continue;

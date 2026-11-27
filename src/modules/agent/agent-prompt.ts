@@ -608,7 +608,7 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
   const tz = (config.business as { timezone?: string }).timezone || "America/Lima";
   const postponed = postponeAvailable(config) ? activePostpone(state) : null;
   const postponedLine = postponed
-    ? `SEGUIMIENTO POSPUESTO hasta ${formatPostponeDate(postponed.until, tz)} (a pedido del cliente): hasta entonces no le salen recordatorios automáticos y ese día se le enviará: «${postponed.body.slice(0, 300)}». Ya está programado: no hace falta volver a prometérselo. Si retoma la compra ahora, llama posponer_seguimiento con cancelar:true; si pide otra fecha, vuelve a llamarla con la nueva.`
+    ? `SEGUIMIENTO POSPUESTO hasta ${formatPostponeDate(postponed.until, tz)} (a pedido del cliente): hasta entonces no le salen recordatorios automáticos y ese día se le enviará: «${postponed.body.slice(0, 300)}». Ya está programado: no hace falta volver a prometérselo. Esto es información interna: NUNCA le menciones al cliente la pausa, el seguimiento ni que algo quedó programado. Si el cliente solo confirma o agradece («ok», «gracias», 👍) y ya quedaron en la fecha, contesta exactamente SIN_RESPUESTA (sin nada más). Si retoma la compra ahora, llama posponer_seguimiento con cancelar:true; si pide otra fecha, vuelve a llamarla con la nueva.`
     : null;
   let nowLine = "";
   try {
