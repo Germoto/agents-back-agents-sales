@@ -516,6 +516,11 @@ async function runAgentHttpAction(ctx: TurnContext, action: AgentHttpAction, arg
 
   try {
     let { result } = await run();
+    // Tope de llamadas de la acción: no es un error del sistema externo ni aplican las reglas de error.
+    if (!result.ok && result.status === "BLOCKED" && /^Límite de llamadas/.test(result.error ?? "")) {
+      (ctx.guardEvents ??= []).push(`acción externa «${action.name}» bloqueada: ${result.error}`);
+      return JSON.stringify({ ok: false, error: result.error, nota: "Esta gestión ya se intentó demasiadas veces. NO la vuelvas a llamar en esta conversación. Dile al cliente, sin tecnicismos, que por ahora no puedes completarla y ofrécele otra vía." });
+    }
     if (!result.ok) {
       // Reglas del dueño para este error. La primera que aplica manda.
       let rule = matchErrorRule(action.errorMap ?? [], result.httpStatus, result.json);

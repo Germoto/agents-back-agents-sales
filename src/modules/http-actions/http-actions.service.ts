@@ -32,14 +32,25 @@ const connectionSelect = {
   headers: true,
   timeoutMs: true,
   agentInstructions: true,
+  testBaseUrl: true,
+  testAuthSecret: true,
+  useTest: true,
   createdAt: true,
   updatedAt: true,
   _count: { select: { actions: true } },
 } satisfies Prisma.HttpConnectionSelect;
 
 function serializeConnection(row: Prisma.HttpConnectionGetPayload<{ select: typeof connectionSelect }>) {
-  const { authSecret, _count, ...rest } = row;
-  return { ...rest, authSecretSet: !!authSecret, authSecretMasked: maskSecret(authSecret), actionsCount: _count.actions };
+  // Las credenciales (principal y de prueba) nunca salen: solo si existen y sus últimos 4.
+  const { authSecret, testAuthSecret, _count, ...rest } = row;
+  return {
+    ...rest,
+    authSecretSet: !!authSecret,
+    authSecretMasked: maskSecret(authSecret),
+    testSecretSet: !!testAuthSecret,
+    testSecretMasked: maskSecret(testAuthSecret),
+    actionsCount: _count.actions,
+  };
 }
 
 export async function listConnections(companyId: string) {
@@ -47,12 +58,16 @@ export async function listConnections(companyId: string) {
   return rows.map(serializeConnection);
 }
 
+/** Límites con los que nace una acción nueva disponible para el agente. */
+export const DEFAULT_MAX_PER_MINUTE = 30;
+export const DEFAULT_MAX_PER_CUSTOMER_DAY = 30;
+
 /** Copia de una conexión para el historial: nunca lleva la credencial, solo si existe. */
 async function connectionSnapshot(id: string): Promise<Record<string, unknown> | null> {
   const row = await prisma.httpConnection.findUnique({ where: { id } });
   if (!row) return null;
-  const { authSecret, ...rest } = row;
-  return { ...rest, authSecretSet: Boolean(authSecret) };
+  const { authSecret, testAuthSecret, ...rest } = row;
+  return { ...rest, authSecretSet: Boolean(authSecret), testSecretSet: Boolean(testAuthSecret) };
 }
 
 async function actionSnapshot(id: string): Promise<Record<string, unknown> | null> {
@@ -71,6 +86,9 @@ export async function createConnection(companyId: string, dto: CreateConnectionD
       headers: dto.headers ?? {},
       timeoutMs: dto.timeoutMs ?? 15000,
       agentInstructions: dto.agentInstructions?.trim() || null,
+      testBaseUrl: dto.testBaseUrl?.trim() || null,
+      testAuthSecret: dto.testAuthSecret?.trim() ? encryptCredential(dto.testAuthSecret.trim()) : null,
+      useTest: Boolean(dto.useTest && dto.testBaseUrl?.trim()),
     },
     select: connectionSelect,
   });
@@ -92,6 +110,11 @@ export async function updateConnection(companyId: string, id: string, dto: Updat
   if (dto.headers !== undefined) data.headers = dto.headers ?? {};
   if (dto.timeoutMs !== undefined) data.timeoutMs = dto.timeoutMs;
   if (dto.agentInstructions !== undefined) data.agentInstructions = dto.agentInstructions?.trim() || null;
+  if (dto.testBaseUrl !== undefined) data.testBaseUrl = dto.testBaseUrl?.trim() || null;
+  if (dto.useTest !== undefined) data.useTest = dto.useTest;
+  // Credencial de prueba: mismas reglas que la principal (undefined / "" = no tocar; null = borrar).
+  if (dto.testAuthSecret === null) data.testAuthSecret = null;
+  else if (typeof dto.testAuthSecret === "string" && dto.testAuthSecret.trim()) data.testAuthSecret = encryptCredential(dto.testAuthSecret.trim());
   // Secreto: undefined / "" = no tocar; null = borrar; texto = reemplazar (cifrado).
   if (dto.authSecret === null) data.authSecret = null;
   else if (typeof dto.authSecret === "string" && dto.authSecret.trim()) data.authSecret = encryptCredential(dto.authSecret.trim());
@@ -106,7 +129,10 @@ export async function updateConnection(companyId: string, id: string, dto: Updat
       change: opts.change ?? "UPDATE",
       snapshot: snap,
       // La credencial no se guarda: solo queda anotado que se cambió.
-      extraChanged: data.authSecret !== undefined && before?.authSecretSet === snap.authSecretSet ? ["credencial"] : [],
+      extraChanged: [
+        ...(data.authSecret !== undefined && before?.authSecretSet === snap.authSecretSet ? ["credencial"] : []),
+        ...(data.testAuthSecret !== undefined && before?.testSecretSet === snap.testSecretSet ? ["credencial de prueba"] : []),
+      ],
     });
   }
   return serializeConnection(row);
@@ -160,6 +186,9 @@ const actionSelect = {
   errorMap: true,
   saveVars: true,
   requireConfirmation: true,
+  maxPerMinute: true,
+  maxPerCustomerDay: true,
+  consecutiveFailures: true,
   lastRunAt: true,
   lastRunOk: true,
   lastResponseKeys: true,
@@ -245,6 +274,10 @@ export async function createAction(companyId: string, dto: CreateActionDto, opts
       errorMap: (dto.errorMap ?? []) as Prisma.InputJsonValue,
       saveVars: (dto.saveVars ?? []) as Prisma.InputJsonValue,
       requireConfirmation: dto.requireConfirmation ?? false,
+      // Una acción nueva para el agente nace con un límite prudente (un bucle no golpea
+      // la API externa); null explícito = sin límite. Las que ya existían no cambian.
+      maxPerMinute: dto.maxPerMinute !== undefined ? dto.maxPerMinute : dto.agentEnabled ? DEFAULT_MAX_PER_MINUTE : null,
+      maxPerCustomerDay: dto.maxPerCustomerDay !== undefined ? dto.maxPerCustomerDay : dto.agentEnabled ? DEFAULT_MAX_PER_CUSTOMER_DAY : null,
     },
     select: actionSelect,
   });
@@ -298,6 +331,8 @@ export async function updateAction(companyId: string, id: string, dto: UpdateAct
   if (dto.errorMap !== undefined) data.errorMap = (dto.errorMap ?? []) as Prisma.InputJsonValue;
   if (dto.saveVars !== undefined) data.saveVars = (dto.saveVars ?? []) as Prisma.InputJsonValue;
   if (dto.requireConfirmation !== undefined) data.requireConfirmation = dto.requireConfirmation;
+  if (dto.maxPerMinute !== undefined) data.maxPerMinute = dto.maxPerMinute ?? null;
+  if (dto.maxPerCustomerDay !== undefined) data.maxPerCustomerDay = dto.maxPerCustomerDay ?? null;
   const row = await prisma.httpAction.update({ where: { id }, data, select: actionSelect });
   const snap = await actionSnapshot(id);
   if (snap) await recordRevision({ companyId, entityType: "HTTP_ACTION", entityId: id, entityName: row.name, change: opts.change ?? "UPDATE", snapshot: snap });
@@ -358,7 +393,13 @@ export async function restoreRevision(companyId: string, revisionId: string) {
 export async function loadRunnableAction(companyId: string, actionId: string) {
   const row = await prisma.httpAction.findFirst({ where: { id: actionId, companyId }, include: { connection: true } });
   if (!row) return null;
-  return { row, request: toRunnableRequest(row), connection: toRunnableConnection(row.connection), auto: (vars: FlatVars) => autoIdempotencyFor(row, vars) };
+  return {
+    row,
+    request: toRunnableRequest(row),
+    connection: toRunnableConnection(row.connection),
+    auto: (vars: FlatVars) => autoIdempotencyFor(row, vars),
+    limits: { perMinute: row.maxPerMinute, perCustomerDay: row.maxPerCustomerDay },
+  };
 }
 
 /**
@@ -510,6 +551,7 @@ export async function executeAction(input: ExecuteActionInput) {
     refs: input.refs,
     idempotencyKey: input.idempotencyKey ?? null,
     autoIdempotency: loaded.auto(input.vars),
+    limits: loaded.limits,
   });
   return { action: loaded.row, result };
 }
@@ -543,11 +585,50 @@ export async function testInline(companyId: string, request: HttpRequestDto, ove
 // Historial
 // ---------------------------------------------------------------------------
 
-export async function listRuns(companyId: string, opts: { actionId?: string; page: number; limit: number }) {
+export interface ListRunsOptions {
+  actionId?: string;
+  customerId?: string;
+  /** Teléfono (o parte) del cliente. */
+  phone?: string;
+  /** Estado exacto, o FALLIDAS = todo lo que no fue OK. */
+  status?: "OK" | "ERROR" | "TIMEOUT" | "BLOCKED" | "FALLIDAS";
+  source?: string;
+  from?: string;
+  to?: string;
+  environment?: "prod" | "test";
+  page: number;
+  limit: number;
+}
+
+const validDate = (v?: string): Date | null => {
+  if (!v) return null;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d;
+};
+
+export async function listRuns(companyId: string, opts: ListRunsOptions) {
   const take = Math.min(Math.max(opts.limit, 1), 100);
   const skip = Math.max(opts.page - 1, 0) * take;
+  const from = validDate(opts.from);
+  const to = validDate(opts.to);
+  // Filtro por teléfono: se resuelve a clientes del negocio (el registro guarda el id).
+  let customerIds: string[] | null = null;
+  const digits = (opts.phone ?? "").replace(/\D/g, "");
+  if (digits.length >= 4) {
+    const found = await prisma.customer.findMany({ where: { companyId, phone: { contains: digits } }, select: { id: true }, take: 50 });
+    customerIds = found.map((c) => c.id);
+  }
+  const where: Prisma.HttpActionRunWhereInput = {
+    companyId,
+    ...(opts.actionId ? { actionId: opts.actionId } : {}),
+    ...(opts.customerId ? { customerId: opts.customerId } : customerIds ? { customerId: { in: customerIds } } : {}),
+    ...(opts.status === "FALLIDAS" ? { status: { not: "OK" } } : opts.status ? { status: opts.status } : {}),
+    ...(opts.source ? { source: opts.source } : {}),
+    ...(opts.environment ? { isTest: opts.environment === "test" } : {}),
+    ...(from || to ? { createdAt: { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) } } : {}),
+  };
   const rows = await prisma.httpActionRun.findMany({
-    where: { companyId, ...(opts.actionId ? { actionId: opts.actionId } : {}) },
+    where,
     orderBy: { createdAt: "desc" },
     skip,
     take: take + 1,
@@ -565,14 +646,28 @@ export async function listRuns(companyId: string, opts: { actionId?: string; pag
       request: true,
       response: true,
       error: true,
+      isTest: true,
       idempotencyKey: true,
       createdAt: true,
       action: { select: { name: true } },
     },
   });
   const hasMore = rows.length > take;
+  const page = hasMore ? rows.slice(0, take) : rows;
+  // Nombre y teléfono del cliente de cada ejecución (para leer el registro sin ids).
+  const ids = [...new Set(page.map((r) => r.customerId).filter((x): x is string => !!x))];
+  const customers = ids.length ? await prisma.customer.findMany({ where: { companyId, id: { in: ids } }, select: { id: true, name: true, phone: true } }) : [];
+  const byId = new Map(customers.map((c) => [c.id, c]));
   // `bloqueado`: la ejecución aún sostiene una llave de idempotencia (una vez por cliente / por venta).
-  const items = (hasMore ? rows.slice(0, take) : rows).map(({ idempotencyKey, ...r }) => ({ ...r, actionName: r.action?.name ?? null, action: undefined, bloqueado: Boolean(idempotencyKey), bloqueoTipo: idempotencyKey ? idempotencyKey.split(":")[0] : null }));
+  const items = page.map(({ idempotencyKey, ...r }) => ({
+    ...r,
+    actionName: r.action?.name ?? null,
+    action: undefined,
+    customerName: r.customerId ? byId.get(r.customerId)?.name ?? null : null,
+    customerPhone: r.customerId ? byId.get(r.customerId)?.phone ?? null : null,
+    bloqueado: Boolean(idempotencyKey),
+    bloqueoTipo: idempotencyKey ? idempotencyKey.split(":")[0] : null,
+  }));
   return { items, hasMore };
 }
 

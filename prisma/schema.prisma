@@ -231,6 +231,7 @@ model Company {
   httpActions          HttpAction[]
   httpActionRuns       HttpActionRun[]
   integrationRevisions IntegrationRevision[]
+  httpAlertConfig      HttpAlertConfig?
 }
 
 // Config singleton a nivel plataforma (no por tenant). Hoy guarda los rubros
@@ -2253,6 +2254,11 @@ model HttpConnection {
   // Instrucciones para el agente IA sobre esta integración (cómo y cuándo usar sus
   // acciones). Entran al prompt solo si la conexión tiene alguna acción activa para el agente.
   agentInstructions String?
+  // Entorno de prueba: otra dirección y otra credencial (cifrada, write-only). Con
+  // `useTest` encendido TODAS las acciones de la conexión van al entorno de prueba.
+  testBaseUrl       String?
+  testAuthSecret    String?
+  useTest           Boolean      @default(false)
   createdAt  DateTime     @default(now())
   updatedAt  DateTime     @updatedAt
   company    Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
@@ -2303,6 +2309,11 @@ model HttpAction {
   saveVars            Json    @default("[]")
   // El agente debe pedir confirmación al cliente antes de ejecutar (p. ej. cancelar).
   requireConfirmation Boolean @default(false)
+  // --- Límites de llamadas (null = sin límite) y estado de fallos para las alertas ---
+  maxPerMinute        Int?
+  maxPerCustomerDay   Int?
+  consecutiveFailures Int       @default(0)
+  alertedAt           DateTime?
   lastRunAt        DateTime?
   lastRunOk        Boolean?
   // Claves aplanadas de la última prueba (autocompletado de {{api.…}} en el panel).
@@ -2338,6 +2349,8 @@ model HttpActionRun {
   // {status, contentType, body (recortado), vars}
   response       Json?
   error          String?
+  // true = se ejecutó contra el entorno de prueba de la conexión.
+  isTest         Boolean     @default(false)
   createdAt      DateTime    @default(now())
   company        Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
   action         HttpAction? @relation(fields: [actionId], references: [id], onDelete: SetNull)
@@ -2345,6 +2358,18 @@ model HttpActionRun {
   @@index([companyId, createdAt])
   @@index([actionId, createdAt])
   @@index([actionId, customerId])
+}
+
+// Alertas al dueño cuando una Acción HTTP falla (una fila por negocio; apagadas por defecto).
+model HttpAlertConfig {
+  companyId     String   @id @db.Uuid
+  enabled       Boolean  @default(false)
+  // Fallos seguidos de una misma acción que disparan el aviso (401/403 avisan al primero).
+  failThreshold Int      @default(3)
+  // Número extra que también recibe el aviso (además del número de avisos del dueño).
+  extraPhone    String?
+  updatedAt     DateTime @updatedAt
+  company       Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
 }
 
 // Historial de cambios de las integraciones (acciones, conexiones, webhooks): cada

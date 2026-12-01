@@ -16,7 +16,7 @@ export type RevisionChange = "CREATE" | "UPDATE" | "DELETE" | "RESTORE";
 const KEEP_PER_ENTITY = 30;
 
 /** Campos que no son configuración: no cuentan como cambio ni se restauran. */
-const VOLATILE = new Set(["id", "companyId", "createdAt", "updatedAt", "lastRunAt", "lastRunOk", "lastResponseKeys", "toolName", "connection", "actionsCount", "authSecretMasked"]);
+const VOLATILE = new Set(["id", "companyId", "createdAt", "updatedAt", "lastRunAt", "lastRunOk", "lastResponseKeys", "toolName", "connection", "actionsCount", "authSecretMasked", "testSecretMasked", "consecutiveFailures", "alertedAt"]);
 
 type Snapshot = Record<string, unknown>;
 
@@ -24,7 +24,7 @@ type Snapshot = Record<string, unknown>;
 export function cleanSnapshot(row: Record<string, unknown>): Snapshot {
   const out: Snapshot = {};
   for (const [k, v] of Object.entries(row)) {
-    if (VOLATILE.has(k) || k === "authSecret") continue;
+    if (VOLATILE.has(k) || k === "authSecret" || k === "testAuthSecret") continue;
     out[k] = v instanceof Date ? v.toISOString() : v;
   }
   return JSON.parse(JSON.stringify(out)) as Snapshot;

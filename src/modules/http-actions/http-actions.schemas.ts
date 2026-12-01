@@ -24,6 +24,18 @@ const headersMapSchema = z.record(z.string().trim().min(1).max(100), z.string().
   message: "Máximo 20 cabeceras",
 });
 
+/** Dirección del entorno de prueba (vacío o null = no hay). */
+const testBaseUrlSchema = z
+  .string()
+  .trim()
+  .max(500)
+  .refine((v) => v === "" || /^https:\/\/[^\s]+$/i.test(v), "La URL de prueba debe empezar con https://")
+  .optional()
+  .nullable();
+
+/** Límite de llamadas (null = sin límite). */
+const limitSchema = (max: number) => z.coerce.number().int().min(1).max(max).optional().nullable();
+
 /** Instrucciones de la integración para el agente (por conexión). */
 const agentInstructionsSchema = z.string().trim().max(1500, "Máximo 1500 caracteres").optional().nullable();
 
@@ -41,6 +53,10 @@ export const createConnectionSchema = z.object({
   headers: headersMapSchema.optional().default({}),
   timeoutMs: z.coerce.number().int().min(1000).max(30000).optional().default(15000),
   agentInstructions: agentInstructionsSchema,
+  testBaseUrl: testBaseUrlSchema,
+  /** Credencial de prueba en claro: se cifra al guardar ("" = no cambiar, null = borrar). */
+  testAuthSecret: z.string().max(4000).optional().nullable(),
+  useTest: z.boolean().optional(),
 });
 export type CreateConnectionDto = z.infer<typeof createConnectionSchema>;
 
@@ -59,6 +75,9 @@ export const updateConnectionSchema = z.object({
   headers: headersMapSchema.optional(),
   timeoutMs: z.coerce.number().int().min(1000).max(30000).optional(),
   agentInstructions: agentInstructionsSchema,
+  testBaseUrl: testBaseUrlSchema,
+  testAuthSecret: z.string().max(4000).optional().nullable(),
+  useTest: z.boolean().optional(),
 });
 export type UpdateConnectionDto = z.infer<typeof updateConnectionSchema>;
 
@@ -114,6 +133,8 @@ export const createActionSchema = httpRequestSchema.extend({
   errorMap: errorMapSchema.optional().default([]),
   saveVars: saveVarsSchema.optional().default([]),
   requireConfirmation: z.boolean().optional().default(false),
+  maxPerMinute: limitSchema(600),
+  maxPerCustomerDay: limitSchema(500),
 });
 export type CreateActionDto = z.infer<typeof createActionSchema>;
 
@@ -143,6 +164,8 @@ export const updateActionSchema = z.object({
   errorMap: errorMapSchema.optional(),
   saveVars: saveVarsSchema.optional(),
   requireConfirmation: z.boolean().optional(),
+  maxPerMinute: limitSchema(600),
+  maxPerCustomerDay: limitSchema(500),
 });
 export type UpdateActionDto = z.infer<typeof updateActionSchema>;
 
@@ -163,8 +186,22 @@ export const testInlineSchema = z.object({
   vars: z.record(z.string(), z.string().max(4000)).optional().default({}),
 });
 
+export const alertConfigSchema = z.object({
+  enabled: z.boolean().optional(),
+  failThreshold: z.coerce.number().int().min(1).max(20).optional(),
+  extraPhone: z.string().trim().max(20).optional().nullable(),
+});
+
 export const listRunsQuerySchema = z.object({
   actionId: z.string().uuid().optional(),
+  customerId: z.string().uuid().optional(),
+  /** Teléfono (o parte) del cliente. */
+  phone: z.string().trim().max(20).optional(),
+  status: z.enum(["OK", "ERROR", "TIMEOUT", "BLOCKED", "FALLIDAS"]).optional(),
+  source: z.enum(["TEST", "FLOW", "DELIVERY", "AGENT", "EVENT", "COPILOT"]).optional(),
+  from: z.string().trim().max(40).optional(),
+  to: z.string().trim().max(40).optional(),
+  environment: z.enum(["prod", "test"]).optional(),
   page: z.coerce.number().int().min(1).optional().default(1),
   limit: z.coerce.number().int().min(1).max(100).optional().default(20),
 });

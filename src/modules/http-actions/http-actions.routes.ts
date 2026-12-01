@@ -5,11 +5,13 @@ import { requireAuth } from "../../middlewares/auth.middleware";
 import { requireRole } from "../../middlewares/role.middleware";
 import { runAsActor } from "../../lib/actor-context";
 import { listRevisions, type RevisionEntity } from "./integration-revisions.service";
+import { getAlertConfig, setAlertConfig } from "./http-alerts.service";
 import {
   createActionSchema,
   createConnectionSchema,
   idParamsSchema,
   listRunsQuerySchema,
+  alertConfigSchema,
   listRevisionsQuerySchema,
   testInlineSchema,
   testVarsSchema,
@@ -27,6 +29,7 @@ import {
   listRuns,
   releaseRun,
   restoreRevision,
+  type ListRunsOptions,
   testAction,
   testInline,
   updateAction,
@@ -124,8 +127,8 @@ router.get(
   "/runs",
   validate({ query: listRunsQuerySchema }),
   asyncHandler(async (req: Request, res: Response) => {
-    const q = req.query as unknown as { actionId?: string; page: number; limit: number };
-    const { items, hasMore } = await listRuns(req.user!.companyId, { actionId: q.actionId, page: q.page, limit: q.limit });
+    const q = req.query as unknown as ListRunsOptions;
+    const { items, hasMore } = await listRuns(req.user!.companyId, q);
     res.json({ success: true, data: items, hasMore });
   }),
 );
@@ -136,6 +139,21 @@ router.post(
   validate({ params: idParamsSchema }),
   asyncHandler(async (req: Request, res: Response) => {
     res.json({ success: true, data: await releaseRun(req.user!.companyId, String(req.params.id)) });
+  }),
+);
+
+// --- Alertas al dueño por fallos ---
+router.get(
+  "/alerts",
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await getAlertConfig(req.user!.companyId) });
+  }),
+);
+router.put(
+  "/alerts",
+  validate({ body: alertConfigSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await setAlertConfig(req.user!.companyId, req.body) });
   }),
 );
 

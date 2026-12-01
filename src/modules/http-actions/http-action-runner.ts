@@ -15,6 +15,7 @@ import { decryptCredential } from "../../lib/credentials-crypto";
 import { flattenJson, renderVars, type FlatVars } from "../../lib/http-template";
 import { safeFetch, SafeFetchTimeout } from "../../lib/safe-fetch";
 import { AppError } from "../../lib/app-error";
+import { trackRunForAlerts } from "./http-alerts.service";
 
 export type HttpRunSource = "TEST" | "FLOW" | "DELIVERY" | "AGENT";
 
@@ -42,6 +43,8 @@ export interface RunnableConnection {
   authSecret?: string | null;
   headers: Record<string, string>;
   timeoutMs: number;
+  /** true = es el entorno de prueba de la conexión (se marca en el registro). */
+  isTest?: boolean;
 }
 
 export interface HttpRunResult {
@@ -109,8 +112,25 @@ export function toRunnableConnection(row: {
   authSecret?: string | null;
   headers: unknown;
   timeoutMs: number;
-} | null | undefined): RunnableConnection | null {
+  testBaseUrl?: string | null;
+  testAuthSecret?: string | null;
+  useTest?: boolean | null;
+} | null | undefined, opts: { forceTest?: boolean } = {}): RunnableConnection | null {
   if (!row) return null;
+  // Entorno de prueba: otra dirección y otra credencial. Solo aplica si tiene dirección
+  // de prueba; la credencial de prueba, si no se puso, es la misma de producción.
+  const test = Boolean((opts.forceTest || row.useTest) && row.testBaseUrl?.trim());
+  if (test) {
+    return {
+      baseUrl: row.testBaseUrl!.trim(),
+      authType: (["NONE", "BEARER", "HEADER", "QUERY", "BASIC"].includes(row.authType) ? row.authType : "NONE") as RunnableConnection["authType"],
+      authName: row.authName ?? null,
+      authSecret: row.testAuthSecret ?? row.authSecret ?? null,
+      headers: asHeadersMap(row.headers),
+      timeoutMs: row.timeoutMs,
+      isTest: true,
+    };
+  }
   return {
     baseUrl: row.baseUrl,
     authType: (["NONE", "BEARER", "HEADER", "QUERY", "BASIC"].includes(row.authType) ? row.authType : "NONE") as RunnableConnection["authType"],
@@ -293,6 +313,29 @@ export interface RunHttpActionOptions {
   idempotencyKey?: string | null;
   /** Llave de idempotencia automática hacia la API externa (cabecera). Ver `autoIdempotencyValue`. */
   autoIdempotency?: { header: string; seed: string } | null;
+  /** Límites de llamadas de la acción (null = sin límite). No aplican a las pruebas. */
+  limits?: { perMinute?: number | null; perCustomerDay?: number | null } | null;
+}
+
+/**
+ * ¿La acción ya llegó a su límite de llamadas? Cuenta las ejecuciones reales (las
+ * bloqueadas no cuentan) del último minuto y, por cliente, de las últimas 24 horas.
+ * Protege al sistema externo de un bucle del agente. Devuelve el motivo o null.
+ */
+async function limitReached(opts: RunHttpActionOptions): Promise<string | null> {
+  const lim = opts.limits;
+  if (!lim || !opts.actionId || opts.source === "TEST") return null;
+  const now = Date.now();
+  if (lim.perMinute && lim.perMinute > 0) {
+    const n = await prisma.httpActionRun.count({ where: { actionId: opts.actionId, status: { not: "BLOCKED" }, createdAt: { gte: new Date(now - 60_000) } } });
+    if (n >= lim.perMinute) return `Límite de llamadas alcanzado: ${lim.perMinute} por minuto`;
+  }
+  const customerId = opts.refs?.customerId;
+  if (lim.perCustomerDay && lim.perCustomerDay > 0 && customerId) {
+    const n = await prisma.httpActionRun.count({ where: { actionId: opts.actionId, customerId, status: { not: "BLOCKED" }, createdAt: { gte: new Date(now - 24 * 60 * 60_000) } } });
+    if (n >= lim.perCustomerDay) return `Límite de llamadas alcanzado: ${lim.perCustomerDay} por cliente al día`;
+  }
+  return null;
 }
 
 /** Métodos que escriben: solo en ellos se manda la llave de idempotencia. */
@@ -344,7 +387,14 @@ export async function runHttpAction(opts: RunHttpActionOptions): Promise<HttpRun
   const started = Date.now();
   let built: ReturnType<typeof buildHttpRequest> | null = null;
   let result: HttpRunResult;
+  // Bloqueada por límite: no se llama a la API ni cuenta como fallo de la integración.
+  let limited = false;
   try {
+    const limitMsg = await limitReached(opts).catch(() => null);
+    if (limitMsg) {
+      limited = true;
+      throw new AppError(limitMsg, 422);
+    }
     built = buildHttpRequest(request, connection, vars);
     applyAutoIdempotency(built, request.method, opts.autoIdempotency);
     const res = await safeFetch(built.url, {
@@ -411,6 +461,7 @@ export async function runHttpAction(opts: RunHttpActionOptions): Promise<HttpRun
           ? ({ status: result.httpStatus, body: maskValue(result.body, built?.secret ?? null), vars: result.vars } as Prisma.InputJsonValue)
           : Prisma.JsonNull,
         error: result.error,
+        isTest: Boolean(connection?.isTest),
       },
       select: { id: true },
     });
@@ -429,6 +480,10 @@ export async function runHttpAction(opts: RunHttpActionOptions): Promise<HttpRun
     }
   } catch (err) {
     console.warn("[http-actions] no se pudo registrar la ejecución:", err instanceof Error ? err.message : err);
+  }
+  // Alertas al dueño: solo ejecuciones reales (ni pruebas, ni entorno de prueba, ni bloqueos por límite o por seguridad).
+  if (opts.actionId && opts.source !== "TEST" && !connection?.isTest && !limited && result.status !== "BLOCKED") {
+    await trackRunForAlerts({ companyId: opts.companyId, actionId: opts.actionId, ok: result.ok, httpStatus: result.httpStatus, error: result.error });
   }
   return result;
 }

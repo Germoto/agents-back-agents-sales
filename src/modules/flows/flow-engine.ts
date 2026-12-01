@@ -1305,10 +1305,10 @@ async function runChain(flow: LoadedFlow, entryNodeId: string, io: FlowIO): Prom
               ...(await contextVars({ companyId: io.companyId, conversationId: io.conversationId, customerId: io.customerId, timezone: io.timezone })),
               ...(fs.variables ?? {}),
             };
-            let runnable: { actionId: string | null; request: ReturnType<typeof toRunnableRequest>; connection: ReturnType<typeof toRunnableConnection>; auto?: { header: string; seed: string } | null } | null = null;
+            let runnable: { actionId: string | null; request: ReturnType<typeof toRunnableRequest>; connection: ReturnType<typeof toRunnableConnection>; auto?: { header: string; seed: string } | null; limits?: { perMinute?: number | null; perCustomerDay?: number | null } | null } | null = null;
             if (data.actionId) {
               const loaded = await loadRunnableAction(io.companyId, data.actionId);
-              if (loaded) runnable = { actionId: loaded.row.id, request: { ...loaded.request, responseVar }, connection: loaded.connection, auto: loaded.auto(vars) };
+              if (loaded) runnable = { actionId: loaded.row.id, request: { ...loaded.request, responseVar }, connection: loaded.connection, auto: loaded.auto(vars), limits: loaded.limits };
               else errorText = "la acción guardada ya no existe";
             } else if (data.request?.url?.trim()) {
               const conn = data.request.connectionId
@@ -1332,6 +1332,7 @@ async function runChain(flow: LoadedFlow, entryNodeId: string, io: FlowIO): Prom
                 source: "FLOW",
                 refs: { customerId: io.customerId, conversationId: io.conversationId },
                 autoIdempotency: runnable.auto ?? null,
+                limits: runnable.limits ?? null,
               });
               ok = r.ok;
               outVars = r.vars;
