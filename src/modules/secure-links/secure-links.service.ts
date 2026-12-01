@@ -15,7 +15,7 @@ import { env } from "../../config/env";
 import { currentActor, runAsActor } from "../../lib/actor-context";
 import { decryptCredential } from "../../lib/credentials-crypto";
 
-export type SecureLinkKind = "CONNECTION_SECRET" | "CONNECTION_TEST_SECRET" | "WEBHOOK_SECRET" | "INBOUND_KEY";
+export type SecureLinkKind = "CONNECTION_SECRET" | "CONNECTION_TEST_SECRET" | "WEBHOOK_SECRET" | "INBOUND_KEY" | "CONNECTION_SIGN_SECRET";
 
 const TTL_MS = 30 * 60_000;
 export const hashToken = (token: string) => crypto.createHash("sha256").update(token).digest("hex");
@@ -62,6 +62,8 @@ export async function describeSecureLink(token: string) {
         nombreCredencial: c.authName,
         // El dueño ve a dónde viajará lo que escriba, antes de escribirlo.
         servidor: hostOf(test ? c.testBaseUrl : c.baseUrl),
+        // OAuth2: el client secret viaja al servidor que entrega el token, no a la API.
+        servidorToken: c.authType === "OAUTH2" ? hostOf(c.oauthTokenUrl) : null,
         yaTieneCredencial: Boolean(test ? c.testAuthSecret : c.authSecret),
       },
     };
@@ -70,6 +72,16 @@ export async function describeSecureLink(token: string) {
     const w = link.targetId ? await prisma.outgoingWebhook.findFirst({ where: { id: link.targetId, companyId: link.companyId }, select: { name: true, url: true } }) : null;
     if (!w) throw new AppError("El webhook de este enlace ya no existe", 410);
     return { ...base, webhook: { nombre: w.name, destino: hostOf(w.url) } };
+  }
+  if (link.kind === "CONNECTION_SIGN_SECRET") {
+    const c = link.targetId ? await prisma.httpConnection.findFirst({ where: { id: link.targetId, companyId: link.companyId }, select: { name: true, baseUrl: true } }) : null;
+    if (!c) throw new AppError("La conexión de este enlace ya no existe", 410);
+    return { ...base, firma: { nombre: c.name, destino: hostOf(c.baseUrl) } };
+  }
+  if (link.kind === "INBOUND_KEY") {
+    const k = link.targetId ? await prisma.inboundApiKey.findFirst({ where: { id: link.targetId, companyId: link.companyId }, select: { name: true, keyHash: true, revokedAt: true } }) : null;
+    if (!k || k.revokedAt || k.keyHash) throw new AppError("Esta clave ya se generó o se revocó. Pide una nueva.", 410);
+    return { ...base, clave: { nombre: k.name } };
   }
   return base;
 }
@@ -105,6 +117,20 @@ export async function revealSecureLinkSecret(token: string): Promise<{ secreto: 
     if (!w) throw new AppError("El webhook de este enlace ya no existe", 410);
     if (!(await consume(link.id))) throw new AppError("Este enlace ya se usó. Pide uno nuevo.", 410);
     return { secreto: decryptCredential(w.secret), nombre: w.name };
+  }
+  if (link.kind === "CONNECTION_SIGN_SECRET") {
+    const c = link.targetId ? await prisma.httpConnection.findFirst({ where: { id: link.targetId, companyId: link.companyId }, select: { name: true, signSecret: true } }) : null;
+    if (!c?.signSecret) throw new AppError("Esa conexión ya no tiene la firma encendida", 410);
+    if (!(await consume(link.id))) throw new AppError("Este enlace ya se usó. Pide uno nuevo.", 410);
+    return { secreto: decryptCredential(c.signSecret), nombre: c.name };
+  }
+  if (link.kind === "INBOUND_KEY") {
+    if (!link.targetId) throw new AppError("Enlace no válido", 404);
+    if (!(await consume(link.id))) throw new AppError("Este enlace ya se usó. Pide uno nuevo.", 410);
+    // La clave nace aquí: antes de abrir el enlace no existía en ningún lado.
+    const { issuePendingInboundKey } = await import("../inbound-api/inbound-keys.service");
+    const issued = await issuePendingInboundKey(link.companyId, link.targetId);
+    return { secreto: issued.key, nombre: issued.name };
   }
   throw new AppError("Este enlace no muestra un secreto", 422);
 }

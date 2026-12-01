@@ -52,6 +52,8 @@ import storefrontRoutes from "../modules/storefront/storefront.routes";
 import downloadPublicRoutes from "../modules/product-files/download.public.routes";
 import uploadLinkPublicRoutes from "../modules/product-files/upload-link.public.routes";
 import secureLinksPublicRoutes from "../modules/secure-links/secure-links.public.routes";
+import inboundApiRoutes from "../modules/inbound-api/inbound-api.routes";
+import inboundKeysRoutes from "../modules/inbound-api/inbound-keys.routes";
 import { billingGuard } from "../middlewares/billing.middleware";
 
 const router = Router();
@@ -112,6 +114,10 @@ router.use("/meta-capi-config", billingGuard(), metaCapiRoutes);
 router.use("/http-actions", billingGuard(), httpActionsRoutes);
 // Webhooks salientes (avisos a sistemas externos): mismo criterio que Acciones HTTP.
 router.use("/outgoing-webhooks", billingGuard(), outgoingWebhooksRoutes);
+// Claves de la API entrante (panel).
+router.use("/inbound-api", billingGuard(), inboundKeysRoutes);
+// API entrante v1: la usa un sistema externo con su clave (sin JWT; el propio router valida la clave y la suscripción).
+router.use("/v1", inboundApiRoutes);
 // Respuestas rápidas del panel de conversaciones
 router.use("/quick-replies", billingGuard({ module: "QUICK_REPLIES" }), quickRepliesRoutes);
 // CRM kanban (tableros, etiquetas internas, valores de negocio). El embudo

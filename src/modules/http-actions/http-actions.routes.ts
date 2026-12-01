@@ -26,6 +26,7 @@ import {
   createConnection,
   deleteAction,
   deleteConnection,
+  rotateConnectionSignSecret,
   getAction,
   listActions,
   listConnections,
@@ -64,6 +65,15 @@ router.patch(
   validate({ params: idParamsSchema, body: updateConnectionSchema }),
   asyncHandler(async (req: Request, res: Response) => {
     res.json({ success: true, data: await updateConnection(req.user!.companyId, String(req.params.id), req.body) });
+  }),
+);
+// Secreto de firma nuevo: viaja SOLO en esta respuesta (el anterior deja de valer).
+router.post(
+  "/connections/:id/sign-secret",
+  validate({ params: idParamsSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ success: true, data: await rotateConnectionSignSecret(req.user!.companyId, String(req.params.id)) });
   }),
 );
 router.delete(

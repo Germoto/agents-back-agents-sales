@@ -11,6 +11,7 @@ import { asCreateOrderConfig } from "../orders/external-order.service";
 import { isHiddenNumber } from "../whatsapp-groups/group-pacing";
 import { ensureBaseline, getRevision, recordRevision, type RevisionChange } from "./integration-revisions.service";
 import { createActionSchema, createConnectionSchema, updateActionSchema, updateConnectionSchema } from "./http-actions.schemas";
+import { newSigningSecret } from "../../lib/hmac-signature";
 import { cleanHosts, runHttpAction, toRunnableConnection, toRunnableRequest, type HttpRunSource } from "./http-action-runner";
 
 // ---------------------------------------------------------------------------
@@ -37,6 +38,10 @@ const connectionSelect = {
   testAuthSecret: true,
   useTest: true,
   allowedHosts: true,
+  oauthTokenUrl: true,
+  oauthScope: true,
+  signRequests: true,
+  signSecret: true,
   createdAt: true,
   updatedAt: true,
   _count: { select: { actions: true } },
@@ -44,9 +49,10 @@ const connectionSelect = {
 
 function serializeConnection(row: Prisma.HttpConnectionGetPayload<{ select: typeof connectionSelect }>) {
   // Las credenciales (principal y de prueba) nunca salen: solo si existen y sus últimos 4.
-  const { authSecret, testAuthSecret, _count, ...rest } = row;
+  const { authSecret, testAuthSecret, signSecret, _count, ...rest } = row;
   return {
     ...rest,
+    signSecretSet: !!signSecret,
     authSecretSet: !!authSecret,
     authSecretMasked: maskSecret(authSecret),
     testSecretSet: !!testAuthSecret,
@@ -68,8 +74,8 @@ export const DEFAULT_MAX_PER_CUSTOMER_DAY = 30;
 async function connectionSnapshot(id: string): Promise<Record<string, unknown> | null> {
   const row = await prisma.httpConnection.findUnique({ where: { id } });
   if (!row) return null;
-  const { authSecret, testAuthSecret, ...rest } = row;
-  return { ...rest, authSecretSet: Boolean(authSecret), testSecretSet: Boolean(testAuthSecret) };
+  const { authSecret, testAuthSecret, signSecret, ...rest } = row;
+  return { ...rest, authSecretSet: Boolean(authSecret), testSecretSet: Boolean(testAuthSecret), signSecretSet: Boolean(signSecret) };
 }
 
 async function actionSnapshot(id: string): Promise<Record<string, unknown> | null> {
@@ -92,6 +98,11 @@ export async function createConnection(companyId: string, dto: CreateConnectionD
       testAuthSecret: dto.testAuthSecret?.trim() ? encryptCredential(dto.testAuthSecret.trim()) : null,
       useTest: Boolean(dto.useTest && dto.testBaseUrl?.trim()),
       allowedHosts: cleanHosts(dto.allowedHosts ?? []),
+      oauthTokenUrl: dto.oauthTokenUrl?.trim() || null,
+      oauthScope: dto.oauthScope?.trim() || null,
+      signRequests: Boolean(dto.signRequests),
+      // Con la firma encendida la conexión nace con su secreto (se ve una vez, por enlace o en el panel).
+      signSecret: dto.signRequests ? encryptCredential(newSigningSecret()) : null,
     },
     select: connectionSelect,
   });
@@ -101,7 +112,7 @@ export async function createConnection(companyId: string, dto: CreateConnectionD
 }
 
 export async function updateConnection(companyId: string, id: string, dto: UpdateConnectionDto, opts: { change?: RevisionChange } = {}) {
-  const existing = await prisma.httpConnection.findFirst({ where: { id, companyId }, select: { id: true, name: true } });
+  const existing = await prisma.httpConnection.findFirst({ where: { id, companyId }, select: { id: true, name: true, signSecret: true } });
   if (!existing) throw new AppError("Conexión no encontrada", 404);
   const before = await connectionSnapshot(id);
   if (before) await ensureBaseline({ companyId, entityType: "HTTP_CONNECTION", entityId: id, entityName: existing.name, snapshot: before });
@@ -116,6 +127,13 @@ export async function updateConnection(companyId: string, id: string, dto: Updat
   if (dto.testBaseUrl !== undefined) data.testBaseUrl = dto.testBaseUrl?.trim() || null;
   if (dto.useTest !== undefined) data.useTest = dto.useTest;
   if (dto.allowedHosts !== undefined) data.allowedHosts = cleanHosts(dto.allowedHosts ?? []);
+  if (dto.oauthTokenUrl !== undefined) data.oauthTokenUrl = dto.oauthTokenUrl?.trim() || null;
+  if (dto.oauthScope !== undefined) data.oauthScope = dto.oauthScope?.trim() || null;
+  if (dto.signRequests !== undefined) {
+    data.signRequests = dto.signRequests;
+    // Primera vez que se enciende: se genera el secreto. Apagarla no lo borra (se puede volver a encender).
+    if (dto.signRequests && !existing.signSecret) data.signSecret = encryptCredential(newSigningSecret());
+  }
   // Credencial de prueba: mismas reglas que la principal (undefined / "" = no tocar; null = borrar).
   if (dto.testAuthSecret === null) data.testAuthSecret = null;
   else if (typeof dto.testAuthSecret === "string" && dto.testAuthSecret.trim()) data.testAuthSecret = encryptCredential(dto.testAuthSecret.trim());
@@ -140,6 +158,20 @@ export async function updateConnection(companyId: string, id: string, dto: Updat
     });
   }
   return serializeConnection(row);
+}
+
+/**
+ * Genera un secreto de firma nuevo para la conexión y lo devuelve en claro UNA vez
+ * (el anterior deja de valer). Solo para el panel del dueño y el enlace seguro.
+ */
+export async function rotateConnectionSignSecret(companyId: string, id: string): Promise<{ secret: string; name: string }> {
+  const existing = await prisma.httpConnection.findFirst({ where: { id, companyId }, select: { id: true, name: true } });
+  if (!existing) throw new AppError("Conexión no encontrada", 404);
+  const secret = newSigningSecret();
+  await prisma.httpConnection.update({ where: { id }, data: { signSecret: encryptCredential(secret), signRequests: true } });
+  const snap = await connectionSnapshot(id);
+  if (snap) await recordRevision({ companyId, entityType: "HTTP_CONNECTION", entityId: id, entityName: existing.name, change: "UPDATE", snapshot: snap, extraChanged: ["secreto de firma"] });
+  return { secret, name: existing.name };
 }
 
 export async function deleteConnection(companyId: string, id: string) {

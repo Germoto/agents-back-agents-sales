@@ -4,7 +4,7 @@ import { errorMapSchema, responseSelectSchema, saveVarsSchema } from "./http-act
 import { createOrderSchema } from "../orders/external-order.service";
 
 export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
-export const HTTP_AUTH_TYPES = ["NONE", "BEARER", "HEADER", "QUERY", "BASIC"] as const;
+export const HTTP_AUTH_TYPES = ["NONE", "BEARER", "HEADER", "QUERY", "BASIC", "OAUTH2"] as const;
 export const HTTP_BODY_TYPES = ["NONE", "JSON", "FORM", "RAW"] as const;
 
 export const kvListSchema = z
@@ -31,6 +31,15 @@ const testBaseUrlSchema = z
   .trim()
   .max(500)
   .refine((v) => v === "" || /^https:\/\/[^\s]+$/i.test(v), "La URL de prueba debe empezar con https://")
+  .optional()
+  .nullable();
+
+/** URL del token de OAuth2 (vacío o null = no usa). */
+const oauthTokenUrlSchema = z
+  .string()
+  .trim()
+  .max(500)
+  .refine((v) => v === "" || /^https:\/\/[^\s]+$/i.test(v), "La URL del token debe empezar con https://")
   .optional()
   .nullable();
 
@@ -71,6 +80,11 @@ export const createConnectionSchema = z.object({
   testAuthSecret: z.string().max(4000).optional().nullable(),
   useTest: z.boolean().optional(),
   allowedHosts: allowedHostsSchema,
+  /** OAuth2 (client credentials): URL donde se pide el token y permisos (scope). El client id va en authName y el client secret en authSecret. */
+  oauthTokenUrl: oauthTokenUrlSchema,
+  oauthScope: z.string().trim().max(300).optional().nullable(),
+  /** Firmar cada petición con X-FlowApp-Signature (el secreto lo genera FlowApp). */
+  signRequests: z.boolean().optional(),
 });
 export type CreateConnectionDto = z.infer<typeof createConnectionSchema>;
 
@@ -93,6 +107,11 @@ export const updateConnectionSchema = z.object({
   testAuthSecret: z.string().max(4000).optional().nullable(),
   useTest: z.boolean().optional(),
   allowedHosts: allowedHostsSchema,
+  /** OAuth2 (client credentials): URL donde se pide el token y permisos (scope). El client id va en authName y el client secret en authSecret. */
+  oauthTokenUrl: oauthTokenUrlSchema,
+  oauthScope: z.string().trim().max(300).optional().nullable(),
+  /** Firmar cada petición con X-FlowApp-Signature (el secreto lo genera FlowApp). */
+  signRequests: z.boolean().optional(),
 });
 export type UpdateConnectionDto = z.infer<typeof updateConnectionSchema>;
 

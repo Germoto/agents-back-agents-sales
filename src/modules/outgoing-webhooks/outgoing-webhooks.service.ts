@@ -79,10 +79,9 @@ export function newWebhookSecret(): string {
  * Firma del envío: `t=<segundos>,v1=<hmac>` donde hmac = HMAC-SHA256(secreto, "<t>.<cuerpo>").
  * El destino recalcula con su copia del secreto y rechaza si no coincide o si `t` es viejo.
  */
-export function signPayload(secret: string, body: string, timestampSec: number): string {
-  const mac = crypto.createHmac("sha256", secret).update(`${timestampSec}.${body}`).digest("hex");
-  return `t=${timestampSec},v1=${mac}`;
-}
+export { signPayload } from "../../lib/hmac-signature";
+import { signPayload } from "../../lib/hmac-signature";
+import { currentActor } from "../../lib/actor-context";
 
 // ---------------------------------------------------------------------------
 // Carga del evento
@@ -182,12 +181,18 @@ async function buildPayload(companyId: string, eventId: string, event: WebhookEv
 export async function emitBusinessEvent(companyId: string, event: WebhookEventName, refs: EventRefs = {}): Promise<number> {
   try {
     if (isInsideEventDelivery()) return 0;
-    const hooks = (await activeHooks(companyId)).filter((h) => h.events.includes(event));
+    // Un cambio hecho por la API entrante (un sistema externo) no vuelve a ejecutar acciones
+    // hacia afuera: sería el mismo sistema hablándose a sí mismo. Los avisos por URL sí salen,
+    // marcados con su origen para que el destino pueda ignorar sus propios cambios.
+    const actor = currentActor();
+    const fromApi = actor.startsWith("API · ");
+    const hooks = (await activeHooks(companyId)).filter((h) => h.events.includes(event) && !(fromApi && h.actionId));
     if (!hooks.length) return 0;
     const eventId = crypto.randomUUID();
     const subject = refs.receiptId ?? refs.orderId ?? refs.conversationId ?? refs.customerId ?? "negocio";
     const dedupeKey = `${event}:${subject}${refs.dedupe ? `:${refs.dedupe}` : ""}`.slice(0, 190);
     const payload = await buildPayload(companyId, eventId, event, refs);
+    if (fromApi) payload.origen = "api";
     let queued = 0;
     for (const h of hooks) {
       try {

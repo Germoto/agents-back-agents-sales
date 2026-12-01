@@ -16,6 +16,8 @@ import { flattenJson, renderVars, type FlatVars } from "../../lib/http-template"
 import { safeFetch, SafeFetchTimeout } from "../../lib/safe-fetch";
 import { AppError } from "../../lib/app-error";
 import { trackRunForAlerts } from "./http-alerts.service";
+import { oauthAccessToken } from "./http-oauth";
+import { signPayload } from "../../lib/hmac-signature";
 
 /** EVENT = la ejecutó un webhook saliente (un hecho del negocio); COPILOT = el dueño desde el Copiloto. */
 export type HttpRunSource = "TEST" | "FLOW" | "DELIVERY" | "AGENT" | "EVENT" | "COPILOT";
@@ -38,7 +40,7 @@ export interface RunnableRequest {
 
 export interface RunnableConnection {
   baseUrl: string;
-  authType: "NONE" | "BEARER" | "HEADER" | "QUERY" | "BASIC";
+  authType: "NONE" | "BEARER" | "HEADER" | "QUERY" | "BASIC" | "OAUTH2";
   authName?: string | null;
   /** Cifrado (tal como está en BD). */
   authSecret?: string | null;
@@ -48,7 +50,14 @@ export interface RunnableConnection {
   isTest?: boolean;
   /** Dominios extra a los que la conexión puede mandar su credencial (además del de su URL base). */
   allowedHosts?: string[];
+  /** OAuth2 (client credentials): authName = client id, authSecret = client secret. */
+  oauthTokenUrl?: string | null;
+  oauthScope?: string | null;
+  /** Secreto (cifrado) para firmar las peticiones; solo viene si la firma está encendida. */
+  signSecret?: string | null;
 }
+
+const AUTH_TYPES = ["NONE", "BEARER", "HEADER", "QUERY", "BASIC", "OAUTH2"];
 
 const hostOf = (u: string | null | undefined): string | null => {
   try {
@@ -153,31 +162,42 @@ export function toRunnableConnection(row: {
   testBaseUrl?: string | null;
   testAuthSecret?: string | null;
   useTest?: boolean | null;
+  oauthTokenUrl?: string | null;
+  oauthScope?: string | null;
+  signRequests?: boolean | null;
+  signSecret?: string | null;
 } | null | undefined, opts: { forceTest?: boolean } = {}): RunnableConnection | null {
   if (!row) return null;
   // Entorno de prueba: otra dirección y otra credencial. Solo aplica si tiene dirección
   // de prueba; la credencial de prueba, si no se puso, es la misma de producción.
   const test = Boolean((opts.forceTest || row.useTest) && row.testBaseUrl?.trim());
+  const extra = {
+    oauthTokenUrl: row.oauthTokenUrl?.trim() || null,
+    oauthScope: row.oauthScope?.trim() || null,
+    signSecret: row.signRequests && row.signSecret ? row.signSecret : null,
+  };
   if (test) {
     return {
       baseUrl: row.testBaseUrl!.trim(),
-      authType: (["NONE", "BEARER", "HEADER", "QUERY", "BASIC"].includes(row.authType) ? row.authType : "NONE") as RunnableConnection["authType"],
+      authType: (AUTH_TYPES.includes(row.authType) ? row.authType : "NONE") as RunnableConnection["authType"],
       authName: row.authName ?? null,
       authSecret: row.testAuthSecret ?? row.authSecret ?? null,
       headers: asHeadersMap(row.headers),
       timeoutMs: row.timeoutMs,
       isTest: true,
       allowedHosts: cleanHosts(row.allowedHosts),
+      ...extra,
     };
   }
   return {
     baseUrl: row.baseUrl,
-    authType: (["NONE", "BEARER", "HEADER", "QUERY", "BASIC"].includes(row.authType) ? row.authType : "NONE") as RunnableConnection["authType"],
+    authType: (AUTH_TYPES.includes(row.authType) ? row.authType : "NONE") as RunnableConnection["authType"],
     authName: row.authName ?? null,
     authSecret: row.authSecret ?? null,
     headers: asHeadersMap(row.headers),
     timeoutMs: row.timeoutMs,
     allowedHosts: cleanHosts(row.allowedHosts),
+    ...extra,
   };
 }
 
@@ -260,7 +280,7 @@ function errorMessage(err: unknown): string {
  * Arma URL, cabeceras y cuerpo a partir de la petición + conexión + variables.
  * Devuelve también la versión enmascarada para el historial.
  */
-export function buildHttpRequest(req: RunnableRequest, conn: RunnableConnection | null, vars: FlatVars) {
+export function buildHttpRequest(req: RunnableRequest, conn: RunnableConnection | null, vars: FlatVars, extra: { accessToken?: string | null } = {}) {
   const secret = conn?.authSecret ? decryptCredential(conn.authSecret) : "";
   const url = new URL(joinUrl(conn?.baseUrl ?? "", renderVars(req.url, vars)));
   for (const q of req.query) {
@@ -281,6 +301,8 @@ export function buildHttpRequest(req: RunnableRequest, conn: RunnableConnection 
     else if (conn.authType === "HEADER") headers[conn.authName?.trim() || "X-API-Key"] = secret;
     else if (conn.authType === "QUERY") url.searchParams.set(conn.authName?.trim() || "api_key", secret);
     else if (conn.authType === "BASIC") headers.Authorization = `Basic ${Buffer.from(`${conn.authName ?? ""}:${secret}`).toString("base64")}`;
+    // OAuth2: a la API viaja el token, nunca el client secret. Sin token (vista previa) queda el marcador.
+    else if (conn.authType === "OAUTH2") headers.Authorization = `Bearer ${extra.accessToken || MASK}`;
   }
   if (!Object.keys(headers).some((k) => k.toLowerCase() === "accept")) headers.Accept = "application/json, text/*;q=0.8, */*;q=0.5";
   if (!Object.keys(headers).some((k) => k.toLowerCase() === "user-agent")) headers["User-Agent"] = "FlowApp-HttpAction/1.0";
@@ -318,7 +340,10 @@ export function buildHttpRequest(req: RunnableRequest, conn: RunnableConnection 
     headers: maskHeaders(headers, secret || null, conn?.authName ?? null),
     body: body ? maskValue(body.slice(0, BODY_LOG_LIMIT), secret || null) : null,
   };
-  return { url: url.toString(), headers, body, masked, secret: secret || null, timeoutMs: conn?.timeoutMs ?? 15000 };
+  // Lo que hay que tapar en el registro: con OAuth2 es el token (lo único que viaja a la API).
+  const sent = conn?.authType === "OAUTH2" ? extra.accessToken || null : secret || null;
+  if (sent && sent !== secret && masked.body) masked.body = maskValue(masked.body, sent);
+  return { url: url.toString(), headers, body, masked, secret: sent, timeoutMs: conn?.timeoutMs ?? 15000 };
 }
 
 /** Variables de respuesta: <var>.status, <var>.ok, <var>.body y el JSON aplanado bajo <var>. */
@@ -405,6 +430,30 @@ function applyAutoIdempotency(built: ReturnType<typeof buildHttpRequest>, method
   built.masked.headers[name] = value;
 }
 
+/** Datos para pedir el token de una conexión OAuth2 (client credentials). */
+export function oauthClientOf(conn: RunnableConnection) {
+  return {
+    tokenUrl: conn.oauthTokenUrl ?? "",
+    clientId: conn.authName?.trim() ?? "",
+    clientSecret: conn.authSecret ? decryptCredential(conn.authSecret) : "",
+    scope: conn.oauthScope ?? null,
+    timeoutMs: conn.timeoutMs,
+  };
+}
+
+/**
+ * Firma la petición si la conexión lo pide: X-FlowApp-Signature = t=<seg>,v1=<HMAC-SHA256
+ * de "<t>.<cuerpo>"> (cuerpo vacío en un GET). Mismo formato que los webhooks salientes.
+ */
+export function applySignature(built: { headers: Record<string, string>; body: string | null; masked: { headers: Record<string, string> } }, conn: RunnableConnection | null, nowSec = Math.floor(Date.now() / 1000)): void {
+  if (!conn?.signSecret) return;
+  const secret = decryptCredential(conn.signSecret);
+  if (!secret) return;
+  const sig = signPayload(secret, built.body ?? "", nowSec);
+  built.headers["X-FlowApp-Signature"] = sig;
+  built.masked.headers["X-FlowApp-Signature"] = `t=${nowSec},v1=${MASK}`;
+}
+
 export async function runHttpAction(opts: RunHttpActionOptions): Promise<HttpRunResult> {
   const { request, connection, vars } = opts;
   const responseVar = request.responseVar || "api";
@@ -439,15 +488,23 @@ export async function runHttpAction(opts: RunHttpActionOptions): Promise<HttpRun
       limited = true;
       throw new AppError(limitMsg, 422);
     }
-    built = buildHttpRequest(request, connection, vars);
-    applyAutoIdempotency(built, request.method, opts.autoIdempotency);
-    const res = await safeFetch(built.url, {
-      method: request.method,
-      headers: built.headers,
-      body: built.body,
-      timeoutMs: built.timeoutMs,
-      retries: request.retries,
-    });
+    const oauth = connection?.authType === "OAUTH2" ? oauthClientOf(connection) : null;
+    const prepare = async (force: boolean) => {
+      const accessToken = oauth ? await oauthAccessToken(oauth, { force }) : null;
+      const b = buildHttpRequest(request, connection, vars, { accessToken });
+      applyAutoIdempotency(b, request.method, opts.autoIdempotency);
+      applySignature(b, connection);
+      return b;
+    };
+    const send = (b: ReturnType<typeof buildHttpRequest>) =>
+      safeFetch(b.url, { method: request.method, headers: b.headers, body: b.body, timeoutMs: b.timeoutMs, retries: request.retries });
+    built = await prepare(false);
+    let res = await send(built);
+    // OAuth2: un 401 suele ser un token vencido o revocado. Se pide uno nuevo y se reintenta UNA vez.
+    if (oauth && res.status === 401) {
+      built = await prepare(true);
+      res = await send(built);
+    }
     const durationMs = Date.now() - started;
     if (res.status >= 300 && res.status < 400) {
       result = { ok: false, status: "ERROR", httpStatus: res.status, durationMs, vars: {}, body: "", json: null, error: `La API redirigió (HTTP ${res.status}); usa la URL final`, runId: null, reused: false };

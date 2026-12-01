@@ -234,6 +234,7 @@ model Company {
   httpAlertConfig      HttpAlertConfig?
   outgoingWebhooks     OutgoingWebhook[]
   secureLinks          SecureLink[]
+  inboundApiKeys InboundApiKey[]
 }
 
 // Config singleton a nivel plataforma (no por tenant). Hoy guarda los rubros
@@ -2239,6 +2240,7 @@ enum HttpAuthType {
   HEADER // <authName>: <secreto>
   QUERY // ?<authName>=<secreto>
   BASIC // Authorization: Basic base64(<authName>:<secreto>)
+  OAUTH2 // Client credentials: authName = client id, secreto = client secret; el token se pide solo
 }
 
 enum HttpBodyType {
@@ -2272,6 +2274,13 @@ model HttpConnection {
   // Dominios extra a los que esta conexión puede mandar su credencial, además del de
   // su URL base y del de prueba (["pagos.mi-sistema.com"]). A cualquier otro no se envía.
   allowedHosts      Json         @default("[]")
+  // OAuth2 (client credentials): dónde se pide el token y con qué permisos (scope).
+  oauthTokenUrl     String?
+  oauthScope        String?
+  // Firma de las peticiones salientes: cabecera X-FlowApp-Signature (HMAC-SHA256) con
+  // un secreto propio de la conexión (cifrado; se ve una sola vez).
+  signRequests      Boolean      @default(false)
+  signSecret        String?
   createdAt  DateTime     @default(now())
   updatedAt  DateTime     @updatedAt
   company    Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
@@ -2384,10 +2393,29 @@ model HttpActionRun {
 // para ESCRIBIR una credencial (conexión nueva o rotación) o para VER una vez un secreto
 // (firma de un webhook, clave de la API entrante). Así el Copiloto nunca toca secretos.
 // Se guarda solo la huella del token.
+// Claves de la API entrante: con ellas un sistema externo le habla a FlowApp (enviar un
+// mensaje, mover un pedido…). Se guarda solo la huella; la clave se ve una sola vez.
+model InboundApiKey {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId  String    @db.Uuid
+  name       String
+  // Primeros caracteres de la clave, para reconocerla en la lista. Null = aún no se generó
+  // (se creó por enlace seguro y el dueño todavía no lo abrió).
+  prefix     String?
+  keyHash    String?   @unique
+  createdBy  String
+  lastUsedAt DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+  company    Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, createdAt])
+}
+
 model SecureLink {
   id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   companyId String    @db.Uuid
-  // CONNECTION_SECRET | CONNECTION_TEST_SECRET | WEBHOOK_SECRET | INBOUND_KEY
+  // CONNECTION_SECRET | CONNECTION_TEST_SECRET | WEBHOOK_SECRET | INBOUND_KEY | CONNECTION_SIGN_SECRET
   kind      String
   targetId  String?   @db.Uuid
   tokenHash String    @unique

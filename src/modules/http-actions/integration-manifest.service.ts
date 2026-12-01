@@ -70,6 +70,9 @@ const manifestSchema = z.object({
         agentInstructions: z.string().max(1500).optional().nullable(),
         testBaseUrl: z.string().trim().max(500).optional().nullable(),
         allowedHosts: z.array(z.string().max(120)).max(10).optional().default([]),
+        oauthTokenUrl: z.string().trim().max(500).optional().nullable(),
+        oauthScope: z.string().trim().max(300).optional().nullable(),
+        signRequests: z.boolean().optional(),
       }),
     )
     .max(20)
@@ -112,7 +115,7 @@ export async function exportIntegration(companyId: string, scope: { connectionId
         } else headers[k] = String(v ?? "");
       }
       if (c.authType !== "NONE") avisos.push(`La credencial de «${c.name}» no viaja en el manifiesto: al importar hay que escribirla en el panel.`);
-      return { name: c.name, baseUrl: c.baseUrl, authType: c.authType, authName: c.authName, headers, timeoutMs: c.timeoutMs, agentInstructions: c.agentInstructions, testBaseUrl: c.testBaseUrl, allowedHosts: Array.isArray(c.allowedHosts) ? c.allowedHosts : [] };
+      return { name: c.name, baseUrl: c.baseUrl, authType: c.authType, authName: c.authName, headers, timeoutMs: c.timeoutMs, agentInstructions: c.agentInstructions, testBaseUrl: c.testBaseUrl, allowedHosts: Array.isArray(c.allowedHosts) ? c.allowedHosts : [], oauthTokenUrl: c.oauthTokenUrl, oauthScope: c.oauthScope, signRequests: c.signRequests };
     });
 
   const acciones = chosen.map((a) => {
@@ -257,6 +260,9 @@ export async function importIntegration(companyId: string, raw: unknown, opts: {
           testBaseUrl: c.testBaseUrl ?? null,
           // Solo en una conexión NUEVA: en una existente los dominios permitidos no se tocan.
           allowedHosts: c.allowedHosts,
+          oauthTokenUrl: c.oauthTokenUrl ?? null,
+          oauthScope: c.oauthScope ?? null,
+          signRequests: c.signRequests ?? false,
         });
         connByName.set(low(c.name), { id: created.id, name: created.name, authSecret: null });
       }

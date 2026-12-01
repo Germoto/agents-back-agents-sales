@@ -24,7 +24,7 @@ type Snapshot = Record<string, unknown>;
 export function cleanSnapshot(row: Record<string, unknown>): Snapshot {
   const out: Snapshot = {};
   for (const [k, v] of Object.entries(row)) {
-    if (VOLATILE.has(k) || k === "authSecret" || k === "testAuthSecret") continue;
+    if (VOLATILE.has(k) || k === "authSecret" || k === "testAuthSecret" || k === "signSecret") continue;
     out[k] = v instanceof Date ? v.toISOString() : v;
   }
   return JSON.parse(JSON.stringify(out)) as Snapshot;
