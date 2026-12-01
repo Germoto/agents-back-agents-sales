@@ -189,6 +189,17 @@ export const testInlineSchema = z.object({
   vars: z.record(z.string(), z.string().max(4000)).optional().default({}),
 });
 
+export const exportSchema = z.object({
+  connectionId: z.string().uuid().optional().nullable(),
+  actionIds: z.array(z.string().uuid()).max(60).optional().nullable(),
+});
+
+export const importSchema = z.object({
+  /** Manifiesto como objeto o como texto JSON. */
+  manifest: z.union([z.string().max(400_000), z.record(z.string(), z.unknown())]),
+  apply: z.boolean().optional().default(false),
+});
+
 export const alertConfigSchema = z.object({
   enabled: z.boolean().optional(),
   failThreshold: z.coerce.number().int().min(1).max(20).optional(),

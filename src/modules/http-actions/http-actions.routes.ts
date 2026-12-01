@@ -6,12 +6,15 @@ import { requireRole } from "../../middlewares/role.middleware";
 import { runAsActor } from "../../lib/actor-context";
 import { listRevisions, type RevisionEntity } from "./integration-revisions.service";
 import { getAlertConfig, setAlertConfig } from "./http-alerts.service";
+import { exportIntegration, importIntegration } from "./integration-manifest.service";
 import {
   createActionSchema,
   createConnectionSchema,
   idParamsSchema,
   listRunsQuerySchema,
   alertConfigSchema,
+  exportSchema,
+  importSchema,
   listRevisionsQuerySchema,
   testInlineSchema,
   testVarsSchema,
@@ -139,6 +142,22 @@ router.post(
   validate({ params: idParamsSchema }),
   asyncHandler(async (req: Request, res: Response) => {
     res.json({ success: true, data: await releaseRun(req.user!.companyId, String(req.params.id)) });
+  }),
+);
+
+// --- Copia de integraciones (manifiesto sin credenciales) ---
+router.post(
+  "/export",
+  validate({ body: exportSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await exportIntegration(req.user!.companyId, req.body) });
+  }),
+);
+router.post(
+  "/import",
+  validate({ body: importSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await importIntegration(req.user!.companyId, req.body.manifest, { apply: req.body.apply === true }) });
   }),
 );
 
