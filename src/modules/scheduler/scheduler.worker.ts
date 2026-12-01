@@ -37,6 +37,28 @@ import { normalizeSmartFollowup, type SmartFollowup } from "./smart-followup";
 import { reviewReminderBeforeSend } from "./reminder-ai-review";
 import { stickerSafeKind, isStickerType, isStickerGalleryUrl } from "../stickers/sticker-url";
 
+const CUSTOMER_VAR_RE = /\{\{\s*(var\.[A-Za-z][\w]*)\s*\}\}/g;
+
+/**
+ * Reemplaza {{var.nombre}} por lo que una Acción HTTP guardó en la ficha del cliente
+ * (saveVars). Solo consulta la base si el texto trae alguna; una variable que no
+ * existe queda vacía. Nunca rompe el envío.
+ */
+async function fillCustomerVars(text: string, customerId: string): Promise<string> {
+  if (!text || !text.includes("{{")) return text;
+  CUSTOMER_VAR_RE.lastIndex = 0;
+  if (!CUSTOMER_VAR_RE.test(text)) return text;
+  let vars: Record<string, unknown> = {};
+  try {
+    const c = await prisma.customer.findUnique({ where: { id: customerId }, select: { metadata: true } });
+    const md = (c?.metadata && typeof c.metadata === "object" && !Array.isArray(c.metadata) ? c.metadata : {}) as Record<string, unknown>;
+    vars = (md.flowVars && typeof md.flowVars === "object" ? md.flowVars : {}) as Record<string, unknown>;
+  } catch {
+    /* sin variables: quedan vacías */
+  }
+  return text.replace(CUSTOMER_VAR_RE, (_m, key: string) => (typeof vars[key] === "string" ? (vars[key] as string) : ""));
+}
+
 // La mayoría de filas vencidas de una pasada solo se REPROGRAMAN (pacing), así
 // que el lote puede ser amplio sin que una empresa con muchos vencidos deje sin
 // atender a las demás.
@@ -474,7 +496,9 @@ export async function processDue(): Promise<void> {
       }
 
       // Spintax {a|b} resuelto AL ENVIAR: dos clientes no reciben el mismo texto.
-      const body = (await applyFirma(msg.companyId, applySpintax(msg.body))) ?? applySpintax(msg.body);
+      // Variables que guardaron las Acciones HTTP ({{var.reservaCodigo}}) y luego el spintax.
+      const rawBody = applySpintax(await fillCustomerVars(msg.body, msg.customerId));
+      const body = (await applyFirma(msg.companyId, rawBody)) ?? rawBody;
       // El número de seguimiento del envío se guarda con el mensaje: de ahí salen las aspas.
       let sentResult: { gatewayId: string | null };
       if (msg.mediaUrl) {
@@ -516,7 +540,7 @@ export async function processDue(): Promise<void> {
           const extra = extras[i];
           await new Promise((r) => setTimeout(r, gapMs));
           try {
-            const text = extra.message.trim() ? applySpintax(extra.message) : "";
+            const text = extra.message.trim() ? applySpintax(await fillCustomerVars(extra.message, msg.customerId)) : "";
             const extraBody = text ? ((await applyFirma(msg.companyId, text)) ?? text) : "";
             const extraSent = extra.mediaUrl
               ? await sendMedia(sender, to, stickerSafeKind(mediaKindFor(extra.mediaType || "image"), extra.mediaUrl), extra.mediaUrl, extraBody || undefined)

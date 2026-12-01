@@ -6,6 +6,7 @@ import { decryptCredential, encryptCredential } from "../../lib/credentials-cryp
 import type { FlatVars } from "../../lib/http-template";
 import type { CreateActionDto, CreateConnectionDto, HttpRequestDto, UpdateActionDto, UpdateConnectionDto } from "./http-actions.schemas";
 import { asAgentParams } from "./http-action-params";
+import { asErrorRules, asSaveVars, asStringList } from "./http-action-response";
 import { isHiddenNumber } from "../whatsapp-groups/group-pacing";
 import { ensureBaseline, getRevision, recordRevision, type RevisionChange } from "./integration-revisions.service";
 import { createActionSchema, createConnectionSchema, updateActionSchema, updateConnectionSchema } from "./http-actions.schemas";
@@ -30,6 +31,7 @@ const connectionSelect = {
   authSecret: true,
   headers: true,
   timeoutMs: true,
+  agentInstructions: true,
   createdAt: true,
   updatedAt: true,
   _count: { select: { actions: true } },
@@ -68,6 +70,7 @@ export async function createConnection(companyId: string, dto: CreateConnectionD
       authSecret: dto.authSecret?.trim() ? encryptCredential(dto.authSecret.trim()) : null,
       headers: dto.headers ?? {},
       timeoutMs: dto.timeoutMs ?? 15000,
+      agentInstructions: dto.agentInstructions?.trim() || null,
     },
     select: connectionSelect,
   });
@@ -88,6 +91,7 @@ export async function updateConnection(companyId: string, id: string, dto: Updat
   if (dto.authName !== undefined) data.authName = dto.authName?.trim() || null;
   if (dto.headers !== undefined) data.headers = dto.headers ?? {};
   if (dto.timeoutMs !== undefined) data.timeoutMs = dto.timeoutMs;
+  if (dto.agentInstructions !== undefined) data.agentInstructions = dto.agentInstructions?.trim() || null;
   // Secreto: undefined / "" = no tocar; null = borrar; texto = reemplazar (cifrado).
   if (dto.authSecret === null) data.authSecret = null;
   else if (typeof dto.authSecret === "string" && dto.authSecret.trim()) data.authSecret = encryptCredential(dto.authSecret.trim());
@@ -150,6 +154,12 @@ const actionSelect = {
   agentResultHint: true,
   idempotencyAuto: true,
   idempotencyHeader: true,
+  responseSelect: true,
+  responseMaxItems: true,
+  replyField: true,
+  errorMap: true,
+  saveVars: true,
+  requireConfirmation: true,
   lastRunAt: true,
   lastRunOk: true,
   lastResponseKeys: true,
@@ -229,6 +239,12 @@ export async function createAction(companyId: string, dto: CreateActionDto, opts
       agentResultHint: dto.agentResultHint?.trim() || null,
       idempotencyAuto: dto.idempotencyAuto ?? false,
       idempotencyHeader: dto.idempotencyHeader?.trim() || null,
+      responseSelect: dto.responseSelect ?? [],
+      responseMaxItems: dto.responseMaxItems ?? null,
+      replyField: dto.replyField?.trim() || null,
+      errorMap: (dto.errorMap ?? []) as Prisma.InputJsonValue,
+      saveVars: (dto.saveVars ?? []) as Prisma.InputJsonValue,
+      requireConfirmation: dto.requireConfirmation ?? false,
     },
     select: actionSelect,
   });
@@ -276,6 +292,12 @@ export async function updateAction(companyId: string, id: string, dto: UpdateAct
   if (dto.agentResultHint !== undefined) data.agentResultHint = dto.agentResultHint?.trim() || null;
   if (dto.idempotencyAuto !== undefined) data.idempotencyAuto = dto.idempotencyAuto;
   if (dto.idempotencyHeader !== undefined) data.idempotencyHeader = dto.idempotencyHeader?.trim() || null;
+  if (dto.responseSelect !== undefined) data.responseSelect = dto.responseSelect ?? [];
+  if (dto.responseMaxItems !== undefined) data.responseMaxItems = dto.responseMaxItems ?? null;
+  if (dto.replyField !== undefined) data.replyField = dto.replyField?.trim() || null;
+  if (dto.errorMap !== undefined) data.errorMap = (dto.errorMap ?? []) as Prisma.InputJsonValue;
+  if (dto.saveVars !== undefined) data.saveVars = (dto.saveVars ?? []) as Prisma.InputJsonValue;
+  if (dto.requireConfirmation !== undefined) data.requireConfirmation = dto.requireConfirmation;
   const row = await prisma.httpAction.update({ where: { id }, data, select: actionSelect });
   const snap = await actionSnapshot(id);
   if (snap) await recordRevision({ companyId, entityType: "HTTP_ACTION", entityId: id, entityName: row.name, change: opts.change ?? "UPDATE", snapshot: snap });
@@ -576,7 +598,25 @@ export async function releaseAgentLock(companyId: string, actionId: string, cust
 export async function listAgentActions(companyId: string) {
   const rows = await prisma.httpAction.findMany({
     where: { companyId, agentEnabled: true },
-    select: { id: true, name: true, description: true, agentDescription: true, agentParams: true, oncePerCustomer: true, agentResultHint: true, responseVar: true },
+    select: {
+      id: true,
+      name: true,
+      description: true,
+      agentDescription: true,
+      agentParams: true,
+      oncePerCustomer: true,
+      agentResultHint: true,
+      responseVar: true,
+      method: true,
+      idempotencyAuto: true,
+      responseSelect: true,
+      responseMaxItems: true,
+      replyField: true,
+      errorMap: true,
+      saveVars: true,
+      requireConfirmation: true,
+      connection: { select: { id: true, name: true, agentInstructions: true } },
+    },
     orderBy: { createdAt: "asc" },
   });
   return rows.map((r) => ({
@@ -588,5 +628,15 @@ export async function listAgentActions(companyId: string) {
     oncePerCustomer: r.oncePerCustomer,
     resultHint: r.agentResultHint?.trim() || null,
     responseVar: r.responseVar || "api",
+    method: (r.method || "POST").toUpperCase(),
+    idempotencyAuto: r.idempotencyAuto,
+    responseSelect: asStringList(r.responseSelect),
+    responseMaxItems: r.responseMaxItems ?? null,
+    replyField: r.replyField?.trim() || null,
+    errorMap: asErrorRules(r.errorMap),
+    saveVars: asSaveVars(r.saveVars),
+    requireConfirmation: r.requireConfirmation,
+    // Instrucciones de la integración (por conexión): van al prompt una vez por conexión.
+    integration: r.connection?.agentInstructions?.trim() ? { id: r.connection.id, name: r.connection.name, instructions: r.connection.agentInstructions.trim() } : null,
   }));
 }

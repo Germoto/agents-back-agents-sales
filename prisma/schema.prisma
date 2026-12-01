@@ -2250,6 +2250,9 @@ model HttpConnection {
   // Cabeceras fijas {nombre: valor}.
   headers    Json         @default("{}")
   timeoutMs  Int          @default(15000)
+  // Instrucciones para el agente IA sobre esta integración (cómo y cuándo usar sus
+  // acciones). Entran al prompt solo si la conexión tiene alguna acción activa para el agente.
+  agentInstructions String?
   createdAt  DateTime     @default(now())
   updatedAt  DateTime     @updatedAt
   company    Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
@@ -2287,6 +2290,19 @@ model HttpAction {
   // un reintento no duplique la operación en el sistema externo.
   idempotencyAuto   Boolean          @default(false)
   idempotencyHeader String?
+  // --- Manejo de la respuesta (todo opcional; vacío = comportamiento de siempre) ---
+  // Rutas de la respuesta que se le pasan al agente (el resto se descarta): ["disponibles[*].canchaId", "total"].
+  responseSelect      Json    @default("[]")
+  // Tope de elementos por lista en lo que ve el agente (null = sin tope propio).
+  responseMaxItems    Int?
+  // Ruta de un texto ya listo para el cliente: se envía tal cual y el turno termina ahí.
+  replyField          String?
+  // Reglas ante un error: [{status?, code?, valor?, conducta, accion?, mensajeCampo?}].
+  errorMap            Json    @default("[]")
+  // Campos de la respuesta que se guardan en la ficha del cliente: [{var, path}] → {{var.<nombre>}}.
+  saveVars            Json    @default("[]")
+  // El agente debe pedir confirmación al cliente antes de ejecutar (p. ej. cancelar).
+  requireConfirmation Boolean @default(false)
   lastRunAt        DateTime?
   lastRunOk        Boolean?
   // Claves aplanadas de la última prueba (autocompletado de {{api.…}} en el panel).

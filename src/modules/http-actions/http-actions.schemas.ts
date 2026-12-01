@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { agentParamsSchema } from "./http-action-params";
+import { errorMapSchema, responseSelectSchema, saveVarsSchema } from "./http-action-response";
 
 export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
 export const HTTP_AUTH_TYPES = ["NONE", "BEARER", "HEADER", "QUERY", "BASIC"] as const;
@@ -23,6 +24,9 @@ const headersMapSchema = z.record(z.string().trim().min(1).max(100), z.string().
   message: "Máximo 20 cabeceras",
 });
 
+/** Instrucciones de la integración para el agente (por conexión). */
+const agentInstructionsSchema = z.string().trim().max(1500, "Máximo 1500 caracteres").optional().nullable();
+
 export const createConnectionSchema = z.object({
   name: z.string().trim().min(2, "Ingresa un nombre").max(80),
   baseUrl: z
@@ -36,6 +40,7 @@ export const createConnectionSchema = z.object({
   authSecret: z.string().max(4000).optional().nullable(),
   headers: headersMapSchema.optional().default({}),
   timeoutMs: z.coerce.number().int().min(1000).max(30000).optional().default(15000),
+  agentInstructions: agentInstructionsSchema,
 });
 export type CreateConnectionDto = z.infer<typeof createConnectionSchema>;
 
@@ -53,6 +58,7 @@ export const updateConnectionSchema = z.object({
   authSecret: z.string().max(4000).optional().nullable(),
   headers: headersMapSchema.optional(),
   timeoutMs: z.coerce.number().int().min(1000).max(30000).optional(),
+  agentInstructions: agentInstructionsSchema,
 });
 export type UpdateConnectionDto = z.infer<typeof updateConnectionSchema>;
 
@@ -66,6 +72,15 @@ const idempotencyHeaderSchema = z
   .max(60)
   .regex(/^[A-Za-z0-9-]*$/, "Solo letras, números y guiones (ej. Idempotency-Key)")
   .refine((v) => !["authorization", "x-api-key", "api-key", "content-type", "host"].includes(v.toLowerCase()), "Ese nombre de cabecera está reservado")
+  .optional()
+  .nullable();
+
+/** Ruta del texto listo para el cliente (vacío o null = no hay). */
+const replyFieldSchema = z
+  .string()
+  .trim()
+  .max(120)
+  .regex(/^[\w.[\]*-]*$/, "Ruta no válida (ej. mensaje o reserva.mensaje)")
   .optional()
   .nullable();
 
@@ -93,6 +108,12 @@ export const createActionSchema = httpRequestSchema.extend({
   agentResultHint: z.string().trim().max(400).optional().nullable(),
   idempotencyAuto: z.boolean().optional().default(false),
   idempotencyHeader: idempotencyHeaderSchema,
+  responseSelect: responseSelectSchema.optional().default([]),
+  responseMaxItems: z.coerce.number().int().min(1).max(50).optional().nullable(),
+  replyField: replyFieldSchema,
+  errorMap: errorMapSchema.optional().default([]),
+  saveVars: saveVarsSchema.optional().default([]),
+  requireConfirmation: z.boolean().optional().default(false),
 });
 export type CreateActionDto = z.infer<typeof createActionSchema>;
 
@@ -116,6 +137,12 @@ export const updateActionSchema = z.object({
   agentResultHint: z.string().trim().max(400).optional().nullable(),
   idempotencyAuto: z.boolean().optional(),
   idempotencyHeader: idempotencyHeaderSchema,
+  responseSelect: responseSelectSchema.optional(),
+  responseMaxItems: z.coerce.number().int().min(1).max(50).optional().nullable(),
+  replyField: replyFieldSchema,
+  errorMap: errorMapSchema.optional(),
+  saveVars: saveVarsSchema.optional(),
+  requireConfirmation: z.boolean().optional(),
 });
 export type UpdateActionDto = z.infer<typeof updateActionSchema>;
 

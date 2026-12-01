@@ -13,7 +13,7 @@ import type { ConversationState } from "./conversation.service";
 import { HUMAN_AGENT_TAG, REMINDER_TAG } from "./conversation.service";
 import { voiceModelHasTags } from "../voice/voice-limits";
 import { SPOKEN_RULE, pronunciationsLine } from "../voice/voice-speech";
-import { emailDeliveryAvailable, crmToolAvailable, groupToolAvailable, stickerToolAvailable, voiceToolAvailable, driveSearchAvailable, productsWithDrive, agentHttpActionsOf, postponeAvailable, shippingOf, agencySearchAvailable } from "./agent-tools";
+import { emailDeliveryAvailable, crmToolAvailable, groupToolAvailable, stickerToolAvailable, voiceToolAvailable, driveSearchAvailable, productsWithDrive, agentHttpActionsOf, postponeAvailable, shippingOf, agencySearchAvailable, type AgentHttpAction } from "./agent-tools";
 import { describeShippingConfig, type ShippingConfig } from "../shipping/shipping-config";
 import { activePostpone, formatPostponeDate } from "../scheduler/smart-followup";
 import { mpChatOn, mpLinkOnRequest, ownerReviewsPayments } from "./payment-methods";
@@ -26,6 +26,21 @@ type BotProduct = BotConfig["products"][number];
 const OFFERED_SLOTS_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** Línea de prompt con los horarios de cita ya ofrecidos (vigentes < 24 h). */
+/**
+ * Instrucciones de cada integración (una por conexión): el dueño explica ahí cómo usar sus
+ * acciones. Solo aparecen si esa conexión tiene alguna acción disponible para el agente.
+ */
+function integrationNotes(actions: AgentHttpAction[]): string[] {
+  const seen = new Map<string, { name: string; instructions: string; tools: string[] }>();
+  for (const a of actions) {
+    if (!a.integration?.instructions) continue;
+    const cur = seen.get(a.integration.id) ?? { name: a.integration.name, instructions: a.integration.instructions, tools: [] };
+    cur.tools.push(a.toolName);
+    seen.set(a.integration.id, cur);
+  }
+  return [...seen.values()].map((i) => `- INTEGRACIÓN «${i.name}» (herramientas ${i.tools.join(", ")}), instrucciones del negocio: ${i.instructions}`);
+}
+
 function offeredSlotsLine(state: ConversationState, config: BotConfig): string | null {
   const o = state.offeredSlots;
   if (!o?.slots?.length) return null;
@@ -693,7 +708,9 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
     // capacidad; CUÁNDO usarlas lo dicen la descripción de cada acción y el prompt del dueño.
     ...(httpActions.length
       ? [
-          `- ACCIONES EXTERNAS del negocio (herramientas ${httpActions.map((a) => a.toolName).join(", ")}): llaman a la API del negocio (crear una licencia demo, una cuenta, consultar un estado…). Úsalas SOLO cuando el cliente lo pida o las instrucciones del negocio lo indiquen; antes pide los datos obligatorios que la herramienta señala. Copia al cliente los datos que devuelve tal cual (licencias, usuarios, enlaces); si responde ok:false, explica que hubo un problema técnico y ofrece otra vía, sin inventar datos ni reintentar solo. Si responde bloqueado:true, esa acción ya se usó con este cliente (es de una sola vez): NO la reintentes ni digas que falló; sigue lo que indican las instrucciones del negocio para ese caso.`,
+          `- ACCIONES EXTERNAS del negocio (herramientas ${httpActions.map((a) => a.toolName).join(", ")}): llaman a la API del negocio (crear una licencia demo, una cuenta, consultar un estado…). Úsalas SOLO cuando el cliente lo pida o las instrucciones del negocio lo indiquen; antes pide los datos obligatorios que la herramienta señala. Copia al cliente los datos que devuelve tal cual (licencias, usuarios, enlaces); si responde ok:false, explica que hubo un problema técnico y ofrece otra vía, sin inventar datos ni reintentar solo. Si responde bloqueado:true, esa acción ya se usó con este cliente (es de una sola vez): NO la reintentes ni digas que falló; sigue lo que indican las instrucciones del negocio para ese caso. Si responde pendienteConfirmacion:true, todavía NO se ejecutó: pídele al cliente que confirme y vuelve a llamarla con los mismos datos cuando diga que sí. Si responde enviadoAlCliente:true, el cliente ya recibió el mensaje: no agregues nada. Sigue siempre la «nota» que devuelve la herramienta y nunca le muestres al cliente códigos de error, nombres de herramientas ni JSON.`,
+          // Instrucciones propias de cada integración (las escribe el dueño en la conexión).
+          ...integrationNotes(httpActions),
         ]
       : []),
     // Productos con PLANES (fuera de Streaming, que ya lo explica en su rubro): el plan

@@ -64,6 +64,8 @@ export interface ConversationState {
   purchasedProductIds?: string[];
   /** Resultados de Acciones HTTP ejecutadas por el agente en este chat (por slug de acción): variables aplanadas. */
   httpResults?: Record<string, Record<string, string>> | null;
+  /** Acciones HTTP que esperan la confirmación del cliente: llave (acción + datos) → cuándo se pidió (ms). */
+  httpPendingConfirm?: Record<string, number> | null;
   /** Datos leídos del último comprobante (visión): monto, hora, N° operación y código de seguridad. */
   lastReceipt?: {
     amountText?: string | null;

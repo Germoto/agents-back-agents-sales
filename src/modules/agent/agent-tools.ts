@@ -13,7 +13,8 @@ import { matchProductFile } from "../../lib/product";
 import { isPlainAmount, planOptions } from "../products/product-plans";
 import { actionToolName, baseVars, contextVars, executeAction } from "../http-actions/http-actions.service";
 import { isRequiredParam, paramToolProperty, validateAgentParams, type AgentParam } from "../http-actions/http-action-params";
-import { renderSingleBrace, type FlatVars } from "../../lib/http-template";
+import { errorMessageOf, matchErrorRule, selectResponse, textAt, varsToSave, type ErrorRule, type SaveVar } from "../http-actions/http-action-response";
+import { flattenJson, renderSingleBrace, type FlatVars } from "../../lib/http-template";
 import { extOf, isDocumentExt } from "../../lib/document-types";
 import { Prisma, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
@@ -379,6 +380,16 @@ export type AgentHttpAction = {
   oncePerCustomer: boolean;
   resultHint: string | null;
   responseVar: string;
+  /** Manejo de la respuesta (opcionales: una configuración vieja no los trae). */
+  method?: string;
+  idempotencyAuto?: boolean;
+  responseSelect?: string[];
+  responseMaxItems?: number | null;
+  replyField?: string | null;
+  errorMap?: ErrorRule[];
+  saveVars?: SaveVar[];
+  requireConfirmation?: boolean;
+  integration?: { id: string; name: string; instructions: string } | null;
 };
 export function agentHttpActionsOf(config: BotConfig): AgentHttpAction[] {
   const list = (config as { httpActions?: AgentHttpAction[] }).httpActions;
@@ -404,13 +415,16 @@ function httpActionToolDef(a: AgentHttpAction): ToolDefinition {
       description:
         `${a.description} (acción externa configurada por el negocio: llama a su API).` +
         (a.oncePerCustomer ? " Se ejecuta UNA sola vez por cliente: si ya se hizo, devuelve los mismos datos." : "") +
-        (askClient.length ? ` Antes de llamarla pide al cliente: ${askClient.join(", ")}.` : ""),
+        (askClient.length ? ` Antes de llamarla pide al cliente: ${askClient.join(", ")}.` : "") +
+        (a.requireConfirmation ? " Requiere que el cliente CONFIRME: la primera llamada no ejecuta nada y te pide confirmar con él; ejecuta al llamarla de nuevo con los mismos datos después de su «sí»." : ""),
       parameters: { type: "object", additionalProperties: false, required, properties },
     },
   };
 }
 
 const MAX_HTTP_ACTIONS_PER_TURN = 3;
+/** Una confirmación pedida vale una hora: después hay que volver a pedirla. */
+const CONFIRM_TTL_MS = 60 * 60_000;
 
 /** Ejecuta una acción HTTP del agente (tool dinámica accion_<slug>). */
 async function runAgentHttpAction(ctx: TurnContext, action: AgentHttpAction, args: Record<string, unknown>): Promise<string> {
@@ -444,6 +458,26 @@ async function runAgentHttpAction(ctx: TurnContext, action: AgentHttpAction, arg
     });
   }
 
+  // Confirmación previa: la primera llamada NO ejecuta. Solo se ejecuta cuando el agente
+  // vuelve a llamar con los mismos datos en un turno POSTERIOR (el cliente ya contestó).
+  if (action.requireConfirmation && !ctx.simulate) {
+    const now = Date.now();
+    const pending = Object.fromEntries(Object.entries(ctx.state.httpPendingConfirm ?? {}).filter(([, at]) => now - at < CONFIRM_TTL_MS));
+    const askedAt = pending[callKey];
+    const askedThisTurn = ctx.httpConfirmAsked?.includes(callKey) ?? false;
+    if (!askedAt || askedThisTurn) {
+      ctx.state.httpPendingConfirm = { ...pending, [callKey]: askedAt ?? now };
+      ctx.httpConfirmAsked = [...(ctx.httpConfirmAsked ?? []), callKey];
+      return JSON.stringify({
+        ok: false,
+        pendienteConfirmacion: true,
+        nota: "Esta acción necesita la confirmación EXPLÍCITA del cliente y todavía NO se ejecutó. Dile en una línea qué vas a hacer exactamente (con los datos concretos) y pregúntale si confirma. Cuando responda que sí, vuelve a llamar a esta herramienta con los MISMOS datos. Si dice que no o cambia algo, no la llames con estos datos.",
+      });
+    }
+    delete pending[callKey];
+    ctx.state.httpPendingConfirm = Object.keys(pending).length ? pending : null;
+  }
+
   if (ctx.simulate) {
     const vars: FlatVars = { [`${action.responseVar}.status`]: "200", [`${action.responseVar}.ok`]: "true", [`${action.responseVar}.body`]: "{simulado}" };
     ctx.state.httpResults = { ...results, [slug]: vars };
@@ -451,7 +485,12 @@ async function runAgentHttpAction(ctx: TurnContext, action: AgentHttpAction, arg
   }
 
   const product = ctx.state.selectedProductId ? findProductById(ctx, ctx.state.selectedProductId) : null;
-  const customer = await prisma.customer.findUnique({ where: { id: ctx.customerId }, select: { name: true, email: true } }).catch(() => null);
+  const customer = await prisma.customer.findUnique({ where: { id: ctx.customerId }, select: { name: true, email: true, metadata: true } }).catch(() => null);
+  // Variables guardadas por otras acciones ({{var.x}}): disponibles siempre. El resto de
+  // variables de la ficha solo entra en modo híbrido, como hasta ahora.
+  const md = (customer?.metadata && typeof customer.metadata === "object" && !Array.isArray(customer.metadata) ? customer.metadata : {}) as Record<string, unknown>;
+  const stored = (md.flowVars && typeof md.flowVars === "object" ? md.flowVars : {}) as Record<string, unknown>;
+  const savedVars = Object.fromEntries(Object.entries(stored).filter(([k, v]) => k.startsWith("var.") && typeof v === "string")) as FlatVars;
   const vars: FlatVars = {
     ...baseVars({
       companyName: ctx.config.business.name,
@@ -460,12 +499,13 @@ async function runAgentHttpAction(ctx: TurnContext, action: AgentHttpAction, arg
       product: product ? { id: product.id, name: product.name, price: product.price } : null,
     }),
     ...(await contextVars({ companyId: ctx.companyId, conversationId: ctx.conversationId, customerId: ctx.customerId, timezone: ctx.config.business.timezone ?? null })),
+    ...savedVars,
     ...(ctx.customerFlowVars ?? {}),
   };
   for (const p of action.params) if (p?.name) vars[`param.${p.name}`] = check.values[p.name] ?? "";
 
-  try {
-    const { result } = await executeAction({
+  const run = () =>
+    executeAction({
       companyId: ctx.companyId,
       actionId: action.id,
       vars,
@@ -473,15 +513,61 @@ async function runAgentHttpAction(ctx: TurnContext, action: AgentHttpAction, arg
       refs: { customerId: ctx.customerId, conversationId: ctx.conversationId, productId: product?.id ?? null },
       idempotencyKey: action.oncePerCustomer ? `agent:${action.id}:${ctx.customerId}` : null,
     });
+
+  try {
+    let { result } = await run();
     if (!result.ok) {
-      return JSON.stringify({
-        ok: false,
-        error: result.error ?? `La API respondió ${result.httpStatus ?? "sin estado"}`,
-        nota: "Dile al cliente que hubo un problema técnico con esa gestión y ofrécele seguir por otro medio o intentarlo más tarde. NO reintentes solo ni inventes datos.",
-      });
+      // Reglas del dueño para este error. La primera que aplica manda.
+      let rule = matchErrorRule(action.errorMap ?? [], result.httpStatus, result.json);
+      // «Reintentar» lo hace el sistema una vez, y solo si repetir no puede duplicar nada.
+      if (rule?.conducta === "reintentar" && (action.method === "GET" || action.idempotencyAuto)) {
+        ({ result } = await run());
+        if (!result.ok) rule = null;
+      }
+      if (!result.ok) {
+        const base = { ok: false, error: result.error ?? `La API respondió ${result.httpStatus ?? "sin estado"}` };
+        const noTech = "Nunca le muestres al cliente códigos, nombres de herramientas ni datos técnicos.";
+        if (rule?.conducta === "consultar_accion" && rule.accion) {
+          const next = actionToolName(rule.accion);
+          return JSON.stringify({ ...base, nota: `No le hables de un error al cliente. Ejecuta AHORA la herramienta ${next} para obtener datos actualizados y, con ese resultado, ofrécele alternativas reales. ${noTech}` });
+        }
+        if (rule?.conducta === "explicar_motivo") {
+          const motivo = errorMessageOf(result.json, rule.mensajeCampo);
+          return JSON.stringify({
+            ...base,
+            motivo: motivo || null,
+            nota: motivo
+              ? `Explícale al cliente este motivo con tus palabras, en una línea y sin tecnicismos: «${motivo}». Luego ofrécele cómo seguir. ${noTech}`
+              : `Dile al cliente que no se pudo completar esa gestión y ofrécele cómo seguir. ${noTech}`,
+          });
+        }
+        if (rule?.conducta === "derivar_humano") {
+          markHandoff(ctx, `HUMAN[CONSULTA]: la acción «${action.name}» no se pudo completar (${result.httpStatus ?? "sin respuesta"}); el cliente necesita ayuda de una persona`);
+          (ctx.guardEvents ??= []).push(`acción externa «${action.name}» falló: se pasó el chat a una persona (regla del negocio)`);
+          return JSON.stringify({ ...base, derivado: true, nota: `El chat ya pasó a una persona del equipo. Dile al cliente, en una línea, que alguien del equipo lo va a atender enseguida. No prometas resultados. ${noTech}` });
+        }
+        if (rule?.conducta === "silencioso") {
+          return JSON.stringify({ ...base, nota: `No le menciones este problema al cliente: sigue la conversación con normalidad y sin prometer esa gestión. ${noTech}` });
+        }
+        return JSON.stringify({
+          ...base,
+          nota: `Dile al cliente que hubo un problema técnico con esa gestión y ofrécele seguir por otro medio o intentarlo más tarde. NO reintentes solo ni inventes datos. ${noTech}`,
+        });
+      }
     }
-    ctx.state.httpResults = { ...results, [slug]: result.vars };
-    ctx.httpCallCache = { ...(ctx.httpCallCache ?? {}), [callKey]: result.vars };
+
+    // Lo que ve el agente: toda la respuesta (como siempre) o solo los campos elegidos.
+    const picks = action.responseSelect ?? [];
+    const filtered = !result.reused && result.json !== null && (picks.length > 0 || action.responseMaxItems != null);
+    const selection = filtered ? selectResponse(result.json, picks, action.responseMaxItems) : null;
+    const seen: FlatVars = selection
+      ? { [`${action.responseVar}.status`]: String(result.httpStatus ?? ""), [`${action.responseVar}.ok`]: "true", ...flattenJson(selection.data, action.responseVar) }
+      : result.vars;
+    const datos: unknown = selection ? selection.data : result.vars;
+    const recortado = selection && Object.keys(selection.truncated).length ? selection.truncated : null;
+
+    ctx.state.httpResults = { ...results, [slug]: seen };
+    ctx.httpCallCache = { ...(ctx.httpCallCache ?? {}), [callKey]: seen };
     if (result.reused) {
       // "Una vez por cliente" ya usada: NO es un error. El agente aplica la regla del
       // negocio para este caso (ofrecer el plan pagado, derivar…) con los datos previos a mano.
@@ -495,10 +581,27 @@ async function runAgentHttpAction(ctx: TurnContext, action: AgentHttpAction, arg
     }
     // Memoria durable: las variables quedan en la ficha (como las del chatbot) para
     // turnos siguientes, flujos híbridos y la plantilla de entrega ({demo.license}).
-    await mergeCustomerFlowVars(ctx.customerId, Object.fromEntries(Object.entries(result.vars).map(([k, v]) => [`${slug}.${k.replace(/^[^.]+\./, "")}`, v])));
-    return JSON.stringify({ ok: true, datos: result.vars, nota: resultHint });
+    await mergeCustomerFlowVars(ctx.customerId, {
+      ...Object.fromEntries(Object.entries(seen).map(([k, v]) => [`${slug}.${k.replace(/^[^.]+\./, "")}`, v])),
+      // Variables con nombre propio elegidas por el dueño: {{var.<nombre>}}.
+      ...varsToSave(result.json, action.saveVars ?? []),
+    });
+
+    // Texto ya listo para el cliente: sale TAL CUAL y el turno termina ahí (el modelo no lo reescribe).
+    const ready = action.replyField && result.json !== null ? textAt(result.json, action.replyField).trim() : "";
+    if (ready) {
+      ctx.outbox.push({ kind: "text", text: ready.slice(0, 3500) });
+      ctx.turnClosed = `la acción «${action.name}» ya le envió al cliente su mensaje listo`;
+      return JSON.stringify({ ok: true, enviadoAlCliente: true, datos, nota: "El cliente YA recibió el mensaje de esta acción. No escribas nada más en este turno." });
+    }
+    return JSON.stringify({
+      ok: true,
+      datos,
+      ...(recortado ? { recortado, notaRecorte: "Hay más resultados de los que ves (cantidad omitida por lista). Ofrece estos; si el cliente pide otros, vuelve a consultar con datos más precisos." } : {}),
+      nota: resultHint,
+    });
   } catch (err) {
-    return JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "error", nota: "Hubo un problema técnico; díselo al cliente sin inventar datos." });
+    return JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "error", nota: "Hubo un problema técnico; díselo al cliente sin inventar datos ni mostrar detalles técnicos." });
   }
 }
 
@@ -580,6 +683,8 @@ export interface TurnContext {
   toolsCalled?: string[];
   /** Modo HYBRID: respuestas que el cliente dio en el chatbot de flujos (ficha del cliente). */
   customerFlowVars?: Record<string, string> | null;
+  /** Acciones con confirmación previa a las que YA se les pidió confirmar en este turno. */
+  httpConfirmAsked?: string[];
   /** Acciones HTTP ya ejecutadas en ESTE turno, por acción + datos enviados (no se repite la misma llamada). */
   httpCallCache?: Record<string, Record<string, string>>;
   /** Acciones de CRM ya hechas por actualizar_crm en ESTE turno (tope configurable). */
