@@ -230,6 +230,7 @@ model Company {
   httpConnections      HttpConnection[]
   httpActions          HttpAction[]
   httpActionRuns       HttpActionRun[]
+  integrationRevisions IntegrationRevision[]
 }
 
 // Config singleton a nivel plataforma (no por tenant). Hoy guarda los rubros
@@ -2328,6 +2329,30 @@ model HttpActionRun {
   @@index([companyId, createdAt])
   @@index([actionId, createdAt])
   @@index([actionId, customerId])
+}
+
+// Historial de cambios de las integraciones (acciones, conexiones, webhooks): cada
+// alta, edición, borrado o restauración guarda una copia completa SIN secretos, con
+// quién la hizo (panel, Copiloto, MCP, importación). Permite volver a una versión.
+model IntegrationRevision {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId  String   @db.Uuid
+  // HTTP_ACTION | HTTP_CONNECTION | OUTGOING_WEBHOOK
+  entityType String
+  entityId   String   @db.Uuid
+  entityName String
+  // CREATE | UPDATE | DELETE | RESTORE
+  change     String
+  // «Panel · Nombre», «Copiloto», «MCP», «Importación», «Sistema»
+  actor      String
+  // Copia del elemento DESPUÉS del cambio (en DELETE: la última).
+  snapshot   Json
+  // Campos que cambiaron respecto a la versión anterior.
+  changed    Json     @default("[]")
+  createdAt  DateTime @default(now())
+  company    Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, entityType, entityId, createdAt])
 }
 
 // ---------------------------------------------------------------------------

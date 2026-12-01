@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { agentParamsSchema } from "./http-action-params";
 
 export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
 export const HTTP_AUTH_TYPES = ["NONE", "BEARER", "HEADER", "QUERY", "BASIC"] as const;
@@ -55,15 +56,8 @@ export const updateConnectionSchema = z.object({
 });
 export type UpdateConnectionDto = z.infer<typeof updateConnectionSchema>;
 
-export const agentParamsSchema = z
-  .array(
-    z.object({
-      name: z.string().trim().regex(/^[a-z][a-z0-9_]{0,30}$/, "Nombre en minúsculas sin espacios (ej. correo)"),
-      description: z.string().trim().max(200).default(""),
-      required: z.boolean().default(true),
-    }),
-  )
-  .max(8, "Máximo 8 parámetros");
+// Parámetros del agente (tipos, restricciones y `source`): ver http-action-params.ts.
+export { agentParamsSchema };
 
 /** Nombre de la cabecera de idempotencia (vacío o null = «Idempotency-Key»). */
 const idempotencyHeaderSchema = z
@@ -126,6 +120,12 @@ export const updateActionSchema = z.object({
 export type UpdateActionDto = z.infer<typeof updateActionSchema>;
 
 export const idParamsSchema = z.object({ id: z.string().uuid() });
+
+export const listRevisionsQuerySchema = z.object({
+  entityType: z.enum(["HTTP_ACTION", "HTTP_CONNECTION"]).optional(),
+  entityId: z.string().uuid().optional(),
+  limit: z.coerce.number().int().min(1).max(60).optional(),
+});
 
 export const testVarsSchema = z.object({
   vars: z.record(z.string(), z.string().max(4000)).optional().default({}),

@@ -11,7 +11,8 @@ import { VoiceError, cleanSpokenText, generateVoiceNote, voiceModelHasTags, voic
 import { loadVoiceApiKey } from "../agent-config/agent-config.service";
 import { matchProductFile } from "../../lib/product";
 import { isPlainAmount, planOptions } from "../products/product-plans";
-import { baseVars, contextVars, executeAction } from "../http-actions/http-actions.service";
+import { actionToolName, baseVars, contextVars, executeAction } from "../http-actions/http-actions.service";
+import { isRequiredParam, paramToolProperty, validateAgentParams, type AgentParam } from "../http-actions/http-action-params";
 import { renderSingleBrace, type FlatVars } from "../../lib/http-template";
 import { extOf, isDocumentExt } from "../../lib/document-types";
 import { Prisma, ScheduledMessageType } from "@prisma/client";
@@ -374,7 +375,7 @@ export type AgentHttpAction = {
   name: string;
   toolName: string;
   description: string;
-  params: { name: string; description?: string; required?: boolean }[];
+  params: AgentParam[];
   oncePerCustomer: boolean;
   resultHint: string | null;
   responseVar: string;
@@ -388,10 +389,13 @@ export function agentHttpActionsOf(config: BotConfig): AgentHttpAction[] {
 function httpActionToolDef(a: AgentHttpAction): ToolDefinition {
   const properties: Record<string, unknown> = {};
   const required: string[] = [];
+  const askClient: string[] = [];
   for (const p of a.params) {
     if (!p?.name) continue;
-    properties[p.name] = { type: "string", description: p.description || p.name };
-    if (p.required !== false) required.push(p.name);
+    properties[p.name] = paramToolProperty(p);
+    if (isRequiredParam(p)) required.push(p.name);
+    // Lo que sale de otra acción no se le pide al cliente.
+    if (isRequiredParam(p) && !p.source) askClient.push(p.name);
   }
   return {
     type: "function",
@@ -400,7 +404,7 @@ function httpActionToolDef(a: AgentHttpAction): ToolDefinition {
       description:
         `${a.description} (acción externa configurada por el negocio: llama a su API).` +
         (a.oncePerCustomer ? " Se ejecuta UNA sola vez por cliente: si ya se hizo, devuelve los mismos datos." : "") +
-        (required.length ? ` Antes de llamarla pide al cliente: ${required.join(", ")}.` : ""),
+        (askClient.length ? ` Antes de llamarla pide al cliente: ${askClient.join(", ")}.` : ""),
       parameters: { type: "object", additionalProperties: false, required, properties },
     },
   };
@@ -426,9 +430,18 @@ async function runAgentHttpAction(ctx: TurnContext, action: AgentHttpAction, arg
   if (previousCalls >= MAX_HTTP_ACTIONS_PER_TURN) {
     return JSON.stringify({ ok: false, error: `Ya ejecutaste ${MAX_HTTP_ACTIONS_PER_TURN} acciones externas en este turno.`, nota: "Responde al cliente con lo que ya tienes; si falta algo, continúa en el siguiente mensaje." });
   }
-  const missing = action.params.filter((p) => p.required !== false && !String(args[p.name] ?? "").trim()).map((p) => p.name);
-  if (missing.length) {
-    return JSON.stringify({ ok: false, error: `Faltan datos: ${missing.join(", ")}`, nota: `Pídele al cliente ${missing.join(", ")} en UNA línea y vuelve a llamar.` });
+  // Validación ANTES de llamar a la API: tipos, listas, rangos y valores que deben
+  // copiarse de la respuesta de otra acción. El error va al modelo, nunca al cliente.
+  const check = validateAgentParams(action.params, args, { sourceResults: results, slugOf: (n) => actionToolName(n).replace(/^accion_/, ""), skipSource: Boolean(ctx.simulate) });
+  if (!check.ok) {
+    if (check.missing.length && !check.errors.length) {
+      return JSON.stringify({ ok: false, error: `Faltan datos: ${check.missing.join(", ")}`, nota: `Pídele al cliente ${check.missing.join(", ")} en UNA línea y vuelve a llamar.` });
+    }
+    return JSON.stringify({
+      ok: false,
+      error: `Datos no válidos: ${[...check.errors, ...(check.missing.length ? [`faltan: ${check.missing.join(", ")}`] : [])].join("; ")}`,
+      nota: "Corrige esos datos y vuelve a llamar a la herramienta. NO le muestres este error al cliente ni le hables de formatos: si te falta un dato suyo, pídeselo en palabras simples.",
+    });
   }
 
   if (ctx.simulate) {
@@ -449,7 +462,7 @@ async function runAgentHttpAction(ctx: TurnContext, action: AgentHttpAction, arg
     ...(await contextVars({ companyId: ctx.companyId, conversationId: ctx.conversationId, customerId: ctx.customerId, timezone: ctx.config.business.timezone ?? null })),
     ...(ctx.customerFlowVars ?? {}),
   };
-  for (const p of action.params) if (p?.name) vars[`param.${p.name}`] = String(args[p.name] ?? "");
+  for (const p of action.params) if (p?.name) vars[`param.${p.name}`] = check.values[p.name] ?? "";
 
   try {
     const { result } = await executeAction({

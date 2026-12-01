@@ -10,6 +10,7 @@
  * honestidad de acciones.
  */
 
+import { runAsActor } from "../../lib/actor-context";
 import type { Request, Response } from "express";
 import {
   TOOLS,
@@ -121,7 +122,7 @@ export async function mcpHttpController(req: Request, res: Response) {
         if (name === "adjuntar_foto_producto") {
           args = await prepareMcpAttachment(companyId, args, attachmentsByUrl);
         }
-        const { result } = await runCopilotTool(companyId, name, args, attachmentsByUrl);
+        const { result } = await runAsActor("MCP", () => runCopilotTool(companyId, name, args, attachmentsByUrl));
         let isError = false;
         try {
           isError = (JSON.parse(result) as { ok?: boolean }).ok === false;

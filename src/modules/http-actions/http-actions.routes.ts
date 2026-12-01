@@ -3,11 +3,14 @@ import { asyncHandler } from "../../lib/async-handler";
 import { validate } from "../../middlewares/validate";
 import { requireAuth } from "../../middlewares/auth.middleware";
 import { requireRole } from "../../middlewares/role.middleware";
+import { runAsActor } from "../../lib/actor-context";
+import { listRevisions, type RevisionEntity } from "./integration-revisions.service";
 import {
   createActionSchema,
   createConnectionSchema,
   idParamsSchema,
   listRunsQuerySchema,
+  listRevisionsQuerySchema,
   testInlineSchema,
   testVarsSchema,
   updateActionSchema,
@@ -23,6 +26,7 @@ import {
   listConnections,
   listRuns,
   releaseRun,
+  restoreRevision,
   testAction,
   testInline,
   updateAction,
@@ -32,6 +36,8 @@ import {
 const router = Router();
 
 router.use(requireAuth, requireRole("ADMIN", "SUPERADMIN"));
+// Quién hace el cambio (para el historial de versiones).
+router.use((req, _res, next) => runAsActor(`Panel · ${req.user?.name?.trim() || "usuario"}`, next));
 
 // --- Conexiones ---
 router.get(
@@ -130,6 +136,23 @@ router.post(
   validate({ params: idParamsSchema }),
   asyncHandler(async (req: Request, res: Response) => {
     res.json({ success: true, data: await releaseRun(req.user!.companyId, String(req.params.id)) });
+  }),
+);
+
+// --- Historial de cambios (versiones) ---
+router.get(
+  "/revisions",
+  validate({ query: listRevisionsQuerySchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    const q = req.query as unknown as { entityType?: RevisionEntity; entityId?: string; limit?: number };
+    res.json({ success: true, data: await listRevisions(req.user!.companyId, q) });
+  }),
+);
+router.post(
+  "/revisions/:id/restore",
+  validate({ params: idParamsSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await restoreRevision(req.user!.companyId, String(req.params.id)) });
   }),
 );
 

@@ -5,7 +5,10 @@ import { AppError } from "../../lib/app-error";
 import { decryptCredential, encryptCredential } from "../../lib/credentials-crypto";
 import type { FlatVars } from "../../lib/http-template";
 import type { CreateActionDto, CreateConnectionDto, HttpRequestDto, UpdateActionDto, UpdateConnectionDto } from "./http-actions.schemas";
+import { asAgentParams } from "./http-action-params";
 import { isHiddenNumber } from "../whatsapp-groups/group-pacing";
+import { ensureBaseline, getRevision, recordRevision, type RevisionChange } from "./integration-revisions.service";
+import { createActionSchema, createConnectionSchema, updateActionSchema, updateConnectionSchema } from "./http-actions.schemas";
 import { runHttpAction, toRunnableConnection, toRunnableRequest, type HttpRunSource } from "./http-action-runner";
 
 // ---------------------------------------------------------------------------
@@ -42,7 +45,19 @@ export async function listConnections(companyId: string) {
   return rows.map(serializeConnection);
 }
 
-export async function createConnection(companyId: string, dto: CreateConnectionDto) {
+/** Copia de una conexión para el historial: nunca lleva la credencial, solo si existe. */
+async function connectionSnapshot(id: string): Promise<Record<string, unknown> | null> {
+  const row = await prisma.httpConnection.findUnique({ where: { id } });
+  if (!row) return null;
+  const { authSecret, ...rest } = row;
+  return { ...rest, authSecretSet: Boolean(authSecret) };
+}
+
+async function actionSnapshot(id: string): Promise<Record<string, unknown> | null> {
+  return prisma.httpAction.findUnique({ where: { id } });
+}
+
+export async function createConnection(companyId: string, dto: CreateConnectionDto, opts: { change?: RevisionChange } = {}) {
   const row = await prisma.httpConnection.create({
     data: {
       companyId,
@@ -56,12 +71,16 @@ export async function createConnection(companyId: string, dto: CreateConnectionD
     },
     select: connectionSelect,
   });
+  const snap = await connectionSnapshot(row.id);
+  if (snap) await recordRevision({ companyId, entityType: "HTTP_CONNECTION", entityId: row.id, entityName: row.name, change: opts.change ?? "CREATE", snapshot: snap });
   return serializeConnection(row);
 }
 
-export async function updateConnection(companyId: string, id: string, dto: UpdateConnectionDto) {
-  const existing = await prisma.httpConnection.findFirst({ where: { id, companyId }, select: { id: true } });
+export async function updateConnection(companyId: string, id: string, dto: UpdateConnectionDto, opts: { change?: RevisionChange } = {}) {
+  const existing = await prisma.httpConnection.findFirst({ where: { id, companyId }, select: { id: true, name: true } });
   if (!existing) throw new AppError("Conexión no encontrada", 404);
+  const before = await connectionSnapshot(id);
+  if (before) await ensureBaseline({ companyId, entityType: "HTTP_CONNECTION", entityId: id, entityName: existing.name, snapshot: before });
   const data: Prisma.HttpConnectionUpdateInput = {};
   if (dto.name !== undefined) data.name = dto.name;
   if (dto.baseUrl !== undefined) data.baseUrl = dto.baseUrl ?? "";
@@ -73,6 +92,19 @@ export async function updateConnection(companyId: string, id: string, dto: Updat
   if (dto.authSecret === null) data.authSecret = null;
   else if (typeof dto.authSecret === "string" && dto.authSecret.trim()) data.authSecret = encryptCredential(dto.authSecret.trim());
   const row = await prisma.httpConnection.update({ where: { id }, data, select: connectionSelect });
+  const snap = await connectionSnapshot(id);
+  if (snap) {
+    await recordRevision({
+      companyId,
+      entityType: "HTTP_CONNECTION",
+      entityId: id,
+      entityName: row.name,
+      change: opts.change ?? "UPDATE",
+      snapshot: snap,
+      // La credencial no se guarda: solo queda anotado que se cambió.
+      extraChanged: data.authSecret !== undefined && before?.authSecretSet === snap.authSecretSet ? ["credencial"] : [],
+    });
+  }
   return serializeConnection(row);
 }
 
@@ -88,7 +120,9 @@ export async function deleteConnection(companyId: string, id: string) {
       409,
     );
   }
+  const snap = await connectionSnapshot(id);
   await prisma.httpConnection.delete({ where: { id } });
+  if (snap) await recordRevision({ companyId, entityType: "HTTP_CONNECTION", entityId: id, entityName: String(snap.name ?? ""), change: "DELETE", snapshot: snap });
   return { success: true };
 }
 
@@ -171,7 +205,7 @@ async function assertUniqueToolName(companyId: string, name: string, agentEnable
   }
 }
 
-export async function createAction(companyId: string, dto: CreateActionDto): Promise<HttpActionView> {
+export async function createAction(companyId: string, dto: CreateActionDto, opts: { change?: RevisionChange } = {}): Promise<HttpActionView> {
   await assertConnection(companyId, dto.connectionId);
   await assertUniqueToolName(companyId, dto.name, dto.agentEnabled ?? false);
   const row = await prisma.httpAction.create({
@@ -198,25 +232,31 @@ export async function createAction(companyId: string, dto: CreateActionDto): Pro
     },
     select: actionSelect,
   });
+  const snap = await actionSnapshot(row.id);
+  if (snap) await recordRevision({ companyId, entityType: "HTTP_ACTION", entityId: row.id, entityName: row.name, change: opts.change ?? "CREATE", snapshot: snap });
   return withToolName(row);
 }
 
-export async function updateAction(companyId: string, id: string, dto: UpdateActionDto): Promise<HttpActionView> {
+export async function updateAction(companyId: string, id: string, dto: UpdateActionDto, opts: { change?: RevisionChange } = {}): Promise<HttpActionView> {
   const existing = await prisma.httpAction.findFirst({ where: { id, companyId }, select: { id: true, name: true, agentEnabled: true, body: true, bodyType: true } });
   if (!existing) throw new AppError("Acción no encontrada", 404);
   if (dto.connectionId !== undefined) await assertConnection(companyId, dto.connectionId);
   // Coherencia cuerpo/tipo: una edición parcial no debe dejar la acción inservible.
   const nextType = dto.bodyType ?? existing.bodyType;
   const nextBody = dto.body !== undefined ? dto.body : existing.body;
-  if (dto.body !== undefined && !(nextBody ?? "").trim() && nextType !== "NONE") {
+  // Al restaurar una versión se aplica la copia completa tal cual: estas guardas son para ediciones parciales.
+  const partial = opts.change !== "RESTORE";
+  if (partial && dto.body !== undefined && !(nextBody ?? "").trim() && nextType !== "NONE") {
     throw new AppError("Para quitar el cuerpo manda bodyType 'NONE'; si solo querías cambiar otra cosa, no envíes body.", 422);
   }
-  if (dto.bodyType !== undefined && dto.body === undefined && (existing.body ?? "").trim()) {
+  if (partial && dto.bodyType !== undefined && dto.body === undefined && (existing.body ?? "").trim()) {
     const looksJson = /^\s*[[{]/.test(existing.body ?? "");
     if (nextType === "JSON" && !looksJson) throw new AppError("El cuerpo guardado no es JSON: si cambias bodyType a JSON manda también el body.", 422);
     if (nextType === "FORM" && looksJson) throw new AppError("El cuerpo guardado es JSON, no un formulario: manda también el body.", 422);
   }
   await assertUniqueToolName(companyId, dto.name ?? existing.name, dto.agentEnabled ?? existing.agentEnabled, id);
+  const before = await actionSnapshot(id);
+  if (before) await ensureBaseline({ companyId, entityType: "HTTP_ACTION", entityId: id, entityName: existing.name, snapshot: before });
   const data: Prisma.HttpActionUpdateInput = {};
   if (dto.connectionId !== undefined) data.connection = dto.connectionId ? { connect: { id: dto.connectionId } } : { disconnect: true };
   if (dto.name !== undefined) data.name = dto.name;
@@ -237,14 +277,55 @@ export async function updateAction(companyId: string, id: string, dto: UpdateAct
   if (dto.idempotencyAuto !== undefined) data.idempotencyAuto = dto.idempotencyAuto;
   if (dto.idempotencyHeader !== undefined) data.idempotencyHeader = dto.idempotencyHeader?.trim() || null;
   const row = await prisma.httpAction.update({ where: { id }, data, select: actionSelect });
+  const snap = await actionSnapshot(id);
+  if (snap) await recordRevision({ companyId, entityType: "HTTP_ACTION", entityId: id, entityName: row.name, change: opts.change ?? "UPDATE", snapshot: snap });
   return withToolName(row);
 }
 
 export async function deleteAction(companyId: string, id: string) {
-  const existing = await prisma.httpAction.findFirst({ where: { id, companyId }, select: { id: true } });
+  const existing = await prisma.httpAction.findFirst({ where: { id, companyId }, select: { id: true, name: true } });
   if (!existing) throw new AppError("Acción no encontrada", 404);
+  const snap = await actionSnapshot(id);
   await prisma.httpAction.delete({ where: { id } });
+  if (snap) await recordRevision({ companyId, entityType: "HTTP_ACTION", entityId: id, entityName: existing.name, change: "DELETE", snapshot: snap });
   return { success: true };
+}
+
+/**
+ * Vuelve un elemento a una versión guardada. Si el elemento ya no existe (se borró) lo
+ * crea de nuevo con otro id. La credencial de una conexión NO se restaura (nunca se
+ * guardó): queda la actual, o vacía si la conexión se vuelve a crear.
+ */
+export async function restoreRevision(companyId: string, revisionId: string) {
+  const rev = await getRevision(companyId, revisionId);
+  if (!rev) throw new AppError("Versión no encontrada", 404);
+  const snap = (rev.snapshot ?? {}) as Record<string, unknown>;
+  if (rev.entityType === "HTTP_ACTION") {
+    // La conexión guardada pudo borrarse: en ese caso la acción vuelve sin conexión.
+    const connId = typeof snap.connectionId === "string" ? snap.connectionId : null;
+    const connOk = connId ? await prisma.httpConnection.findFirst({ where: { id: connId, companyId }, select: { id: true } }) : null;
+    const input = { ...snap, connectionId: connOk ? connId : null };
+    const exists = await prisma.httpAction.findFirst({ where: { id: rev.entityId, companyId }, select: { id: true } });
+    if (exists) {
+      const dto = updateActionSchema.parse(input);
+      const action = await updateAction(companyId, rev.entityId, dto, { change: "RESTORE" });
+      return { tipo: "accion" as const, id: action.id, nombre: action.name, recreada: false, sinConexion: Boolean(connId && !connOk) };
+    }
+    const action = await createAction(companyId, createActionSchema.parse(input), { change: "RESTORE" });
+    return { tipo: "accion" as const, id: action.id, nombre: action.name, recreada: true, sinConexion: Boolean(connId && !connOk) };
+  }
+  if (rev.entityType === "HTTP_CONNECTION") {
+    const exists = await prisma.httpConnection.findFirst({ where: { id: rev.entityId, companyId }, select: { id: true } });
+    if (exists) {
+      const { authSecret: _omit, ...dto } = updateConnectionSchema.parse(snap);
+      void _omit;
+      const conn = await updateConnection(companyId, rev.entityId, dto, { change: "RESTORE" });
+      return { tipo: "conexion" as const, id: conn.id, nombre: conn.name, recreada: false, sinConexion: false };
+    }
+    const conn = await createConnection(companyId, { ...createConnectionSchema.parse(snap), authSecret: undefined }, { change: "RESTORE" });
+    return { tipo: "conexion" as const, id: conn.id, nombre: conn.name, recreada: true, sinConexion: false };
+  }
+  throw new AppError("Ese tipo de elemento aún no se puede restaurar", 422);
 }
 
 // ---------------------------------------------------------------------------
@@ -503,7 +584,7 @@ export async function listAgentActions(companyId: string) {
     name: r.name,
     toolName: actionToolName(r.name),
     description: r.agentDescription?.trim() || r.description?.trim() || `Ejecuta la acción ${r.name}`,
-    params: (Array.isArray(r.agentParams) ? r.agentParams : []) as { name: string; description?: string; required?: boolean }[],
+    params: asAgentParams(r.agentParams),
     oncePerCustomer: r.oncePerCustomer,
     resultHint: r.agentResultHint?.trim() || null,
     responseVar: r.responseVar || "api",
