@@ -19,6 +19,7 @@ import { currentActor, runAsActor } from "../../lib/actor-context";
 import { createActionSchema, HTTP_AUTH_TYPES } from "./http-actions.schemas";
 import { createAction, createConnection, updateAction, updateConnection } from "./http-actions.service";
 import { asCreateOrderConfig } from "../orders/external-order.service";
+import { WEBHOOK_EVENTS, createWebhook, updateWebhook } from "../outgoing-webhooks/outgoing-webhooks.service";
 
 export const MANIFEST_FORMAT = "flowapp-integracion";
 export const MANIFEST_VERSION = 1;
@@ -81,6 +82,13 @@ const manifestSchema = z.object({
     .array(z.object({ conexion: z.string().trim().max(80).optional().nullable(), crearPedido: z.record(z.string(), z.unknown()).optional().nullable() }).passthrough())
     .max(60)
     .default([]),
+  // Webhooks salientes cuyo destino es una ACCIÓN del paquete (por nombre). Los de URL
+  // no viajan: mandarían los datos del negocio a un servidor que el dueño no eligió.
+  webhooks: z
+    .array(z.object({ name: z.string().trim().min(2).max(80), eventos: z.array(z.enum(WEBHOOK_EVENTS)).min(1).max(WEBHOOK_EVENTS.length), accion: z.string().trim().min(2).max(80) }))
+    .max(20)
+    .optional()
+    .default([]),
 });
 
 export type IntegrationManifest = z.infer<typeof manifestSchema>;
@@ -131,6 +139,11 @@ export async function exportIntegration(companyId: string, scope: { connectionId
     return out;
   });
 
+  // Webhooks salientes que ejecutan una de las acciones exportadas.
+  const chosenIds = new Map(chosen.map((a) => [a.id, a.name]));
+  const hooks = chosenIds.size ? await prisma.outgoingWebhook.findMany({ where: { companyId, actionId: { in: [...chosenIds.keys()] } }, orderBy: { createdAt: "asc" } }) : [];
+  const webhooks = hooks.map((h) => ({ name: h.name, eventos: h.events, accion: chosenIds.get(h.actionId!)! }));
+
   const manifiesto = {
     formato: MANIFEST_FORMAT,
     version: MANIFEST_VERSION,
@@ -138,17 +151,55 @@ export async function exportIntegration(companyId: string, scope: { connectionId
     exportado: new Date().toISOString(),
     conexiones,
     acciones,
+    webhooks,
   };
-  return { manifiesto, resumen: { conexiones: conexiones.length, acciones: acciones.length }, avisos };
+  return { manifiesto, resumen: { conexiones: conexiones.length, acciones: acciones.length, webhooks: webhooks.length }, avisos };
 }
 
-type PlanItem = { tipo: "conexion" | "accion"; nombre: string; operacion: "crear" | "actualizar"; detalle?: string };
+type PlanItem = { tipo: "conexion" | "accion" | "webhook"; nombre: string; operacion: "crear" | "actualizar"; detalle?: string };
+
+/** Lo que una importación creó (no lo que ya existía y solo actualizó). */
+export type ImportCreated = { connectionIds: string[]; actionIds: string[]; webhookIds: string[] };
+
+export interface ImportOptions {
+  apply?: boolean;
+  /**
+   * Instalación desde el catálogo: las acciones NUEVAS nacen sin acceso del agente y los
+   * webhooks NUEVOS apagados, hasta que el dueño los pruebe y los active.
+   */
+  safeDefaults?: boolean;
+}
+
+/** Valida un manifiesto sin tocar nada (para guardarlo en el catálogo). Devuelve sus errores. */
+export function checkManifest(raw: unknown): { ok: boolean; errores: string[]; resumen: { conexiones: number; acciones: number; webhooks: number } } {
+  const parsed = manifestSchema.safeParse(raw);
+  if (!parsed.success) return { ok: false, errores: parsed.error.issues.slice(0, 6).map((i) => `${i.path.join(".")}: ${i.message}`), resumen: { conexiones: 0, acciones: 0, webhooks: 0 } };
+  const m = parsed.data;
+  const errores: string[] = [];
+  const low = (v: string) => v.trim().toLowerCase();
+  const connNames = new Set(m.conexiones.map((c) => low(c.name)));
+  const actionNames = new Set<string>();
+  for (const a of m.acciones) {
+    const rawAction = a as Record<string, unknown>;
+    const candidate: Record<string, unknown> = {};
+    for (const f of ACTION_FIELDS) if (rawAction[f] !== null && rawAction[f] !== undefined) candidate[f] = rawAction[f];
+    const dto = createActionSchema.safeParse(candidate);
+    const name = String(rawAction.name ?? "(sin nombre)");
+    if (!dto.success) errores.push(`Acción «${name}»: ${dto.error.issues.slice(0, 3).map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
+    else if (actionNames.has(low(dto.data.name))) errores.push(`Hay dos acciones llamadas «${dto.data.name}».`);
+    else actionNames.add(low(dto.data.name));
+    if (typeof a.conexion === "string" && a.conexion.trim() && !connNames.has(low(a.conexion))) errores.push(`La acción «${name}» usa la conexión «${a.conexion}», que no está en el paquete.`);
+  }
+  for (const w of m.webhooks) if (!actionNames.has(low(w.accion))) errores.push(`El webhook «${w.name}» ejecuta la acción «${w.accion}», que no está en el paquete.`);
+  if (!m.conexiones.length && !m.acciones.length) errores.push("El paquete está vacío: necesita al menos una conexión o una acción.");
+  return { ok: !errores.length, errores, resumen: { conexiones: m.conexiones.length, acciones: m.acciones.length, webhooks: m.webhooks.length } };
+}
 
 /**
  * Importa un manifiesto. Con `apply:false` (por defecto) solo devuelve el plan.
  * Las acciones y conexiones se emparejan por nombre: si existe se actualiza, si no se crea.
  */
-export async function importIntegration(companyId: string, raw: unknown, opts: { apply?: boolean } = {}) {
+export async function importIntegration(companyId: string, raw: unknown, opts: ImportOptions = {}) {
   let input: unknown = raw;
   if (typeof raw === "string") {
     try {
@@ -163,15 +214,18 @@ export async function importIntegration(companyId: string, raw: unknown, opts: {
   }
   const manifest = parsed.data;
 
-  const [connections, actions, products] = await Promise.all([
+  const [connections, actions, products, hooks] = await Promise.all([
     prisma.httpConnection.findMany({ where: { companyId }, select: { id: true, name: true, authSecret: true } }),
     prisma.httpAction.findMany({ where: { companyId }, select: { id: true, name: true } }),
     prisma.product.findMany({ where: { companyId }, select: { id: true, name: true } }),
+    prisma.outgoingWebhook.findMany({ where: { companyId }, select: { id: true, name: true } }),
   ]);
   const low = (v: string) => v.trim().toLowerCase();
   const connByName = new Map(connections.map((c) => [low(c.name), c]));
   const actionByName = new Map(actions.map((a) => [low(a.name), a]));
   const productByName = new Map(products.map((p) => [low(p.name), p]));
+  const hookByName = new Map(hooks.map((h) => [low(h.name), h]));
+  const safe = opts.safeDefaults === true;
 
   const plan: PlanItem[] = [];
   const avisos: string[] = [];
@@ -224,7 +278,28 @@ export async function importIntegration(companyId: string, raw: unknown, opts: {
     manifestActionNames.add(low(dto.data.name));
     const existing = actionByName.get(low(dto.data.name));
     prepared.push({ dto: dto.data, conexion, existingId: existing?.id ?? null });
-    plan.push({ tipo: "accion", nombre: dto.data.name, operacion: existing ? "actualizar" : "crear", detalle: existing ? "Reemplaza la configuración actual (queda en el historial y se puede restaurar)." : undefined });
+    plan.push({
+      tipo: "accion",
+      nombre: dto.data.name,
+      operacion: existing ? "actualizar" : "crear",
+      detalle: existing
+        ? `Reemplaza la configuración actual (queda en el historial y se puede restaurar).${safe ? " El acceso del agente queda como está." : ""}`
+        : safe && dto.data.agentEnabled
+          ? "Nace SIN acceso del agente: pruébala y actívala en su pestaña «Agente»."
+          : undefined,
+    });
+  }
+
+  // Webhooks salientes: su acción debe venir en el paquete o existir ya.
+  const preparedHooks: Array<{ name: string; eventos: string[]; accion: string; existingId: string | null }> = [];
+  for (const w of manifest.webhooks) {
+    if (!manifestActionNames.has(low(w.accion)) && !actionByName.has(low(w.accion))) {
+      errores.push(`El webhook «${w.name}» ejecuta la acción «${w.accion}», que no está en el manifiesto ni existe en este negocio.`);
+      continue;
+    }
+    const existing = hookByName.get(low(w.name));
+    preparedHooks.push({ name: w.name, eventos: w.eventos, accion: w.accion, existingId: existing?.id ?? null });
+    plan.push({ tipo: "webhook", nombre: w.name, operacion: existing ? "actualizar" : "crear", detalle: existing ? "Se actualizan sus eventos y su acción. No se enciende ni se apaga." : safe ? "Nace APAGADO: enciéndelo en Webhooks cuando la integración esté probada." : undefined });
   }
 
   // Referencias a otras acciones (origen de un dato, regla de error) que no existirán.
@@ -240,10 +315,11 @@ export async function importIntegration(companyId: string, raw: unknown, opts: {
 
   const apply = opts.apply === true;
   if (!apply || errores.length) {
-    return { aplicado: false, plan, avisos, errores, nota: errores.length ? "Hay errores: corrige el manifiesto. No se cambió nada." : "Vista previa: no se cambió nada. Para aplicar, repite con aplicar." };
+    return { aplicado: false, plan, avisos, errores, creados: null as ImportCreated | null, nota: errores.length ? "Hay errores: corrige el manifiesto. No se cambió nada." : "Vista previa: no se cambió nada. Para aplicar, repite con aplicar." };
   }
 
-  await runAsActor(`${currentActor()} · importación`, async () => {
+  const creados: ImportCreated = { connectionIds: [], actionIds: [], webhookIds: [] };
+  await runAsActor(`${currentActor()} · ${safe ? "catálogo" : "importación"}`, async () => {
     for (const c of manifest.conexiones) {
       const existing = connByName.get(low(c.name));
       if (existing) {
@@ -265,13 +341,31 @@ export async function importIntegration(companyId: string, raw: unknown, opts: {
           signRequests: c.signRequests ?? false,
         });
         connByName.set(low(c.name), { id: created.id, name: created.name, authSecret: null });
+        creados.connectionIds.push(created.id);
       }
     }
     for (const p of prepared) {
       const connectionId = p.conexion ? connByName.get(low(p.conexion))?.id ?? null : null;
-      if (p.existingId) await updateAction(companyId, p.existingId, { ...p.dto, connectionId }, { change: "RESTORE" });
-      else await createAction(companyId, { ...p.dto, connectionId });
+      if (p.existingId) {
+        // Con valores seguros, actualizar un paquete no le da ni le quita el acceso al agente.
+        const { agentEnabled: _keep, ...rest } = p.dto;
+        await updateAction(companyId, p.existingId, safe ? { ...rest, connectionId } : { ...p.dto, connectionId }, { change: "RESTORE" });
+        actionByName.set(low(p.dto.name), { id: p.existingId, name: p.dto.name });
+      } else {
+        const created = await createAction(companyId, { ...p.dto, connectionId, ...(safe ? { agentEnabled: false } : {}) });
+        actionByName.set(low(p.dto.name), { id: created.id, name: created.name });
+        creados.actionIds.push(created.id);
+      }
+    }
+    for (const w of preparedHooks) {
+      const actionId = actionByName.get(low(w.accion))?.id;
+      if (!actionId) continue;
+      if (w.existingId) await updateWebhook(companyId, w.existingId, { events: w.eventos, actionId });
+      else {
+        const created = await createWebhook(companyId, { name: w.name, events: w.eventos, actionId, active: !safe });
+        creados.webhookIds.push(created.id);
+      }
     }
   });
-  return { aplicado: true, plan, avisos, errores: [] as string[], nota: "Importación aplicada. Revisa las credenciales de las conexiones nuevas y prueba cada acción antes de usarla." };
+  return { aplicado: true, plan, avisos, errores: [] as string[], creados, nota: "Importación aplicada. Revisa las credenciales de las conexiones nuevas y prueba cada acción antes de usarla." };
 }

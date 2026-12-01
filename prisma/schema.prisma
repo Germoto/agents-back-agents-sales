@@ -235,6 +235,7 @@ model Company {
   outgoingWebhooks     OutgoingWebhook[]
   secureLinks          SecureLink[]
   inboundApiKeys InboundApiKey[]
+  installedIntegrations InstalledIntegration[]
 }
 
 // Config singleton a nivel plataforma (no por tenant). Hoy guarda los rubros
@@ -2393,6 +2394,42 @@ model HttpActionRun {
 // para ESCRIBIR una credencial (conexión nueva o rotación) o para VER una vez un secreto
 // (firma de un webhook, clave de la API entrante). Así el Copiloto nunca toca secretos.
 // Se guarda solo la huella del token.
+// Catálogo de integraciones (lo administra el superadmin): cada fila es un paquete
+// reutilizable (conexión, acciones, instrucciones y webhooks) SIN credenciales.
+model IntegrationTemplate {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  slug        String   @unique
+  name        String
+  description String?
+  category    String?
+  // Sube sola cada vez que cambia el manifiesto.
+  version     Int      @default(1)
+  // Qué cambió en esta versión (lo ve el dueño antes de actualizar).
+  notes       String?
+  manifest    Json
+  published   Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+// Integración del catálogo instalada en un negocio. `items` guarda lo que la instalación
+// CREÓ ({connectionIds, actionIds, webhookIds}): es lo único que borra al desinstalar.
+model InstalledIntegration {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId   String   @db.Uuid
+  templateId  String?  @db.Uuid
+  slug        String
+  name        String
+  version     Int
+  items       Json     @default("{}")
+  installedBy String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, slug])
+}
+
 // Claves de la API entrante: con ellas un sistema externo le habla a FlowApp (enviar un
 // mensaje, mover un pedido…). Se guarda solo la huella; la clave se ve una sola vez.
 model InboundApiKey {

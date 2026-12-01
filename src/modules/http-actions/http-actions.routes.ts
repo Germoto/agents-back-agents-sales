@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { Router, Request, Response } from "express";
 import { asyncHandler } from "../../lib/async-handler";
 import { validate } from "../../middlewares/validate";
@@ -40,6 +41,9 @@ import {
   updateConnection,
 } from "./http-actions.service";
 
+import { installFromCatalog, listCatalog, uninstallFromCatalog } from "../integration-catalog/integration-catalog.service";
+import { testIntegration } from "./integration-test.service";
+
 const router = Router();
 
 router.use(requireAuth, requireRole("ADMIN", "SUPERADMIN"));
@@ -81,6 +85,39 @@ router.delete(
   validate({ params: idParamsSchema }),
   asyncHandler(async (req: Request, res: Response) => {
     res.json({ success: true, data: await deleteConnection(req.user!.companyId, String(req.params.id)) });
+  }),
+);
+
+// --- Catálogo de integraciones (lo publica el superadmin) ---
+const applyBody = z.object({ apply: z.boolean().optional() });
+const slugParams = z.object({ slug: z.string().trim().min(2).max(60) });
+router.get(
+  "/catalog",
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await listCatalog(req.user!.companyId) });
+  }),
+);
+// Sin `apply` devuelve la vista previa; con `apply:true` instala o actualiza.
+router.post(
+  "/catalog/:slug/install",
+  validate({ params: slugParams, body: applyBody }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await installFromCatalog(req.user!.companyId, String(req.params.slug), { apply: req.body.apply === true }) });
+  }),
+);
+router.post(
+  "/catalog/:slug/uninstall",
+  validate({ params: slugParams, body: applyBody }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await uninstallFromCatalog(req.user!.companyId, String(req.params.slug), { apply: req.body.apply === true }) });
+  }),
+);
+// Prueba todas las acciones de una conexión (entorno de prueba si lo tiene).
+router.post(
+  "/connections/:id/test-all",
+  validate({ params: idParamsSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await testIntegration(req.user!.companyId, String(req.params.id)) });
   }),
 );
 

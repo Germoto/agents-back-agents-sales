@@ -52,6 +52,7 @@ import storefrontRoutes from "../modules/storefront/storefront.routes";
 import downloadPublicRoutes from "../modules/product-files/download.public.routes";
 import uploadLinkPublicRoutes from "../modules/product-files/upload-link.public.routes";
 import secureLinksPublicRoutes from "../modules/secure-links/secure-links.public.routes";
+import integrationCatalogAdminRoutes from "../modules/integration-catalog/integration-catalog.admin.routes";
 import inboundApiRoutes from "../modules/inbound-api/inbound-api.routes";
 import inboundKeysRoutes from "../modules/inbound-api/inbound-keys.routes";
 import { billingGuard } from "../middlewares/billing.middleware";
@@ -137,6 +138,8 @@ router.use("/dashboard", billingGuard(), dashboardRoutes);
 router.use("/reports", billingGuard({ module: "REPORTS" }), reportsRoutes);
 // Estado de activación / onboarding (checklist + % de avance)
 router.use("/setup", setupRoutes);
+// Catálogo de integraciones (superadmin). Va antes del router general de la consola.
+router.use("/control-room-7m4x/integration-templates", integrationCatalogAdminRoutes);
 router.use("/control-room-7m4x", adminConsoleRoutes);
 // Gestión de endpoints de webhook (CRUD para admins)
 // Configuración de endpoints de webhook (módulo de paquete). El procesamiento
