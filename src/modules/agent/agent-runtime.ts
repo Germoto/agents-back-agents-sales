@@ -8,7 +8,7 @@ import { chatCompletion, type ChatMessage } from "../../lib/openai";
 import { buildSystemPrompt } from "./agent-prompt";
 import { HUMAN_AGENT_TAG, REMINDER_TAG } from "./conversation.service";
 import { buildKnowledgeHint, trailingUserText } from "./faq-match";
-import { toolDefinitionsFor, executeTool, emailDeliveryAvailable, shippingOf, postponeAvailable, reportPaymentForReview, externalOrdersEnabled, type TurnContext } from "./agent-tools";
+import { toolDefinitionsFor, executeTool, emailDeliveryAvailable, shippingOf, postponeAvailable, reportPaymentForReview, externalOrdersEnabled, agentHttpActionsOf, chatScopeOf, type TurnContext } from "./agent-tools";
 import { currentOrderFor } from "../orders/order-money";
 import { agentStoreLinks } from "../storefront/storefront-public-url";
 import type { PromptExtras } from "./agent-prompt";
@@ -627,6 +627,12 @@ export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Pr
   let internalNoteRetried = false;
   let toolNameRetried = false;
   let disownRetried = false;
+  // Alcance de acciones externas por anuncio: el anuncio de origen del cliente se carga
+  // solo si alguna acción lo usa (para los demás negocios no hay consulta extra).
+  if (agentHttpActionsOf(ctx.config).some((a) => a.scope?.adSourceIds.length)) {
+    const c = await prisma.customer.findUnique({ where: { id: ctx.customerId }, select: { adSourceId: true, lastAdSourceId: true } }).catch(() => null);
+    ctx.adSourceIds = [c?.adSourceId, c?.lastAdSourceId].filter((x): x is string => !!x);
+  }
   const toolNames = new Set(toolDefinitionsFor(ctx.config).map((t) => t.function.name.toLowerCase()));
   let mpLinkGuardTried = false;
   const postponeGuardOn = postponeAvailable(ctx.config);
@@ -639,7 +645,8 @@ export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Pr
       baseUrl: ctx.config.openai.baseUrl,
       temperature: ctx.config.openai.temperature,
       messages,
-      tools: toolDefinitionsFor(ctx.config),
+      // El producto en foco puede cambiar dentro del turno: el alcance se recalcula en cada vuelta.
+      tools: toolDefinitionsFor(ctx.config, chatScopeOf(ctx)),
       toolChoice:
         i === 0 && forceValidation
           ? { type: "function", function: { name: "validar_pago" } }

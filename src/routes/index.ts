@@ -51,6 +51,7 @@ import storefrontPublicRoutes from "../modules/storefront/storefront.public.rout
 import storefrontRoutes from "../modules/storefront/storefront.routes";
 import downloadPublicRoutes from "../modules/product-files/download.public.routes";
 import uploadLinkPublicRoutes from "../modules/product-files/upload-link.public.routes";
+import secureLinksPublicRoutes from "../modules/secure-links/secure-links.public.routes";
 import { billingGuard } from "../middlewares/billing.middleware";
 
 const router = Router();
@@ -145,6 +146,8 @@ router.use("/public/store", storefrontPublicRoutes);
 router.use("/public/dl", downloadPublicRoutes);
 // Enlace temporal de subida a un producto (Copiloto/MCP; sin auth, token JWT de 30 min).
 router.use("/public/upload", uploadLinkPublicRoutes);
+// Enlaces seguros de un solo uso (credenciales y secretos): sin login, el token es el permiso.
+router.use("/public/secure-link", secureLinksPublicRoutes);
 // Config pública del landing (animación 3D elegida por el superadmin)
 router.use("/public/landing", platformConfigPublicRoutes);
 // Billing del tenant (Mi plan, canje de vales, créditos). Debe funcionar

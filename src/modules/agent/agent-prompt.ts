@@ -603,7 +603,8 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
         .filter(Boolean)
         .join(" · ")
     : "";
-  const httpActions = agentHttpActionsOf(config);
+  // Acciones con alcance: en el texto del prompt solo se nombran las que aplican al producto en foco.
+  const httpActions = agentHttpActionsOf(config).filter((a) => !a.scope || a.scope.productIds.includes(state.selectedProductId ?? ""));
   const rules = Array.isArray(config.agent.rules) ? config.agent.rules : [];
   const paymentMode = config.payment.paymentMode; // before_delivery | cash_on_delivery | manual
   const vertical = (config.business as { vertical?: string }).vertical;

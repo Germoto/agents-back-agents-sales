@@ -69,6 +69,7 @@ const manifestSchema = z.object({
         timeoutMs: z.number().int().min(1000).max(30000).optional().default(15000),
         agentInstructions: z.string().max(1500).optional().nullable(),
         testBaseUrl: z.string().trim().max(500).optional().nullable(),
+        allowedHosts: z.array(z.string().max(120)).max(10).optional().default([]),
       }),
     )
     .max(20)
@@ -111,7 +112,7 @@ export async function exportIntegration(companyId: string, scope: { connectionId
         } else headers[k] = String(v ?? "");
       }
       if (c.authType !== "NONE") avisos.push(`La credencial de «${c.name}» no viaja en el manifiesto: al importar hay que escribirla en el panel.`);
-      return { name: c.name, baseUrl: c.baseUrl, authType: c.authType, authName: c.authName, headers, timeoutMs: c.timeoutMs, agentInstructions: c.agentInstructions, testBaseUrl: c.testBaseUrl };
+      return { name: c.name, baseUrl: c.baseUrl, authType: c.authType, authName: c.authName, headers, timeoutMs: c.timeoutMs, agentInstructions: c.agentInstructions, testBaseUrl: c.testBaseUrl, allowedHosts: Array.isArray(c.allowedHosts) ? c.allowedHosts : [] };
     });
 
   const acciones = chosen.map((a) => {
@@ -254,6 +255,8 @@ export async function importIntegration(companyId: string, raw: unknown, opts: {
           timeoutMs: c.timeoutMs,
           agentInstructions: c.agentInstructions ?? null,
           testBaseUrl: c.testBaseUrl ?? null,
+          // Solo en una conexión NUEVA: en una existente los dominios permitidos no se tocan.
+          allowedHosts: c.allowedHosts,
         });
         connByName.set(low(c.name), { id: created.id, name: created.name, authSecret: null });
       }

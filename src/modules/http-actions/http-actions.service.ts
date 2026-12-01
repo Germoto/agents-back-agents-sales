@@ -11,7 +11,7 @@ import { asCreateOrderConfig } from "../orders/external-order.service";
 import { isHiddenNumber } from "../whatsapp-groups/group-pacing";
 import { ensureBaseline, getRevision, recordRevision, type RevisionChange } from "./integration-revisions.service";
 import { createActionSchema, createConnectionSchema, updateActionSchema, updateConnectionSchema } from "./http-actions.schemas";
-import { runHttpAction, toRunnableConnection, toRunnableRequest, type HttpRunSource } from "./http-action-runner";
+import { cleanHosts, runHttpAction, toRunnableConnection, toRunnableRequest, type HttpRunSource } from "./http-action-runner";
 
 // ---------------------------------------------------------------------------
 // Conexiones
@@ -36,6 +36,7 @@ const connectionSelect = {
   testBaseUrl: true,
   testAuthSecret: true,
   useTest: true,
+  allowedHosts: true,
   createdAt: true,
   updatedAt: true,
   _count: { select: { actions: true } },
@@ -90,6 +91,7 @@ export async function createConnection(companyId: string, dto: CreateConnectionD
       testBaseUrl: dto.testBaseUrl?.trim() || null,
       testAuthSecret: dto.testAuthSecret?.trim() ? encryptCredential(dto.testAuthSecret.trim()) : null,
       useTest: Boolean(dto.useTest && dto.testBaseUrl?.trim()),
+      allowedHosts: cleanHosts(dto.allowedHosts ?? []),
     },
     select: connectionSelect,
   });
@@ -113,6 +115,7 @@ export async function updateConnection(companyId: string, id: string, dto: Updat
   if (dto.agentInstructions !== undefined) data.agentInstructions = dto.agentInstructions?.trim() || null;
   if (dto.testBaseUrl !== undefined) data.testBaseUrl = dto.testBaseUrl?.trim() || null;
   if (dto.useTest !== undefined) data.useTest = dto.useTest;
+  if (dto.allowedHosts !== undefined) data.allowedHosts = cleanHosts(dto.allowedHosts ?? []);
   // Credencial de prueba: mismas reglas que la principal (undefined / "" = no tocar; null = borrar).
   if (dto.testAuthSecret === null) data.testAuthSecret = null;
   else if (typeof dto.testAuthSecret === "string" && dto.testAuthSecret.trim()) data.testAuthSecret = encryptCredential(dto.testAuthSecret.trim());
@@ -190,6 +193,7 @@ const actionSelect = {
   maxPerMinute: true,
   maxPerCustomerDay: true,
   createOrder: true,
+  scope: true,
   consecutiveFailures: true,
   lastRunAt: true,
   lastRunOk: true,
@@ -246,6 +250,34 @@ async function assertUniqueToolName(companyId: string, name: string, agentEnable
   }
 }
 
+export interface ActionScope {
+  productIds: string[];
+  adSourceIds: string[];
+}
+
+/** Alcance guardado → forma usable (null = sin alcance: la acción está siempre disponible). */
+export function asActionScope(raw: unknown): ActionScope | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as { productIds?: unknown; adSourceIds?: unknown };
+  const list = (v: unknown) => (Array.isArray(v) ? v.map((x) => String(x ?? "").trim()).filter(Boolean) : []);
+  const scope = { productIds: list(r.productIds), adSourceIds: list(r.adSourceIds) };
+  return scope.productIds.length || scope.adSourceIds.length ? scope : null;
+}
+
+/**
+ * ¿La acción aplica a este chat? Sin alcance, siempre. Con alcance, basta con que el chat
+ * trate de uno de sus productos O haya llegado por uno de sus anuncios.
+ */
+export function actionInScope(scope: ActionScope | null | undefined, chat: { productIds: string[]; adSourceIds: string[] }): boolean {
+  if (!scope) return true;
+  return scope.productIds.some((id) => chat.productIds.includes(id)) || scope.adSourceIds.some((id) => chat.adSourceIds.includes(id));
+}
+
+function scopeToStore(scope: { productIds?: string[]; adSourceIds?: string[] } | null | undefined): Prisma.InputJsonValue | typeof Prisma.JsonNull {
+  const s = asActionScope(scope);
+  return s ? (s as unknown as Prisma.InputJsonValue) : Prisma.JsonNull;
+}
+
 /** El producto del pedido debe ser del catálogo de este negocio. */
 async function assertOrderProduct(companyId: string, productId: string) {
   const p = await prisma.product.findFirst({ where: { id: productId, companyId }, select: { id: true } });
@@ -288,6 +320,7 @@ export async function createAction(companyId: string, dto: CreateActionDto, opts
       maxPerMinute: dto.maxPerMinute !== undefined ? dto.maxPerMinute : dto.agentEnabled ? DEFAULT_MAX_PER_MINUTE : null,
       maxPerCustomerDay: dto.maxPerCustomerDay !== undefined ? dto.maxPerCustomerDay : dto.agentEnabled ? DEFAULT_MAX_PER_CUSTOMER_DAY : null,
       createOrder: dto.createOrder ? (dto.createOrder as Prisma.InputJsonValue) : Prisma.JsonNull,
+      scope: scopeToStore(dto.scope),
     },
     select: actionSelect,
   });
@@ -343,6 +376,7 @@ export async function updateAction(companyId: string, id: string, dto: UpdateAct
   if (dto.requireConfirmation !== undefined) data.requireConfirmation = dto.requireConfirmation;
   if (dto.maxPerMinute !== undefined) data.maxPerMinute = dto.maxPerMinute ?? null;
   if (dto.maxPerCustomerDay !== undefined) data.maxPerCustomerDay = dto.maxPerCustomerDay ?? null;
+  if (dto.scope !== undefined) data.scope = scopeToStore(dto.scope);
   if (dto.createOrder !== undefined) {
     if (dto.createOrder) await assertOrderProduct(companyId, dto.createOrder.productId);
     data.createOrder = dto.createOrder ? (dto.createOrder as Prisma.InputJsonValue) : Prisma.JsonNull;
@@ -725,6 +759,7 @@ export async function listAgentActions(companyId: string) {
       saveVars: true,
       requireConfirmation: true,
       createOrder: true,
+      scope: true,
       connection: { select: { id: true, name: true, agentInstructions: true } },
     },
     orderBy: { createdAt: "asc" },
@@ -747,6 +782,7 @@ export async function listAgentActions(companyId: string) {
     saveVars: asSaveVars(r.saveVars),
     requireConfirmation: r.requireConfirmation,
     createOrder: asCreateOrderConfig(r.createOrder),
+    scope: asActionScope(r.scope),
     // Instrucciones de la integración (por conexión): van al prompt una vez por conexión.
     integration: r.connection?.agentInstructions?.trim() ? { id: r.connection.id, name: r.connection.name, instructions: r.connection.agentInstructions.trim() } : null,
   }));

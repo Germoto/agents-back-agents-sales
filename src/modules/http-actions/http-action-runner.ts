@@ -46,6 +46,40 @@ export interface RunnableConnection {
   timeoutMs: number;
   /** true = es el entorno de prueba de la conexión (se marca en el registro). */
   isTest?: boolean;
+  /** Dominios extra a los que la conexión puede mandar su credencial (además del de su URL base). */
+  allowedHosts?: string[];
+}
+
+const hostOf = (u: string | null | undefined): string | null => {
+  try {
+    return u ? new URL(u).host.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+};
+
+/** Limpia una lista de dominios escrita por el usuario: sin protocolo ni ruta, en minúsculas. */
+export function cleanHosts(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out = new Set<string>();
+  for (const x of raw) {
+    const v = String(x ?? "").trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+    if (/^[a-z0-9.-]+(:\d+)?$/.test(v) && v.includes(".")) out.add(v);
+  }
+  return [...out].slice(0, 10);
+}
+
+/**
+ * ¿La credencial de la conexión puede viajar a esta dirección? Solo al dominio de su
+ * URL base o a uno de sus dominios permitidos. Así una acción con una URL absoluta
+ * hacia otro servidor no puede llevarse la credencial. Una conexión sin URL base ni
+ * dominios permitidos no restringe (no hay contra qué comparar).
+ */
+export function credentialHostAllowed(conn: Pick<RunnableConnection, "baseUrl" | "allowedHosts">, finalUrl: string): boolean {
+  const allowed = [hostOf(conn.baseUrl), ...(conn.allowedHosts ?? [])].filter((h): h is string => !!h);
+  if (!allowed.length) return true;
+  const target = hostOf(finalUrl);
+  return !!target && allowed.includes(target);
 }
 
 export interface HttpRunResult {
@@ -115,6 +149,7 @@ export function toRunnableConnection(row: {
   authSecret?: string | null;
   headers: unknown;
   timeoutMs: number;
+  allowedHosts?: unknown;
   testBaseUrl?: string | null;
   testAuthSecret?: string | null;
   useTest?: boolean | null;
@@ -132,6 +167,7 @@ export function toRunnableConnection(row: {
       headers: asHeadersMap(row.headers),
       timeoutMs: row.timeoutMs,
       isTest: true,
+      allowedHosts: cleanHosts(row.allowedHosts),
     };
   }
   return {
@@ -141,6 +177,7 @@ export function toRunnableConnection(row: {
     authSecret: row.authSecret ?? null,
     headers: asHeadersMap(row.headers),
     timeoutMs: row.timeoutMs,
+    allowedHosts: cleanHosts(row.allowedHosts),
   };
 }
 
@@ -236,6 +273,10 @@ export function buildHttpRequest(req: RunnableRequest, conn: RunnableConnection 
     headers[renderVars(h.key, vars)] = renderVars(h.value, vars);
   }
   if (conn && secret) {
+    // La credencial solo viaja al dominio de la conexión (o a los que el dueño permitió).
+    if (!credentialHostAllowed(conn, url.toString())) {
+      throw new AppError(`Esta acción apunta a ${url.host}, que no es el dominio de su conexión. Por seguridad la credencial no se envía a otro servidor: usa una dirección de la misma conexión o agrega ese dominio en «Dominios permitidos» de la conexión.`, 422);
+    }
     if (conn.authType === "BEARER") headers.Authorization = `Bearer ${secret}`;
     else if (conn.authType === "HEADER") headers[conn.authName?.trim() || "X-API-Key"] = secret;
     else if (conn.authType === "QUERY") url.searchParams.set(conn.authName?.trim() || "api_key", secret);

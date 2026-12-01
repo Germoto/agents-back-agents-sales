@@ -11,7 +11,7 @@ import { VoiceError, cleanSpokenText, generateVoiceNote, voiceModelHasTags, voic
 import { loadVoiceApiKey } from "../agent-config/agent-config.service";
 import { matchProductFile } from "../../lib/product";
 import { isPlainAmount, planOptions } from "../products/product-plans";
-import { actionToolName, baseVars, contextVars, executeAction } from "../http-actions/http-actions.service";
+import { actionInScope, actionToolName, baseVars, contextVars, executeAction, type ActionScope } from "../http-actions/http-actions.service";
 import { isRequiredParam, paramToolProperty, validateAgentParams, type AgentParam } from "../http-actions/http-action-params";
 import { createExternalOrder, type CreateOrderConfig } from "../orders/external-order.service";
 import { errorMessageOf, matchErrorRule, selectResponse, textAt, varsToSave, type ErrorRule, type SaveVar } from "../http-actions/http-action-response";
@@ -318,7 +318,23 @@ function orderToolWithShipping(tool: ToolDefinition, cfg: ShippingConfig): ToolD
 }
 
 /** Nombres de las tools que se ocultan al modelo cuando no aplican al negocio. */
-export function toolDefinitionsFor(config: BotConfig): ToolDefinition[] {
+/** De qué trata el chat, para el alcance de las acciones externas (producto en foco y anuncio de origen). */
+export interface ChatScope {
+  productIds: string[];
+  adSourceIds: string[];
+}
+
+export function chatScopeOf(ctx: TurnContext): ChatScope {
+  const productIds = [ctx.state.selectedProductId, ctx.adFocusProductId].filter((x): x is string => !!x);
+  return { productIds: [...new Set(productIds)], adSourceIds: ctx.adSourceIds ?? [] };
+}
+
+/**
+ * Herramientas del agente. `chat` (opcional) aplica el alcance de las acciones externas:
+ * una acción limitada a ciertos productos o anuncios solo aparece en los chats que
+ * corresponden. Sin `chat` no se filtra nada (uso fuera de un turno).
+ */
+export function toolDefinitionsFor(config: BotConfig, chat?: ChatScope): ToolDefinition[] {
   const hidden = new Set<string>();
   if (!agencySearchAvailable(config)) hidden.add("buscar_agencias");
   if (!emailDeliveryAvailable(config)) hidden.add("entregar_por_correo");
@@ -346,7 +362,9 @@ export function toolDefinitionsFor(config: BotConfig): ToolDefinition[] {
       t.function.name === "registrar_pedido" || t.function.name === "registrar_pedido_carrito" ? orderToolWithShipping(t, shipCfg) : t,
     );
   }
-  const dynamic = agentHttpActionsOf(config).map(httpActionToolDef);
+  const dynamic = agentHttpActionsOf(config)
+    .filter((a) => !chat || actionInScope(a.scope, chat))
+    .map(httpActionToolDef);
   return dynamic.length ? [...base, ...dynamic] : base;
 }
 
@@ -393,6 +411,8 @@ export type AgentHttpAction = {
   integration?: { id: string; name: string; instructions: string } | null;
   /** «Crear pedido con la respuesta» (null = no crea pedido). */
   createOrder?: CreateOrderConfig | null;
+  /** Alcance por producto o anuncio (null = siempre disponible). */
+  scope?: ActionScope | null;
 };
 
 /**
@@ -740,6 +760,8 @@ export interface TurnContext {
   toolsCalled?: string[];
   /** Modo HYBRID: respuestas que el cliente dio en el chatbot de flujos (ficha del cliente). */
   customerFlowVars?: Record<string, string> | null;
+  /** Anuncios por los que llegó este cliente (solo se carga si alguna acción tiene alcance por anuncio). */
+  adSourceIds?: string[];
   /** Acciones con confirmación previa a las que YA se les pidió confirmar en este turno. */
   httpConfirmAsked?: string[];
   /** Acciones HTTP ya ejecutadas en ESTE turno, por acción + datos enviados (no se repite la misma llamada). */
@@ -3370,6 +3392,10 @@ export async function executeTool(
   if (name.startsWith("accion_")) {
     const action = agentHttpActionsOf(ctx.config).find((a) => a.toolName === name);
     if (!action) return JSON.stringify({ ok: false, error: `acción no disponible: ${name}` });
+    // Fuera de su alcance (otro producto u otro anuncio): no se ejecuta aunque el modelo la nombre.
+    if (!actionInScope(action.scope, chatScopeOf(ctx))) {
+      return JSON.stringify({ ok: false, error: "Esta acción no aplica a este chat.", nota: "No la uses aquí: corresponde a otro producto o a otra campaña. Sigue la conversación sin esa gestión." });
+    }
     return runAgentHttpAction(ctx, action, args);
   }
   switch (name) {

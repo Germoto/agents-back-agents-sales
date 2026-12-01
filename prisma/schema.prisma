@@ -233,6 +233,7 @@ model Company {
   integrationRevisions IntegrationRevision[]
   httpAlertConfig      HttpAlertConfig?
   outgoingWebhooks     OutgoingWebhook[]
+  secureLinks          SecureLink[]
 }
 
 // Config singleton a nivel plataforma (no por tenant). Hoy guarda los rubros
@@ -2268,6 +2269,9 @@ model HttpConnection {
   testBaseUrl       String?
   testAuthSecret    String?
   useTest           Boolean      @default(false)
+  // Dominios extra a los que esta conexión puede mandar su credencial, además del de
+  // su URL base y del de prueba (["pagos.mi-sistema.com"]). A cualquier otro no se envía.
+  allowedHosts      Json         @default("[]")
   createdAt  DateTime     @default(now())
   updatedAt  DateTime     @updatedAt
   company    Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
@@ -2321,6 +2325,10 @@ model HttpAction {
   // «Crear pedido con la respuesta»: {productId, total, adelanto?, moneda?, descripcion?,
   // referenciaExterna?, venceEn?} (rutas de la respuesta). null = no crea pedido.
   createOrder         Json?
+  // Alcance para el agente: {productIds?: [], adSourceIds?: []}. Con alcance, el agente
+  // solo ve la acción cuando el chat trata de uno de esos productos o llegó por uno de
+  // esos anuncios. null = disponible siempre.
+  scope               Json?
   // --- Límites de llamadas (null = sin límite) y estado de fallos para las alertas ---
   maxPerMinute        Int?
   maxPerCustomerDay   Int?
@@ -2370,6 +2378,26 @@ model HttpActionRun {
   @@index([companyId, createdAt])
   @@index([actionId, createdAt])
   @@index([actionId, customerId])
+}
+
+// Enlaces seguros de un solo uso (30 min): el dueño abre flowapp.pe/conectar/<token>
+// para ESCRIBIR una credencial (conexión nueva o rotación) o para VER una vez un secreto
+// (firma de un webhook, clave de la API entrante). Así el Copiloto nunca toca secretos.
+// Se guarda solo la huella del token.
+model SecureLink {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId String    @db.Uuid
+  // CONNECTION_SECRET | CONNECTION_TEST_SECRET | WEBHOOK_SECRET | INBOUND_KEY
+  kind      String
+  targetId  String?   @db.Uuid
+  tokenHash String    @unique
+  createdBy String
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  company   Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, createdAt])
 }
 
 // Webhooks salientes: FlowApp avisa a un sistema externo cuando pasa algo en el negocio

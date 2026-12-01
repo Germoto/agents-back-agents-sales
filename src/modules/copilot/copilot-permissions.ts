@@ -51,6 +51,9 @@ export function isReadCall(name: string, args: Args): boolean {
     case "crear_flujo":
     case "editar_flujo":
       return args.soloValidar === true;
+    // Sin confirmar: una consulta (GET) o la vista previa de una acción que escribe.
+    case "ejecutar_accion_http":
+      return args.confirmar !== true && args.avisarCliente !== true;
     // La vista previa de una importación no cambia nada.
     case "importar_integracion":
       return args.previsualizar !== false;

@@ -34,6 +34,18 @@ const testBaseUrlSchema = z
   .optional()
   .nullable();
 
+/** Dominios extra a los que la conexión puede mandar su credencial (sin https:// ni ruta). */
+const allowedHostsSchema = z.array(z.string().trim().min(3).max(120)).max(10).optional();
+
+/** Alcance de una acción para el agente (null = siempre disponible). */
+const scopeSchema = z
+  .object({
+    productIds: z.array(z.string().uuid()).max(50).optional().default([]),
+    adSourceIds: z.array(z.string().trim().min(1).max(80)).max(50).optional().default([]),
+  })
+  .optional()
+  .nullable();
+
 /** Límite de llamadas (null = sin límite). */
 const limitSchema = (max: number) => z.coerce.number().int().min(1).max(max).optional().nullable();
 
@@ -58,6 +70,7 @@ export const createConnectionSchema = z.object({
   /** Credencial de prueba en claro: se cifra al guardar ("" = no cambiar, null = borrar). */
   testAuthSecret: z.string().max(4000).optional().nullable(),
   useTest: z.boolean().optional(),
+  allowedHosts: allowedHostsSchema,
 });
 export type CreateConnectionDto = z.infer<typeof createConnectionSchema>;
 
@@ -79,6 +92,7 @@ export const updateConnectionSchema = z.object({
   testBaseUrl: testBaseUrlSchema,
   testAuthSecret: z.string().max(4000).optional().nullable(),
   useTest: z.boolean().optional(),
+  allowedHosts: allowedHostsSchema,
 });
 export type UpdateConnectionDto = z.infer<typeof updateConnectionSchema>;
 
@@ -137,6 +151,7 @@ export const createActionSchema = httpRequestSchema.extend({
   maxPerMinute: limitSchema(600),
   maxPerCustomerDay: limitSchema(500),
   createOrder: createOrderSchema.optional(),
+  scope: scopeSchema,
 });
 export type CreateActionDto = z.infer<typeof createActionSchema>;
 
@@ -169,6 +184,7 @@ export const updateActionSchema = z.object({
   maxPerMinute: limitSchema(600),
   maxPerCustomerDay: limitSchema(500),
   createOrder: createOrderSchema.optional(),
+  scope: scopeSchema,
 });
 export type UpdateActionDto = z.infer<typeof updateActionSchema>;
 
