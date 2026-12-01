@@ -6754,6 +6754,8 @@ export async function runCopilotTool(
             url: a.url,
             variableRespuesta: a.responseVar,
             agente: a.agentEnabled ? { tool: a.toolName, cuando: a.agentDescription, parametros: a.agentParams, unaVezPorCliente: a.oncePerCustomer } : null,
+            // Con el agente apagado los datos guardados se ven igual (tipo, reglas y origen).
+            ...(!a.agentEnabled && Array.isArray(a.agentParams) && a.agentParams.length ? { parametrosGuardados: a.agentParams, notaParametros: "Guardados pero sin efecto: la acción no está disponible para el agente (agentEnabled=false)." } : {}),
             llaveIdempotencia: a.idempotencyAuto ? { activa: true, cabecera: a.idempotencyHeader || "Idempotency-Key" } : { activa: false },
             ultimaEjecucion: a.lastRunAt ? { fecha: a.lastRunAt, ok: a.lastRunOk } : null,
             clavesRespuesta: a.lastResponseKeys ?? null,
