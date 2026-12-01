@@ -1,9 +1,11 @@
+import crypto from "crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
 import { decryptCredential, encryptCredential } from "../../lib/credentials-crypto";
 import type { FlatVars } from "../../lib/http-template";
 import type { CreateActionDto, CreateConnectionDto, HttpRequestDto, UpdateActionDto, UpdateConnectionDto } from "./http-actions.schemas";
+import { isHiddenNumber } from "../whatsapp-groups/group-pacing";
 import { runHttpAction, toRunnableConnection, toRunnableRequest, type HttpRunSource } from "./http-action-runner";
 
 // ---------------------------------------------------------------------------
@@ -112,6 +114,8 @@ const actionSelect = {
   agentParams: true,
   oncePerCustomer: true,
   agentResultHint: true,
+  idempotencyAuto: true,
+  idempotencyHeader: true,
   lastRunAt: true,
   lastRunOk: true,
   lastResponseKeys: true,
@@ -189,6 +193,8 @@ export async function createAction(companyId: string, dto: CreateActionDto): Pro
       agentParams: dto.agentParams ?? [],
       oncePerCustomer: dto.oncePerCustomer ?? false,
       agentResultHint: dto.agentResultHint?.trim() || null,
+      idempotencyAuto: dto.idempotencyAuto ?? false,
+      idempotencyHeader: dto.idempotencyHeader?.trim() || null,
     },
     select: actionSelect,
   });
@@ -228,6 +234,8 @@ export async function updateAction(companyId: string, id: string, dto: UpdateAct
   if (dto.agentParams !== undefined) data.agentParams = dto.agentParams ?? [];
   if (dto.oncePerCustomer !== undefined) data.oncePerCustomer = dto.oncePerCustomer;
   if (dto.agentResultHint !== undefined) data.agentResultHint = dto.agentResultHint?.trim() || null;
+  if (dto.idempotencyAuto !== undefined) data.idempotencyAuto = dto.idempotencyAuto;
+  if (dto.idempotencyHeader !== undefined) data.idempotencyHeader = dto.idempotencyHeader?.trim() || null;
   const row = await prisma.httpAction.update({ where: { id }, data, select: actionSelect });
   return withToolName(row);
 }
@@ -247,7 +255,89 @@ export async function deleteAction(companyId: string, id: string) {
 export async function loadRunnableAction(companyId: string, actionId: string) {
   const row = await prisma.httpAction.findFirst({ where: { id: actionId, companyId }, include: { connection: true } });
   if (!row) return null;
-  return { row, request: toRunnableRequest(row), connection: toRunnableConnection(row.connection) };
+  return { row, request: toRunnableRequest(row), connection: toRunnableConnection(row.connection), auto: (vars: FlatVars) => autoIdempotencyFor(row, vars) };
+}
+
+/**
+ * Llave de idempotencia automática de una acción (null si está apagada). La semilla es
+ * `<mensaje>:<acción>`; sin mensaje (prueba, entrega) se usa un id al azar: la cabecera
+ * sale igual, pero no hay reintento que deduplicar.
+ */
+export function autoIdempotencyFor(
+  row: { name: string; idempotencyAuto?: boolean | null; idempotencyHeader?: string | null },
+  vars: FlatVars,
+): { header: string; seed: string } | null {
+  if (!row.idempotencyAuto) return null;
+  const slug = actionToolName(row.name).replace(/^accion_/, "");
+  return { header: row.idempotencyHeader?.trim() || "Idempotency-Key", seed: `${vars.mensajeId || crypto.randomUUID()}:${slug}` };
+}
+
+/** Fecha y hora en la zona del negocio (AAAA-MM-DD y HH:mm), sin librería de fechas. */
+function localDateTime(now: Date, timeZone: string): { date: string; time: string } {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(now);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    return { date: `${get("year")}-${get("month")}-${get("day")}`, time: `${get("hour")}:${get("minute")}` };
+  } catch {
+    return { date: now.toISOString().slice(0, 10), time: now.toISOString().slice(11, 16) };
+  }
+}
+
+/**
+ * Variables de contexto (función pura): ids estables, teléfono normalizado, fecha y hora
+ * del negocio y canal. `telefonoValido` es false cuando el «teléfono» es un identificador
+ * de WhatsApp (número oculto / LID) o no parece un número real; ahí `telefonoE164` va vacío
+ * para que el sistema externo no guarde un número que no existe.
+ */
+export function contextVarsFrom(input: {
+  companyId?: string | null;
+  timezone?: string | null;
+  channel?: string | null;
+  messageId?: string | null;
+  phone?: string | null;
+  waIsLid?: boolean | null;
+  now?: Date;
+}): FlatVars {
+  const tz = input.timezone?.trim() || "America/Lima";
+  const { date, time } = localDateTime(input.now ?? new Date(), tz);
+  const digits = (input.phone ?? "").replace(/\D/g, "");
+  const valid = digits.length >= 8 && digits.length <= 15 && !isHiddenNumber(digits, input.waIsLid);
+  return {
+    mensajeId: input.messageId ?? "",
+    negocioId: input.companyId ?? "",
+    canal: input.channel?.trim() || "whatsapp",
+    telefonoE164: valid ? `+${digits}` : "",
+    telefonoValido: valid ? "true" : "false",
+    fechaHoy: date,
+    horaActual: time,
+    zonaHoraria: tz,
+  };
+}
+
+/** Variables de contexto leídas de la base (conversación, cliente y negocio). Nunca lanza. */
+export async function contextVars(input: { companyId: string; conversationId?: string | null; customerId?: string | null; timezone?: string | null }): Promise<FlatVars> {
+  const isUuid = (v?: string | null): v is string => !!v && /^[0-9a-f-]{36}$/i.test(v);
+  try {
+    const [convo, customer, company] = await Promise.all([
+      isUuid(input.conversationId)
+        ? prisma.conversation.findFirst({ where: { id: input.conversationId, companyId: input.companyId }, select: { lastInboundId: true, channel: true } })
+        : null,
+      isUuid(input.customerId)
+        ? prisma.customer.findFirst({ where: { id: input.customerId, companyId: input.companyId }, select: { phone: true, waIsLid: true } })
+        : null,
+      input.timezone ? null : prisma.company.findUnique({ where: { id: input.companyId }, select: { timezone: true } }),
+    ]);
+    return contextVarsFrom({
+      companyId: input.companyId,
+      timezone: input.timezone ?? company?.timezone ?? null,
+      channel: convo?.channel ?? null,
+      messageId: convo?.lastInboundId ?? null,
+      phone: customer?.phone ?? null,
+      waIsLid: customer?.waIsLid ?? null,
+    });
+  } catch {
+    return contextVarsFrom({ companyId: input.companyId, timezone: input.timezone ?? null });
+  }
 }
 
 /** Variables base del negocio/cliente para cualquier petición. */
@@ -266,6 +356,9 @@ export function baseVars(input: {
     correo: input.customer?.email ?? "",
     cliente_id: input.customer?.id ?? "",
     conversacion_id: input.conversationId ?? "",
+    // Alias con el nombre nuevo (los de arriba siguen funcionando).
+    clienteId: input.customer?.id ?? "",
+    conversacionId: input.conversationId ?? "",
     producto: input.product?.name ?? "",
     producto_id: input.product?.id ?? "",
     precio: input.product?.price != null ? String(input.product.price) : "",
@@ -277,8 +370,9 @@ export function baseVars(input: {
 
 /** Variables de prueba (contacto ficticio) para el botón Probar. */
 export async function testVars(companyId: string, overrides: FlatVars = {}): Promise<FlatVars> {
-  const company = await prisma.company.findUnique({ where: { id: companyId }, select: { name: true } });
+  const company = await prisma.company.findUnique({ where: { id: companyId }, select: { name: true, timezone: true } });
   return {
+    ...contextVarsFrom({ companyId, timezone: company?.timezone ?? null, channel: "whatsapp", messageId: "prueba", phone: "51999999999" }),
     ...baseVars({
       companyName: company?.name ?? "",
       customer: { id: "00000000-0000-0000-0000-000000000000", name: "Ana Torres", phone: "51999999999", email: "ana@ejemplo.com" },
@@ -312,6 +406,7 @@ export async function executeAction(input: ExecuteActionInput) {
     source: input.source,
     refs: input.refs,
     idempotencyKey: input.idempotencyKey ?? null,
+    autoIdempotency: loaded.auto(input.vars),
   });
   return { action: loaded.row, result };
 }

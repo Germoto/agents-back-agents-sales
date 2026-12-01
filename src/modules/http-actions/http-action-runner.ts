@@ -8,6 +8,7 @@
  * dinámica del agente IA (AGENT).
  */
 
+import crypto from "crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { decryptCredential } from "../../lib/credentials-crypto";
@@ -290,6 +291,31 @@ export interface RunHttpActionOptions {
   refs?: { customerId?: string | null; conversationId?: string | null; receiptId?: string | null; productId?: string | null };
   /** Si existe un run OK con esta clave, se devuelve su resultado sin volver a llamar. */
   idempotencyKey?: string | null;
+  /** Llave de idempotencia automática hacia la API externa (cabecera). Ver `autoIdempotencyValue`. */
+  autoIdempotency?: { header: string; seed: string } | null;
+}
+
+/** Métodos que escriben: solo en ellos se manda la llave de idempotencia. */
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/**
+ * Valor de la llave automática: `<semilla>:<huella>`. La semilla es mensaje:acción y la
+ * huella sale de la petición ya armada (método + URL + cuerpo): un reintento idéntico
+ * repite la llave y dos operaciones distintas de la misma acción (dos reservas) no chocan.
+ */
+export function autoIdempotencyValue(seed: string, method: string, url: string, body: string | null): string {
+  const hash = crypto.createHash("sha256").update(`${method}\n${url}\n${body ?? ""}`).digest("hex").slice(0, 12);
+  return `${seed}:${hash}`.slice(0, 200);
+}
+
+/** Agrega la cabecera de idempotencia si corresponde y el dueño no puso ya una con ese nombre. */
+function applyAutoIdempotency(built: ReturnType<typeof buildHttpRequest>, method: string, auto: RunHttpActionOptions["autoIdempotency"]): void {
+  if (!auto || !WRITE_METHODS.has(method.toUpperCase())) return;
+  const name = auto.header.trim() || "Idempotency-Key";
+  if (Object.keys(built.headers).some((k) => k.toLowerCase() === name.toLowerCase())) return;
+  const value = autoIdempotencyValue(auto.seed, method.toUpperCase(), built.url, built.body);
+  built.headers[name] = value;
+  built.masked.headers[name] = value;
 }
 
 export async function runHttpAction(opts: RunHttpActionOptions): Promise<HttpRunResult> {
@@ -320,6 +346,7 @@ export async function runHttpAction(opts: RunHttpActionOptions): Promise<HttpRun
   let result: HttpRunResult;
   try {
     built = buildHttpRequest(request, connection, vars);
+    applyAutoIdempotency(built, request.method, opts.autoIdempotency);
     const res = await safeFetch(built.url, {
       method: request.method,
       headers: built.headers,

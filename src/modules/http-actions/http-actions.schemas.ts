@@ -65,6 +65,16 @@ export const agentParamsSchema = z
   )
   .max(8, "Máximo 8 parámetros");
 
+/** Nombre de la cabecera de idempotencia (vacío o null = «Idempotency-Key»). */
+const idempotencyHeaderSchema = z
+  .string()
+  .trim()
+  .max(60)
+  .regex(/^[A-Za-z0-9-]*$/, "Solo letras, números y guiones (ej. Idempotency-Key)")
+  .refine((v) => !["authorization", "x-api-key", "api-key", "content-type", "host"].includes(v.toLowerCase()), "Ese nombre de cabecera está reservado")
+  .optional()
+  .nullable();
+
 /** Petición "inline" (igual que una acción, sin nombre): la usa el bloque de flujo y el test sin guardar. */
 export const httpRequestSchema = z.object({
   connectionId: z.string().uuid().optional().nullable(),
@@ -87,6 +97,8 @@ export const createActionSchema = httpRequestSchema.extend({
   agentParams: agentParamsSchema.optional().default([]),
   oncePerCustomer: z.boolean().optional().default(false),
   agentResultHint: z.string().trim().max(400).optional().nullable(),
+  idempotencyAuto: z.boolean().optional().default(false),
+  idempotencyHeader: idempotencyHeaderSchema,
 });
 export type CreateActionDto = z.infer<typeof createActionSchema>;
 
@@ -108,6 +120,8 @@ export const updateActionSchema = z.object({
   agentParams: agentParamsSchema.optional(),
   oncePerCustomer: z.boolean().optional(),
   agentResultHint: z.string().trim().max(400).optional().nullable(),
+  idempotencyAuto: z.boolean().optional(),
+  idempotencyHeader: idempotencyHeaderSchema,
 });
 export type UpdateActionDto = z.infer<typeof updateActionSchema>;
 

@@ -2281,6 +2281,11 @@ model HttpAction {
   agentParams      Json              @default("[]")
   oncePerCustomer  Boolean           @default(false)
   agentResultHint  String?
+  // Llave de idempotencia automática: en POST/PUT/PATCH/DELETE manda una cabecera
+  // (por defecto «Idempotency-Key») = mensaje:acción:huella de la petición, para que
+  // un reintento no duplique la operación en el sistema externo.
+  idempotencyAuto   Boolean          @default(false)
+  idempotencyHeader String?
   lastRunAt        DateTime?
   lastRunOk        Boolean?
   // Claves aplanadas de la última prueba (autocompletado de {{api.…}} en el panel).

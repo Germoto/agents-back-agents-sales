@@ -62,7 +62,7 @@ import { getAvailableSlots, isSlotAvailable, formatSlotLabel } from "../bookings
 import { calendarLinksMessage } from "../bookings/calendar.service";
 import { createBooking, reasonMessage } from "../bookings/bookings.service";
 import { symbolFor } from "../../lib/currency";
-import { baseVars, loadRunnableAction } from "../http-actions/http-actions.service";
+import { baseVars, contextVars, loadRunnableAction } from "../http-actions/http-actions.service";
 import { autoGroupAdd } from "../whatsapp-groups/whatsapp-groups.service";
 import { mediaKindFromUrl, sendGroupMessage } from "../whatsapp-groups/whatsapp-group-chat.service";
 import { runHttpAction, toRunnableConnection, toRunnableRequest } from "../http-actions/http-action-runner";
@@ -1302,12 +1302,13 @@ async function runChain(flow: LoadedFlow, entryNodeId: string, io: FlowIO): Prom
                 customer: { id: io.customerId, name: io.customerName, phone: io.customerPhone, email: customer?.email ?? null },
                 conversationId: io.conversationId,
               }),
+              ...(await contextVars({ companyId: io.companyId, conversationId: io.conversationId, customerId: io.customerId, timezone: io.timezone })),
               ...(fs.variables ?? {}),
             };
-            let runnable: { actionId: string | null; request: ReturnType<typeof toRunnableRequest>; connection: ReturnType<typeof toRunnableConnection> } | null = null;
+            let runnable: { actionId: string | null; request: ReturnType<typeof toRunnableRequest>; connection: ReturnType<typeof toRunnableConnection>; auto?: { header: string; seed: string } | null } | null = null;
             if (data.actionId) {
               const loaded = await loadRunnableAction(io.companyId, data.actionId);
-              if (loaded) runnable = { actionId: loaded.row.id, request: { ...loaded.request, responseVar }, connection: loaded.connection };
+              if (loaded) runnable = { actionId: loaded.row.id, request: { ...loaded.request, responseVar }, connection: loaded.connection, auto: loaded.auto(vars) };
               else errorText = "la acción guardada ya no existe";
             } else if (data.request?.url?.trim()) {
               const conn = data.request.connectionId
@@ -1330,6 +1331,7 @@ async function runChain(flow: LoadedFlow, entryNodeId: string, io: FlowIO): Prom
                 vars,
                 source: "FLOW",
                 refs: { customerId: io.customerId, conversationId: io.conversationId },
+                autoIdempotency: runnable.auto ?? null,
               });
               ok = r.ok;
               outVars = r.vars;

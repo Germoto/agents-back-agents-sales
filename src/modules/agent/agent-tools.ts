@@ -11,7 +11,7 @@ import { VoiceError, cleanSpokenText, generateVoiceNote, voiceModelHasTags, voic
 import { loadVoiceApiKey } from "../agent-config/agent-config.service";
 import { matchProductFile } from "../../lib/product";
 import { isPlainAmount, planOptions } from "../products/product-plans";
-import { baseVars, executeAction } from "../http-actions/http-actions.service";
+import { baseVars, contextVars, executeAction } from "../http-actions/http-actions.service";
 import { renderSingleBrace, type FlatVars } from "../../lib/http-template";
 import { extOf, isDocumentExt } from "../../lib/document-types";
 import { Prisma, ScheduledMessageType } from "@prisma/client";
@@ -416,9 +416,12 @@ async function runAgentHttpAction(ctx: TurnContext, action: AgentHttpAction, arg
   // El runtime ya empujó ESTA llamada a toolsCalled: las anteriores son calls - 1.
   const allCalls = (ctx.toolsCalled ?? []).filter((n) => n.startsWith("accion_"));
   const previousCalls = Math.max(0, allCalls.length - 1);
-  // Misma acción repetida en el turno: devolver lo ya obtenido sin volver a llamar a la API.
-  if (allCalls.slice(0, -1).includes(action.toolName) && results[slug]) {
-    return JSON.stringify({ ok: true, repetida: true, datos: results[slug], nota: `Ya ejecutaste esta acción en este turno: usa estos datos, no la vuelvas a llamar. ${resultHint}` });
+  // Misma acción con los MISMOS datos repetida en el turno: devolver lo ya obtenido sin
+  // volver a llamar a la API. Con datos distintos (otra fecha, otra reserva) sí se llama.
+  const callKey = `${action.toolName}|${JSON.stringify(action.params.map((p) => [p.name, String(args[p.name] ?? "").trim()]))}`;
+  const cached = ctx.httpCallCache?.[callKey];
+  if (cached) {
+    return JSON.stringify({ ok: true, repetida: true, datos: cached, nota: `Ya ejecutaste esta acción con estos mismos datos en este turno: usa este resultado, no la vuelvas a llamar. ${resultHint}` });
   }
   if (previousCalls >= MAX_HTTP_ACTIONS_PER_TURN) {
     return JSON.stringify({ ok: false, error: `Ya ejecutaste ${MAX_HTTP_ACTIONS_PER_TURN} acciones externas en este turno.`, nota: "Responde al cliente con lo que ya tienes; si falta algo, continúa en el siguiente mensaje." });
@@ -443,6 +446,7 @@ async function runAgentHttpAction(ctx: TurnContext, action: AgentHttpAction, arg
       conversationId: ctx.conversationId,
       product: product ? { id: product.id, name: product.name, price: product.price } : null,
     }),
+    ...(await contextVars({ companyId: ctx.companyId, conversationId: ctx.conversationId, customerId: ctx.customerId, timezone: ctx.config.business.timezone ?? null })),
     ...(ctx.customerFlowVars ?? {}),
   };
   for (const p of action.params) if (p?.name) vars[`param.${p.name}`] = String(args[p.name] ?? "");
@@ -464,6 +468,7 @@ async function runAgentHttpAction(ctx: TurnContext, action: AgentHttpAction, arg
       });
     }
     ctx.state.httpResults = { ...results, [slug]: result.vars };
+    ctx.httpCallCache = { ...(ctx.httpCallCache ?? {}), [callKey]: result.vars };
     if (result.reused) {
       // "Una vez por cliente" ya usada: NO es un error. El agente aplica la regla del
       // negocio para este caso (ofrecer el plan pagado, derivar…) con los datos previos a mano.
@@ -562,6 +567,8 @@ export interface TurnContext {
   toolsCalled?: string[];
   /** Modo HYBRID: respuestas que el cliente dio en el chatbot de flujos (ficha del cliente). */
   customerFlowVars?: Record<string, string> | null;
+  /** Acciones HTTP ya ejecutadas en ESTE turno, por acción + datos enviados (no se repite la misma llamada). */
+  httpCallCache?: Record<string, Record<string, string>>;
   /** Acciones de CRM ya hechas por actualizar_crm en ESTE turno (tope configurable). */
   crmActionsThisTurn?: number;
   /** Posición del aviso de CRM en adminNotices (se fusiona si la tool se llama otra vez en el turno). */
@@ -1510,6 +1517,7 @@ export async function assignAndBuildDelivery(
               product: { id: p.id, name: p.name, price: p.price },
               receiptId: opts.receiptId ?? null,
             }),
+            ...(await contextVars({ companyId: opts.companyId, conversationId: opts.conversationId ?? null, customerId: opts.customerId, timezone: config.business.timezone ?? null })),
             ...Object.fromEntries(Object.entries(flowVars).filter(([k, v]) => !k.startsWith("_") && typeof v === "string")),
           };
           const { result } = await executeAction({
