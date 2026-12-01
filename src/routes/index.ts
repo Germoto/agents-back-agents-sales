@@ -31,6 +31,7 @@ import { mcpPublicRoutes, mcpConfigRoutes } from "../modules/mcp/mcp.routes";
 import adCatalogRoutes from "../modules/ad-catalog/ad-catalog.routes";
 import metaCapiRoutes from "../modules/meta-capi/meta-capi.routes";
 import httpActionsRoutes from "../modules/http-actions/http-actions.routes";
+import outgoingWebhooksRoutes from "../modules/outgoing-webhooks/outgoing-webhooks.routes";
 import quickRepliesRoutes from "../modules/quick-replies/quick-replies.routes";
 import crmRoutes from "../modules/crm/crm.routes";
 import campaignsRoutes from "../modules/campaigns/campaigns.routes";
@@ -108,6 +109,8 @@ router.use("/ad-catalog", billingGuard(), adCatalogRoutes);
 router.use("/meta-capi-config", billingGuard(), metaCapiRoutes);
 // Acciones HTTP (conexiones, acciones y su historial): flujos, entrega por API y tools del agente
 router.use("/http-actions", billingGuard(), httpActionsRoutes);
+// Webhooks salientes (avisos a sistemas externos): mismo criterio que Acciones HTTP.
+router.use("/outgoing-webhooks", billingGuard(), outgoingWebhooksRoutes);
 // Respuestas rápidas del panel de conversaciones
 router.use("/quick-replies", billingGuard({ module: "QUICK_REPLIES" }), quickRepliesRoutes);
 // CRM kanban (tableros, etiquetas internas, valores de negocio). El embudo

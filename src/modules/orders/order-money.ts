@@ -6,6 +6,7 @@
  * Los pedidos "de siempre" (totalAmount null) siguen por markOrderPaid.
  */
 
+import { emitBusinessEvent } from "../outgoing-webhooks/outgoing-webhooks.service";
 import { OrderStatus, Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
@@ -309,6 +310,8 @@ export async function applyOrderPayment(input: ApplyPaymentInput): Promise<Apply
   if (!result.already && result.firstPayment) {
     void addOrderBuyersToGroups(input.companyId, result.order.id);
   }
+  // Webhooks salientes: comprobante aprobado YA enlazado a su pedido (con su referencia externa).
+  if (!result.already && input.receiptId) void emitBusinessEvent(input.companyId, "comprobante.aprobado", { receiptId: input.receiptId, orderId: result.order.id });
   if (!result.already && status === result.order.status) {
     // Sin cambio de estado no hubo evento: avisar al panel para que refresque montos.
     socketService.emitToCompany(input.companyId, SOCKET_EVENTS.ORDER_NEW, {

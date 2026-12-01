@@ -6,6 +6,7 @@
  * ConversationMessage que se le pasa a OpenAI cada turno.
  */
 
+import { emitBusinessEvent } from "../outgoing-webhooks/outgoing-webhooks.service";
 import { customerWaGroupsSelect, toCustomerWaGroups } from "../whatsapp-groups/customer-groups";
 import { Prisma, ConversationRole, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
@@ -187,6 +188,8 @@ export async function loadOrCreateConversation(
     create: { companyId, customerId: customer.id, channel: "whatsapp", state: {} },
     select: { id: true, state: true, botPaused: true, lastInboundId: true },
   });
+  // Webhooks salientes: primer contacto de este número (no-op sin webhooks).
+  if (!existingCustomer) void emitBusinessEvent(companyId, "cliente.nuevo", { customerId: customer.id, conversationId: conversation.id });
 
   return {
     customerId: customer.id,
@@ -262,6 +265,13 @@ export async function setBotPaused(
     where: { id: conversationId },
     data: { botPaused: paused, status: paused ? "HUMAN" : "OPEN", ...(stateData ? { state: stateData.state as Prisma.InputJsonValue } : {}) },
     select: { customerId: true },
+  });
+  // Webhooks salientes (no-op sin webhooks). Un aviso por chat cada 2 minutos como máximo.
+  void emitBusinessEvent(companyId, paused ? "chat.pasado_a_humano" : "chat.devuelto_al_bot", {
+    conversationId,
+    customerId: updated.customerId,
+    extra: { motivo: opts.reason ?? null },
+    dedupe: String(Math.floor(Date.now() / 120_000)),
   });
   socketService.emitToCompany(companyId, SOCKET_EVENTS.CONVERSATION_UPDATED, {
     conversationId,

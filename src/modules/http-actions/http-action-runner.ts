@@ -17,7 +17,8 @@ import { safeFetch, SafeFetchTimeout } from "../../lib/safe-fetch";
 import { AppError } from "../../lib/app-error";
 import { trackRunForAlerts } from "./http-alerts.service";
 
-export type HttpRunSource = "TEST" | "FLOW" | "DELIVERY" | "AGENT";
+/** EVENT = la ejecutó un webhook saliente (un hecho del negocio); COPILOT = el dueño desde el Copiloto. */
+export type HttpRunSource = "TEST" | "FLOW" | "DELIVERY" | "AGENT" | "EVENT" | "COPILOT";
 
 export interface KV {
   key: string;

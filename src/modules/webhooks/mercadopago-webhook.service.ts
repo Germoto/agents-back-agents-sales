@@ -10,6 +10,7 @@
  *    ({conversationId, productIds}) — mismo camino que el recheck de comprobantes.
  */
 
+import { emitBusinessEventLater } from "../outgoing-webhooks/outgoing-webhooks.service";
 import { prisma } from "../../lib/prisma";
 import { decryptCredential } from "../../lib/credentials-crypto";
 import { mpGetPayment } from "../../lib/mercadopago-client";
@@ -120,6 +121,9 @@ export async function processMercadoPagoWebhook(
   }
 
   socketService.emitToCompany(companyId, SOCKET_EVENTS.RECEIPT_NEW, { receiptId, source });
+  // Webhooks salientes, unos segundos después (el pago se acredita al pedido enseguida).
+  emitBusinessEventLater(companyId, "pago.mercadopago_aprobado", { receiptId });
+  emitBusinessEventLater(companyId, "comprobante.aprobado", { receiptId });
 
   // Entrega automática fuera del request del webhook (best-effort, no bloquea el 200).
   if (ref.conversationId) {

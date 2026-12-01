@@ -1,3 +1,4 @@
+import { emitBusinessEvent } from "../outgoing-webhooks/outgoing-webhooks.service";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
@@ -293,6 +294,10 @@ export async function approveReceipt(
     outcome: "approved",
   }).catch(() => undefined);
 
+  // Webhooks salientes (no-op si el negocio no tiene ninguno). Va al final: el
+  // comprobante ya quedó acreditado a su pedido, si tenía uno.
+  void emitBusinessEvent(companyId, "comprobante.aprobado", { receiptId: updated.id });
+
   return updated;
 }
 
@@ -556,6 +561,8 @@ export async function rejectReceipt(companyId: string, receiptId: string, reject
     source: updated.source,
     externalId: updated.externalId,
   });
+
+  void emitBusinessEvent(companyId, "comprobante.rechazado", { receiptId: updated.id });
 
   // Flujo esperando este pago → continuar por la rama rechazada (no-op en modo AI).
   void resumeFlowOnPaymentOutcome({

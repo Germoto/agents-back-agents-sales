@@ -22,7 +22,7 @@ const READ_TOOLS = new Set([
   "listar_citas", "ver_catalogo_anuncios", "ver_eventos_meta", "listar_campanas", "previsualizar_audiencia_campana", "ver_campana",
   "ver_inventario_streaming", "listar_flujos", "ver_bloques_flujo", "ver_flujo", "listar_suscripciones",
   "listar_recordatorios_programados", "buscar_en_drive", "obtener_muestra", "listar_recursos", "ver_mi_plan",
-  "ver_grupos_whatsapp", "ver_info_grupo", "leer_chat_grupo", "listar_acciones_http", "ver_historial_integracion", "ver_logs_accion_http", "exportar_integracion",
+  "ver_grupos_whatsapp", "ver_info_grupo", "leer_chat_grupo", "listar_acciones_http", "ver_historial_integracion", "ver_logs_accion_http", "exportar_integracion", "listar_webhooks", "ver_eventos_webhook",
   // Interfaz: el panel las dibuja, no guardan nada.
   "proponer_productos", "proponer_formulario", "ofrecer_opciones", "mostrar_grafico",
 ]);
@@ -35,7 +35,7 @@ const ALWAYS_ASK = new Set([
   "eliminar_producto", "eliminar_archivo_producto", "eliminar_crm", "eliminar_columna", "eliminar_etiqueta",
   "eliminar_respuesta_rapida", "eliminar_pedido_tienda", "eliminar_cliente", "eliminar_campana",
   "iniciar_campana", "reanudar_campana", "cancelar_campana", "reiniciar_conversacion", "iniciar_conversacion",
-  "sacar_de_grupo", "enviar_mensaje_grupo", "cancelar_recordatorios",
+  "sacar_de_grupo", "enviar_mensaje_grupo", "cancelar_recordatorios", "eliminar_webhook",
 ]);
 
 /** Herramientas con freno propio (`confirmar`): al ejecutarse desde la tarjeta ya van confirmadas. */

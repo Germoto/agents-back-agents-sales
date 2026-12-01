@@ -1,3 +1,4 @@
+import { emitBusinessEvent } from "../outgoing-webhooks/outgoing-webhooks.service";
 import { OrderStatus, Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
@@ -132,6 +133,12 @@ export async function updateOrderStatus(
   // Aviso al cliente (solo si quien cambia el estado lo pidió y el evento está encendido).
   const event = opts.notify ? noticeEventForStatus(status) : null;
   const notice = event ? await notifyOrderEvent(companyId, orderId, event) : undefined;
+  // Webhooks salientes: un aviso por cada cambio de estado (pagado, cancelado, entregado, vencido…).
+  void emitBusinessEvent(companyId, "pedido.estado_cambiado", {
+    orderId,
+    extra: { estadoAnterior: current.status, estadoNuevo: status, nota: opts.note?.trim() || null, por: opts.changedBy ?? null },
+    dedupe: `${status}:${Math.floor(Date.now() / 60_000)}`,
+  });
   return { ...mapOrder(updated), notice };
 }
 

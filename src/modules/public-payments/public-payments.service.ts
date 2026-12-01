@@ -1,3 +1,4 @@
+import { emitBusinessEvent, emitBusinessEventLater } from "../outgoing-webhooks/outgoing-webhooks.service";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
@@ -579,6 +580,11 @@ export async function updatePaymentStatus(
     },
     include: RECEIPT_INCLUDE,
   });
+
+  // Webhooks salientes. Aprobado: unos segundos después, para que ya esté enlazado a su
+  // pedido (si aplica); si el pedido lo anunció antes, este se descarta solo.
+  if (input.status === "APROBADO") emitBusinessEventLater(companyId, "comprobante.aprobado", { receiptId: updated.id });
+  else if (input.status === "RECHAZADO") void emitBusinessEvent(companyId, "comprobante.rechazado", { receiptId: updated.id });
 
   // Solo notificar a ValidPay cuando se aprueba (RECHAZADO es estado interno de Sales Agents)
   if (input.status === "APROBADO" && updated.source === "validpay" && updated.externalId) {

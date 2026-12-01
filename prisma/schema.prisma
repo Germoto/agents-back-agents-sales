@@ -232,6 +232,7 @@ model Company {
   httpActionRuns       HttpActionRun[]
   integrationRevisions IntegrationRevision[]
   httpAlertConfig      HttpAlertConfig?
+  outgoingWebhooks     OutgoingWebhook[]
 }
 
 // Config singleton a nivel plataforma (no por tenant). Hoy guarda los rubros
@@ -2369,6 +2370,55 @@ model HttpActionRun {
   @@index([companyId, createdAt])
   @@index([actionId, createdAt])
   @@index([actionId, customerId])
+}
+
+// Webhooks salientes: FlowApp avisa a un sistema externo cuando pasa algo en el negocio
+// (comprobante aprobado, pedido pagado, chat pasado a humano…). El destino es una URL
+// (POST firmado) o una Acción HTTP guardada que se ejecuta con los datos del evento.
+model OutgoingWebhook {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId String   @db.Uuid
+  name      String
+  // ["comprobante.aprobado", "pedido.estado_cambiado", …]
+  events    Json     @default("[]")
+  // Uno de los dos: URL a la que se envía el evento, o acción HTTP que se ejecuta.
+  url       String?
+  actionId  String?  @db.Uuid
+  // Secreto de la firma (cifrado). Solo se muestra al crearlo o al regenerarlo.
+  secret    String
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  deliveries OutgoingWebhookEvent[]
+
+  @@index([companyId])
+}
+
+// Cola y registro de envíos de webhooks salientes (con reintentos).
+model OutgoingWebhookEvent {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId     String    @db.Uuid
+  webhookId     String    @db.Uuid
+  // Id del evento de negocio: el mismo en cada reintento (idempotencia en el destino).
+  eventId       String    @db.Uuid
+  event         String
+  // Evita encolar dos veces el mismo hecho (p. ej. un comprobante aprobado por dos caminos).
+  dedupeKey     String
+  payload       Json
+  // PENDING | SENT | FAILED (con reintento pendiente o agotado)
+  status        String    @default("PENDING")
+  attempts      Int       @default(0)
+  lastStatus    Int?
+  lastError     String?
+  nextAttemptAt DateTime? @default(now())
+  sentAt        DateTime?
+  createdAt     DateTime  @default(now())
+  webhook       OutgoingWebhook @relation(fields: [webhookId], references: [id], onDelete: Cascade)
+
+  @@unique([webhookId, dedupeKey])
+  @@index([status, nextAttemptAt])
+  @@index([companyId, createdAt])
 }
 
 // Alertas al dueño cuando una Acción HTTP falla (una fila por negocio; apagadas por defecto).
