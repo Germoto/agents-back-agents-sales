@@ -14,6 +14,7 @@ import { signProductUploadToken } from "../../lib/jwt";
 import { buildPlanGroup, parsePlanInput, planOptions } from "../products/product-plans";
 import { createAction as createHttpAction, listActions as listHttpActions, listConnections as listHttpConnections, releaseAgentLock as releaseHttpAgentLock, restoreRevision as restoreIntegrationRevision, testAction as testHttpAction, updateAction as updateHttpAction, updateConnection as updateHttpConnection } from "../http-actions/http-actions.service";
 import { listRevisions as listIntegrationRevisions } from "../http-actions/integration-revisions.service";
+import { previewAgentOutcome } from "../http-actions/http-action-response";
 import { runAsActor } from "../../lib/actor-context";
 import { createActionSchema as httpCreateActionSchema, updateActionSchema as httpUpdateActionSchema, updateConnectionSchema as httpUpdateConnectionSchema } from "../http-actions/http-actions.schemas";
 import type { Request, Response } from "express";
@@ -2046,7 +2047,7 @@ export const TOOLS: ToolDefinition[] = [
     function: {
       name: "probar_accion_http",
       description:
-        "Ejecuta una acción HTTP guardada con datos de prueba (contacto ficticio) y devuelve el estado HTTP, la duración, el cuerpo recortado y las variables aplanadas ({{api.status}}, {{api.<campo>…}}) para que el dueño vea qué devuelve su API. Puedes pasar variables extra (ej. {\"param.correo\":\"ana@ejemplo.com\"}). Nunca devuelve secretos. Llama a la API real: avisa al dueño antes si la acción crea algo (una cuenta, una licencia).",
+        "Ejecuta una acción HTTP guardada con datos de prueba (contacto ficticio) y devuelve el estado HTTP, la duración, `conElAgente` (qué haría el agente con esa respuesta según la configuración: los campos que vería tras responseSelect, el mensaje listo que se enviaría al cliente por replyField, las variables {{var.x}} que guardaría y, si falló, qué regla de errorMap aplica; es una vista previa: no envía ni guarda nada), el cuerpo recortado y las variables aplanadas ({{api.status}}, {{api.<campo>…}}) para que el dueño vea qué devuelve su API. Puedes pasar variables extra (ej. {\"param.correo\":\"ana@ejemplo.com\"}). Nunca devuelve secretos. Llama a la API real: avisa al dueño antes si la acción crea algo (una cuenta, una licencia).",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -6808,12 +6809,15 @@ export async function runCopilotTool(
       if (!actionId) return { result: JSON.stringify({ ok: false, error: "actionId requerido" }), wrote: false };
       const extra = args.variables && typeof args.variables === "object" ? Object.fromEntries(Object.entries(args.variables as Record<string, unknown>).map(([k, v]) => [k, String(v ?? "")])) : {};
       const r = await testHttpAction(companyId, actionId, extra);
+      // Qué haría el agente con esta respuesta según la configuración de la acción.
+      const cfg = (await listHttpActions(companyId)).find((x) => x.id === actionId);
       return {
         result: JSON.stringify({
           ok: r.ok,
           estadoHttp: r.httpStatus,
           duracionMs: r.durationMs,
           error: r.error,
+          ...(cfg ? { conElAgente: previewAgentOutcome(cfg, { ok: r.ok, httpStatus: r.httpStatus, json: r.json }) } : {}),
           cuerpo: r.body.slice(0, 1500),
           variables: r.vars,
           variablesEntrada: r.variablesEntrada,

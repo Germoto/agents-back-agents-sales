@@ -242,3 +242,33 @@ export function varsToSave(json: unknown, save: SaveVar[]): Record<string, strin
   }
   return out;
 }
+
+/**
+ * Vista previa de lo que haría el agente con una respuesta, sin ejecutar nada: lo usan
+ * las pruebas (panel y Copiloto) para que el dueño vea el efecto de su configuración.
+ */
+export function previewAgentOutcome(
+  cfg: { responseSelect?: unknown; responseMaxItems?: number | null; replyField?: string | null; errorMap?: unknown; saveVars?: unknown },
+  res: { ok: boolean; httpStatus: number | null; json: unknown },
+) {
+  if (!res.ok) {
+    const rule = matchErrorRule(asErrorRules(cfg.errorMap), res.httpStatus, res.json);
+    return {
+      tipo: "error" as const,
+      reglaAplicada: rule,
+      conducta: rule?.conducta ?? "mensaje genérico de problema técnico (no hay regla para este error)",
+      motivoParaElCliente: rule?.conducta === "explicar_motivo" ? errorMessageOf(res.json, rule.mensajeCampo) || null : null,
+    };
+  }
+  const picks = asStringList(cfg.responseSelect);
+  const filtered = res.json !== null && (picks.length > 0 || cfg.responseMaxItems != null);
+  const sel = filtered ? selectResponse(res.json, picks, cfg.responseMaxItems) : null;
+  const ready = cfg.replyField && res.json !== null ? textAt(res.json, cfg.replyField).trim() : "";
+  return {
+    tipo: "ok" as const,
+    veElAgente: sel ? sel.data : "toda la respuesta (no hay campos elegidos)",
+    recortado: sel && Object.keys(sel.truncated).length ? sel.truncated : null,
+    mensajeListoParaElCliente: ready || null,
+    variablesQueGuardaria: res.json !== null ? varsToSave(res.json, asSaveVars(cfg.saveVars)) : {},
+  };
+}
