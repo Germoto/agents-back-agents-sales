@@ -13,6 +13,7 @@ import { startDriveIndexWorker } from "./modules/drive/drive-index.worker";
 import { startCourierSyncWorker } from "./modules/shipping/courier-sync.worker";
 import { startWhatsappProvisionWorker } from "./modules/whatsapp-config/whatsapp-provision.worker";
 import { startWhatsappGroupsWorker } from "./modules/whatsapp-groups/whatsapp-groups.worker";
+import { startExternalOrdersWorker } from "./modules/orders/external-orders.worker";
 
 const httpServer = createServer(app);
 
@@ -37,6 +38,7 @@ httpServer.listen(env.PORT, () => {
   startWhatsappProvisionWorker();
   // Grupos de WhatsApp: despacha la cola de altas a grupos a ritmo de lote.
   startWhatsappGroupsWorker();
+  startExternalOrdersWorker();
   // Meta Conversions API: reintenta las compras que no se pudieron enviar.
   startMetaEventsWorker();
   // Reanuda las campañas masivas que quedaron en ejecución antes del reinicio

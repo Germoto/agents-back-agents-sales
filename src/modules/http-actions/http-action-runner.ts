@@ -61,6 +61,8 @@ export interface HttpRunResult {
   runId: string | null;
   /** true si se devolvió una ejecución previa por idempotencia. */
   reused: boolean;
+  /** true = se ejecutó contra el entorno de prueba (no debe crear pedidos ni disparar eventos reales). */
+  isTest?: boolean;
 }
 
 const BODY_LOG_LIMIT = 4000;
@@ -481,6 +483,7 @@ export async function runHttpAction(opts: RunHttpActionOptions): Promise<HttpRun
   } catch (err) {
     console.warn("[http-actions] no se pudo registrar la ejecución:", err instanceof Error ? err.message : err);
   }
+  result.isTest = Boolean(connection?.isTest);
   // Alertas al dueño: solo ejecuciones reales (ni pruebas, ni entorno de prueba, ni bloqueos por límite o por seguridad).
   if (opts.actionId && opts.source !== "TEST" && !connection?.isTest && !limited && result.status !== "BLOCKED") {
     await trackRunForAlerts({ companyId: opts.companyId, actionId: opts.actionId, ok: result.ok, httpStatus: result.httpStatus, error: result.error });

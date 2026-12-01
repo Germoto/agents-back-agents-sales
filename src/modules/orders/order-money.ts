@@ -91,6 +91,7 @@ const DUE_SELECT = {
   paidAmount: true,
   paymentStatus: true,
   source: true,
+  externalRef: true,
   createdAt: true,
 } satisfies Prisma.OrderSelect;
 
@@ -100,9 +101,9 @@ export type CurrentOrder = Prisma.OrderGetPayload<{ select: typeof DUE_SELECT }>
  * Pedido vigente del cliente: el más reciente con montos que no esté cancelado ni
  * entregado. null para clientes sin pedido de este tipo (todo sigue como siempre).
  */
-export async function currentOrderFor(companyId: string, customerId: string): Promise<CurrentOrder | null> {
+export async function currentOrderFor(companyId: string, customerId: string, opts: { externalOnly?: boolean } = {}): Promise<CurrentOrder | null> {
   const order = await prisma.order.findFirst({
-    where: { companyId, customerId, totalAmount: { not: null }, status: { notIn: ["CANCELADO", "ENTREGADO"] } },
+    where: { companyId, customerId, totalAmount: { not: null }, status: { notIn: ["CANCELADO", "ENTREGADO"] }, ...(opts.externalOnly ? { externalActionId: { not: null } } : {}) },
     orderBy: { createdAt: "desc" },
     select: DUE_SELECT,
   });
@@ -120,10 +121,13 @@ export interface OrderDue extends OrderMoney {
 /**
  * Lo que toca cobrarle AHORA al cliente por su pedido abierto. null si no hay pedido
  * con montos, si ya está pagado o si su estado ya no admite cobro desde el chat.
+ *
+ * `externalOnly`: solo pedidos creados por una Acción HTTP (negocios sin «Envíos»: ahí
+ * los únicos pedidos con montos son esos).
  */
-export async function orderDueFor(companyId: string, customerId: string): Promise<OrderDue | null> {
+export async function orderDueFor(companyId: string, customerId: string, opts: { externalOnly?: boolean } = {}): Promise<OrderDue | null> {
   const order = await prisma.order.findFirst({
-    where: { companyId, customerId, totalAmount: { not: null }, status: { in: COLLECTIBLE_STATUSES } },
+    where: { companyId, customerId, totalAmount: { not: null }, status: { in: COLLECTIBLE_STATUSES }, ...(opts.externalOnly ? { externalActionId: { not: null } } : {}) },
     orderBy: { createdAt: "desc" },
     select: DUE_SELECT,
   });

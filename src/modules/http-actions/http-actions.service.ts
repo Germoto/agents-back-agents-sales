@@ -7,6 +7,7 @@ import type { FlatVars } from "../../lib/http-template";
 import type { CreateActionDto, CreateConnectionDto, HttpRequestDto, UpdateActionDto, UpdateConnectionDto } from "./http-actions.schemas";
 import { asAgentParams } from "./http-action-params";
 import { asErrorRules, asSaveVars, asStringList } from "./http-action-response";
+import { asCreateOrderConfig } from "../orders/external-order.service";
 import { isHiddenNumber } from "../whatsapp-groups/group-pacing";
 import { ensureBaseline, getRevision, recordRevision, type RevisionChange } from "./integration-revisions.service";
 import { createActionSchema, createConnectionSchema, updateActionSchema, updateConnectionSchema } from "./http-actions.schemas";
@@ -188,6 +189,7 @@ const actionSelect = {
   requireConfirmation: true,
   maxPerMinute: true,
   maxPerCustomerDay: true,
+  createOrder: true,
   consecutiveFailures: true,
   lastRunAt: true,
   lastRunOk: true,
@@ -244,8 +246,15 @@ async function assertUniqueToolName(companyId: string, name: string, agentEnable
   }
 }
 
+/** El producto del pedido debe ser del catálogo de este negocio. */
+async function assertOrderProduct(companyId: string, productId: string) {
+  const p = await prisma.product.findFirst({ where: { id: productId, companyId }, select: { id: true } });
+  if (!p) throw new AppError("El producto elegido para «Crear pedido» no existe en tu catálogo", 404);
+}
+
 export async function createAction(companyId: string, dto: CreateActionDto, opts: { change?: RevisionChange } = {}): Promise<HttpActionView> {
   await assertConnection(companyId, dto.connectionId);
+  if (dto.createOrder) await assertOrderProduct(companyId, dto.createOrder.productId);
   await assertUniqueToolName(companyId, dto.name, dto.agentEnabled ?? false);
   const row = await prisma.httpAction.create({
     data: {
@@ -278,6 +287,7 @@ export async function createAction(companyId: string, dto: CreateActionDto, opts
       // la API externa); null explícito = sin límite. Las que ya existían no cambian.
       maxPerMinute: dto.maxPerMinute !== undefined ? dto.maxPerMinute : dto.agentEnabled ? DEFAULT_MAX_PER_MINUTE : null,
       maxPerCustomerDay: dto.maxPerCustomerDay !== undefined ? dto.maxPerCustomerDay : dto.agentEnabled ? DEFAULT_MAX_PER_CUSTOMER_DAY : null,
+      createOrder: dto.createOrder ? (dto.createOrder as Prisma.InputJsonValue) : Prisma.JsonNull,
     },
     select: actionSelect,
   });
@@ -333,6 +343,10 @@ export async function updateAction(companyId: string, id: string, dto: UpdateAct
   if (dto.requireConfirmation !== undefined) data.requireConfirmation = dto.requireConfirmation;
   if (dto.maxPerMinute !== undefined) data.maxPerMinute = dto.maxPerMinute ?? null;
   if (dto.maxPerCustomerDay !== undefined) data.maxPerCustomerDay = dto.maxPerCustomerDay ?? null;
+  if (dto.createOrder !== undefined) {
+    if (dto.createOrder) await assertOrderProduct(companyId, dto.createOrder.productId);
+    data.createOrder = dto.createOrder ? (dto.createOrder as Prisma.InputJsonValue) : Prisma.JsonNull;
+  }
   const row = await prisma.httpAction.update({ where: { id }, data, select: actionSelect });
   const snap = await actionSnapshot(id);
   if (snap) await recordRevision({ companyId, entityType: "HTTP_ACTION", entityId: id, entityName: row.name, change: opts.change ?? "UPDATE", snapshot: snap });
@@ -710,6 +724,7 @@ export async function listAgentActions(companyId: string) {
       errorMap: true,
       saveVars: true,
       requireConfirmation: true,
+      createOrder: true,
       connection: { select: { id: true, name: true, agentInstructions: true } },
     },
     orderBy: { createdAt: "asc" },
@@ -731,6 +746,7 @@ export async function listAgentActions(companyId: string) {
     errorMap: asErrorRules(r.errorMap),
     saveVars: asSaveVars(r.saveVars),
     requireConfirmation: r.requireConfirmation,
+    createOrder: asCreateOrderConfig(r.createOrder),
     // Instrucciones de la integración (por conexión): van al prompt una vez por conexión.
     integration: r.connection?.agentInstructions?.trim() ? { id: r.connection.id, name: r.connection.name, instructions: r.connection.agentInstructions.trim() } : null,
   }));

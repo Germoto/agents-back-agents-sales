@@ -464,6 +464,11 @@ export interface PromptExtras {
     pickupKey?: string | null;
     /** "WEB" = el cliente lo hizo en la tienda web. */
     source?: string | null;
+    /** Pedido creado por una Acción HTTP (reserva u otra gestión externa). */
+    external?: boolean;
+    externalRef?: string | null;
+    /** Lo que toca cobrar ahora (adelanto pendiente o saldo). */
+    now?: number;
   } | null;
   /** Tienda web de productos físicos, solo si el negocio encendió «El agente comparte la tienda». */
   storeLinks?: { url: string; products: { name: string; url: string }[]; more: number } | null;
@@ -482,8 +487,15 @@ const ORDER_STATUS_TEXT: Record<string, string> = {
 
 function currentOrderLine(extra: PromptExtras | undefined, cfg: ShippingConfig | null, sym: string): string | null {
   const o = extra?.currentOrder;
-  if (!o || !cfg) return null;
+  if (!o) return null;
   const money = (n: number) => `${sym} ${n.toFixed(2)}`;
+  if (o.external) {
+    // Pedido que nació de una acción externa: sin envío; solo estado, montos y qué cobrar.
+    const ref = o.externalRef ? ` (referencia ${o.externalRef})` : "";
+    const cobrar = o.balance > 0.005 ? ` Falta cobrar ${money(o.now ?? o.balance)} ahora: si el cliente quiere pagar, enviar_metodos_pago cobra ese monto y validar_pago o reportar_pago aplican su comprobante a este pedido.` : " Ya está pagado.";
+    return `PEDIDO PENDIENTE DEL CLIENTE: ${o.code}${ref} · estado: ${ORDER_STATUS_TEXT[o.status] ?? o.status} · total ${money(o.total)}, pagado ${money(o.paid)}, saldo ${money(o.balance)}.${cobrar} No crees otro pedido ni repitas la gestión para lo mismo.`;
+  }
+  if (!cfg) return null;
   const parts = [
     `${o.code}${o.source === "WEB" ? " (lo hizo en la tienda web)" : ""} · estado: ${ORDER_STATUS_TEXT[o.status] ?? o.status}`,
     `total ${money(o.total)}, pagado ${money(o.paid)}, saldo ${money(o.balance)}`,

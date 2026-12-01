@@ -1474,6 +1474,12 @@ model Order {
   pickupKey         String? // clave de recojo
   // Origen del pedido: 'WEB' = tienda web. null = pedido del chat (lo de siempre).
   source            String?
+  // Pedido creado por una Acción HTTP a partir de la respuesta de un sistema externo
+  // (p. ej. una reserva): referencia en ese sistema, acción que lo creó y cuándo vence
+  // si no se paga. Los tres null = pedido de siempre.
+  externalRef       String?
+  externalActionId  String?              @db.Uuid
+  expiresAt         DateTime?
   createdAt         DateTime             @default(now())
   updatedAt         DateTime             @updatedAt
   company           Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
@@ -1485,6 +1491,8 @@ model Order {
   storeOrder        StoreOrder?
 
   @@index([companyId, createdAt])
+  @@index([companyId, externalRef])
+  @@index([expiresAt])
 }
 
 /**
@@ -2309,6 +2317,9 @@ model HttpAction {
   saveVars            Json    @default("[]")
   // El agente debe pedir confirmación al cliente antes de ejecutar (p. ej. cancelar).
   requireConfirmation Boolean @default(false)
+  // «Crear pedido con la respuesta»: {productId, total, adelanto?, moneda?, descripcion?,
+  // referenciaExterna?, venceEn?} (rutas de la respuesta). null = no crea pedido.
+  createOrder         Json?
   // --- Límites de llamadas (null = sin límite) y estado de fallos para las alertas ---
   maxPerMinute        Int?
   maxPerCustomerDay   Int?

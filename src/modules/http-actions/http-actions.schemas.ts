@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { agentParamsSchema } from "./http-action-params";
 import { errorMapSchema, responseSelectSchema, saveVarsSchema } from "./http-action-response";
+import { createOrderSchema } from "../orders/external-order.service";
 
 export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
 export const HTTP_AUTH_TYPES = ["NONE", "BEARER", "HEADER", "QUERY", "BASIC"] as const;
@@ -135,6 +136,7 @@ export const createActionSchema = httpRequestSchema.extend({
   requireConfirmation: z.boolean().optional().default(false),
   maxPerMinute: limitSchema(600),
   maxPerCustomerDay: limitSchema(500),
+  createOrder: createOrderSchema.optional(),
 });
 export type CreateActionDto = z.infer<typeof createActionSchema>;
 
@@ -166,6 +168,7 @@ export const updateActionSchema = z.object({
   requireConfirmation: z.boolean().optional(),
   maxPerMinute: limitSchema(600),
   maxPerCustomerDay: limitSchema(500),
+  createOrder: createOrderSchema.optional(),
 });
 export type UpdateActionDto = z.infer<typeof updateActionSchema>;
 

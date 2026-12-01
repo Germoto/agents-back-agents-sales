@@ -13,6 +13,7 @@ import { matchProductFile } from "../../lib/product";
 import { isPlainAmount, planOptions } from "../products/product-plans";
 import { actionToolName, baseVars, contextVars, executeAction } from "../http-actions/http-actions.service";
 import { isRequiredParam, paramToolProperty, validateAgentParams, type AgentParam } from "../http-actions/http-action-params";
+import { createExternalOrder, type CreateOrderConfig } from "../orders/external-order.service";
 import { errorMessageOf, matchErrorRule, selectResponse, textAt, varsToSave, type ErrorRule, type SaveVar } from "../http-actions/http-action-response";
 import { flattenJson, renderSingleBrace, type FlatVars } from "../../lib/http-template";
 import { extOf, isDocumentExt } from "../../lib/document-types";
@@ -390,7 +391,18 @@ export type AgentHttpAction = {
   saveVars?: SaveVar[];
   requireConfirmation?: boolean;
   integration?: { id: string; name: string; instructions: string } | null;
+  /** «Crear pedido con la respuesta» (null = no crea pedido). */
+  createOrder?: CreateOrderConfig | null;
 };
+
+/**
+ * ¿El negocio tiene alguna acción que crea pedidos desde un sistema externo? Es la
+ * compuerta de todo el cobro de esos pedidos: sin esto, el agente se comporta igual
+ * que siempre.
+ */
+export function externalOrdersEnabled(config: BotConfig): boolean {
+  return agentHttpActionsOf(config).some((a) => !!a.createOrder);
+}
 export function agentHttpActionsOf(config: BotConfig): AgentHttpAction[] {
   const list = (config as { httpActions?: AgentHttpAction[] }).httpActions;
   return Array.isArray(list) ? list : [];
@@ -592,18 +604,58 @@ async function runAgentHttpAction(ctx: TurnContext, action: AgentHttpAction, arg
       ...varsToSave(result.json, action.saveVars ?? []),
     });
 
+    // «Crear pedido con la respuesta»: el pedido de FlowApp nace aquí y desde ahí el
+    // cobro, la validación del comprobante y los avisos son los de siempre.
+    let pedido: Record<string, unknown> | null = null;
+    let pedidoNota = "";
+    if (action.createOrder && result.json !== null) {
+      if (result.isTest) {
+        pedidoNota = " (Entorno de PRUEBA: no se creó ningún pedido real.)";
+      } else {
+        const made = await createExternalOrder({ companyId: ctx.companyId, customerId: ctx.customerId, actionId: action.id, cfg: action.createOrder, json: result.json }).catch((err) => ({
+          ok: false as const,
+          error: err instanceof Error ? err.message : "error al crear el pedido",
+        }));
+        if (made.ok) {
+          const sym = symbolFor(ctx.config.business.currency);
+          pedido = {
+            codigo: made.order.orderCode,
+            total: `${sym} ${made.order.total.toFixed(2)}`,
+            cobrarAhora: `${sym} ${made.order.chargeNow.toFixed(2)}`,
+            ...(made.order.advance > 0 ? { esAdelanto: true } : {}),
+            ...(made.order.externalRef ? { referencia: made.order.externalRef } : {}),
+            ...(made.order.expiresAt ? { vence: made.order.expiresAt.toISOString() } : {}),
+          };
+          pedidoNota = made.order.existing
+            ? " Ya existía un pedido con esa referencia: no se creó otro. Para cobrarlo llama a enviar_metodos_pago."
+            : " El pedido quedó registrado. Para cobrarlo llama AHORA a enviar_metodos_pago (cobra lo que toca: el adelanto o el total); no le dictes montos ni cuentas por tu cuenta.";
+          // Carrito y producto en foco no deben cobrarse en lugar del pedido.
+          ctx.state.status = "ESPERANDO_PAGO";
+        } else {
+          (ctx.guardEvents ??= []).push(`acción externa «${action.name}»: no se pudo crear el pedido (${made.error})`);
+          (ctx.systemNotes ??= []).push(`⚠️ La acción «${action.name}» respondió bien, pero no se pudo crear el pedido en FlowApp: ${made.error}. Revisa la pestaña «Pedido» de la acción.`);
+          pedidoNota = " OJO: la gestión se hizo en el sistema del negocio, pero el pedido para cobrar NO se pudo registrar. No envíes cobros: dile al cliente que un asesor le confirma el pago.";
+        }
+      }
+    }
+
     // Texto ya listo para el cliente: sale TAL CUAL y el turno termina ahí (el modelo no lo reescribe).
     const ready = action.replyField && result.json !== null ? textAt(result.json, action.replyField).trim() : "";
     if (ready) {
       ctx.outbox.push({ kind: "text", text: ready.slice(0, 3500) });
+      if (pedido) {
+        // Con pedido por cobrar el turno NO se cierra: falta enviar el cobro.
+        return JSON.stringify({ ok: true, enviadoAlCliente: true, datos, pedido, nota: `El cliente YA recibió el mensaje de esta acción: no lo repitas.${pedidoNota} Después del cobro no agregues más texto.` });
+      }
       ctx.turnClosed = `la acción «${action.name}» ya le envió al cliente su mensaje listo`;
       return JSON.stringify({ ok: true, enviadoAlCliente: true, datos, nota: "El cliente YA recibió el mensaje de esta acción. No escribas nada más en este turno." });
     }
     return JSON.stringify({
       ok: true,
       datos,
+      ...(pedido ? { pedido } : {}),
       ...(recortado ? { recortado, notaRecorte: "Hay más resultados de los que ves (cantidad omitida por lista). Ofrece estos; si el cliente pide otros, vuelve a consultar con datos más precisos." } : {}),
-      nota: resultHint,
+      nota: `${resultHint}${pedidoNota}`,
     });
   } catch (err) {
     return JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "error", nota: "Hubo un problema técnico; díselo al cliente sin inventar datos ni mostrar detalles técnicos." });
@@ -1179,7 +1231,12 @@ async function registerOrderWithShipping(
  * cuánto toca cobrar y contra qué se valida el pago. null = todo sigue como siempre.
  */
 async function orderDueOf(ctx: TurnContext): Promise<OrderDue | null> {
-  if (!shippingOf(ctx.config)) return null;
+  if (!shippingOf(ctx.config)) {
+    // Sin «Envíos» solo cuentan los pedidos creados por una Acción HTTP, y solo si el
+    // negocio tiene esa opción configurada. Cualquier otro negocio: null, como siempre.
+    if (!externalOrdersEnabled(ctx.config) || ctx.simulate) return null;
+    return orderDueFor(ctx.companyId, ctx.customerId, { externalOnly: true }).catch(() => null);
+  }
   if (ctx.simulate) {
     const sim = ctx.state.simOrder;
     if (!sim) return null;
@@ -3915,6 +3972,10 @@ export async function executeTool(
           }
         }
       }
+      // Pedido creado por una acción externa (reserva, etc.) en un negocio sin «Envíos»:
+      // con el carrito vacío se cobra lo que toca de ese pedido. orderDueOf devuelve null
+      // si el negocio no tiene esa opción, así que para los demás nada cambia.
+      if (!shipCfgPay && !cart.items.length) orderDue = await orderDueOf(ctx);
       if (cartVertical && !cart.items.length && !orderDue) {
         return JSON.stringify({
           ok: false,

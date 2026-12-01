@@ -8,7 +8,7 @@ import { chatCompletion, type ChatMessage } from "../../lib/openai";
 import { buildSystemPrompt } from "./agent-prompt";
 import { HUMAN_AGENT_TAG, REMINDER_TAG } from "./conversation.service";
 import { buildKnowledgeHint, trailingUserText } from "./faq-match";
-import { toolDefinitionsFor, executeTool, emailDeliveryAvailable, shippingOf, postponeAvailable, reportPaymentForReview, type TurnContext } from "./agent-tools";
+import { toolDefinitionsFor, executeTool, emailDeliveryAvailable, shippingOf, postponeAvailable, reportPaymentForReview, externalOrdersEnabled, type TurnContext } from "./agent-tools";
 import { currentOrderFor } from "../orders/order-money";
 import { agentStoreLinks } from "../storefront/storefront-public-url";
 import type { PromptExtras } from "./agent-prompt";
@@ -469,6 +469,15 @@ export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Pr
       } catch {
         currentOrder = null;
       }
+    }
+  } else if (externalOrdersEnabled(ctx.config) && !ctx.simulate) {
+    // Negocio sin «Envíos» con pedidos creados por una Acción HTTP (reservas, etc.): el
+    // agente ve el pedido pendiente para cobrarlo y no crear otro.
+    try {
+      const o = await currentOrderFor(ctx.companyId, ctx.customerId, { externalOnly: true });
+      if (o) currentOrder = { code: o.orderCode, status: o.status, total: o.money.total, paid: o.money.paid, balance: o.money.balance, source: o.source, external: true, externalRef: o.externalRef, now: o.money.now };
+    } catch {
+      currentOrder = null;
     }
   }
 
