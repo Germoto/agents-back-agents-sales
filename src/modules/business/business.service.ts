@@ -24,7 +24,13 @@ export async function getBusinessProfile(companyId: string) {
   const enabledVerticals = enabled.includes(rest.vertical)
     ? enabled
     : [...enabled, rest.vertical];
-  return { ...rest, productCount: _count.products, enabledVerticals };
+  // Pedidos creados por Acciones HTTP (reservas, etc.): con la opción configurada, o con
+  // algún pedido de ese tipo ya creado, «Pedidos» se muestra en cualquier rubro.
+  const [orderActions, externalOrder] = await Promise.all([
+    prisma.httpAction.findMany({ where: { companyId }, select: { createOrder: true } }),
+    prisma.order.findFirst({ where: { companyId, externalActionId: { not: null } }, select: { id: true } }),
+  ]);
+  return { ...rest, productCount: _count.products, enabledVerticals, externalOrders: orderActions.some((x) => x.createOrder && typeof x.createOrder === "object") || Boolean(externalOrder) };
 }
 
 export interface DeliveryConfigInput {
