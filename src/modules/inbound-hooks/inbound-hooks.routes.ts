@@ -9,7 +9,7 @@ import { validate } from "../../middlewares/validate";
 import { requireAuth } from "../../middlewares/auth.middleware";
 import { requireRole } from "../../middlewares/role.middleware";
 import { runAsActor } from "../../lib/actor-context";
-import { SIGN_MODES } from "./inbound-hook-signature";
+import { SIGN_MODES, signOptionsSchema } from "./inbound-hook-signature";
 import { ignoreOriginSchema } from "./inbound-hook-mapping";
 import {
   createHook,
@@ -67,6 +67,8 @@ router.patch(
       signHeader: z.string().trim().max(60).optional(),
       eventField: z.string().trim().max(80).optional(),
       idField: z.string().trim().max(80).optional(),
+      idHeader: z.string().trim().max(60).nullable().optional(),
+      signOptions: signOptionsSchema.partial().nullable().optional(),
       ignoreOrigin: ignoreOriginSchema.nullable().optional(),
       rules: z.array(z.unknown()).max(40).optional(),
     }),

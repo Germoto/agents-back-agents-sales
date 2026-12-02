@@ -36,7 +36,7 @@ import {
   updateOrderSchema,
   type ClienteRef,
 } from "../inbound-api/inbound-api.service";
-import { SIGN_MODES, verifyHookSignature, type SignMode } from "./inbound-hook-signature";
+import { SIGN_MODES, asSignOptions, signOptionsSchema, verifyHookSignature, type SignMode, type SignOptions } from "./inbound-hook-signature";
 import {
   asRules,
   avisoVars,
@@ -82,6 +82,8 @@ function serialize(h: HookRow) {
     active: h.active,
     signMode: h.signMode as SignMode,
     signHeader: h.signHeader,
+    signOptions: h.signMode === "HMAC_TIMESTAMP_CABECERA" ? asSignOptions(h.signOptions) : null,
+    idHeader: h.idHeader ?? "",
     secretSource: h.secretSource as "FLOWAPP" | "EXTERNO",
     secretSet: Boolean(h.secret),
     eventField: h.eventField,
@@ -190,8 +192,12 @@ export interface HookPatch {
   active?: boolean;
   signMode?: SignMode;
   signHeader?: string;
+  /** Opciones de HMAC_TIMESTAMP_CABECERA (lo que no se indique conserva su valor). */
+  signOptions?: Partial<SignOptions> | null;
   eventField?: string;
   idField?: string;
+  /** Cabecera con el id único del aviso; vacío = se lee del cuerpo. */
+  idHeader?: string | null;
   ignoreOrigin?: IgnoreOrigin | null;
   rules?: unknown;
 }
@@ -215,6 +221,20 @@ export async function updateHook(companyId: string, connectionId: string, patch:
     data.eventField = f;
   }
   if (patch.idField !== undefined) data.idField = patch.idField.trim().slice(0, 80);
+  if (patch.idHeader !== undefined) {
+    const name = (patch.idHeader ?? "").trim();
+    if (name && !/^[A-Za-z0-9-]{2,60}$/.test(name)) throw new AppError("Nombre de la cabecera del id no válido (letras, números y guiones)", 422);
+    data.idHeader = name || null;
+  }
+  if (patch.signOptions !== undefined) {
+    if (patch.signOptions === null) data.signOptions = Prisma.DbNull;
+    else {
+      // Se mezcla con lo guardado: cambiar un campo no borra los demás.
+      const p = signOptionsSchema.safeParse({ ...(h.signOptions && typeof h.signOptions === "object" ? (h.signOptions as object) : {}), ...patch.signOptions });
+      if (!p.success) throw new AppError(`Opciones de firma no válidas: ${p.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`, 422);
+      data.signOptions = p.data;
+    }
+  }
   if (patch.ignoreOrigin !== undefined) {
     if (patch.ignoreOrigin === null) data.ignoreOrigin = Prisma.DbNull;
     else {
@@ -286,14 +306,15 @@ export async function receiveHook(token: string, rawBody: Buffer | undefined, pa
   const mode = h.signMode as SignMode;
   if (mode !== "NONE") {
     if (!h.secret) return { status: 409, body: { ok: false, error: "Esta dirección todavía no tiene secreto configurado" } };
-    const v = verifyHookSignature({ mode, secret: decryptCredential(h.secret), header: headerOf(h.signHeader), rawBody });
+    const options = mode === "HMAC_TIMESTAMP_CABECERA" ? asSignOptions(h.signOptions) : null;
+    const v = verifyHookSignature({ mode, secret: decryptCredential(h.secret), header: headerOf(h.signHeader), rawBody, options, timestampHeader: options ? headerOf(options.cabeceraTimestamp) : null });
     if (!v.ok) return { status: 401, body: { ok: false, error: v.error ?? "Firma no válida" } };
   }
   const ent = await getEntitlements(h.companyId);
   if (!ent.legacy && ent.blocked) return { status: 403, body: { ok: false, error: "La suscripción del negocio venció" } };
 
   const event = eventNameOf(payload, h.eventField) || "(sin evento)";
-  const externalId = externalIdOf(payload, h.idField, event, rawBody);
+  const externalId = externalIdOf(payload, h.idField, event, rawBody, h.idHeader ? headerOf(h.idHeader) : null);
   try {
     const row = await prisma.inboundHookEvent.create({ data: { companyId: h.companyId, hookId: h.id, externalId, event, payload: clipPayload(payload) }, select: { id: true } });
     return { status: 202, body: { ok: true, recibido: true, id: row.id }, processId: row.id };
@@ -456,6 +477,7 @@ export async function previewHook(companyId: string, connectionId: string, sampl
   if (sample === null || typeof sample !== "object") throw new AppError("El ejemplo debe ser un objeto JSON", 422);
   const event = eventNameOf(sample, h.eventField);
   const base = { evento: event || null, campoEvento: h.eventField, idAviso: externalIdOf(sample, h.idField, event || "(sin evento)", JSON.stringify(sample)), variables: Object.keys(avisoVars(sample)).slice(0, 60) };
+  if (h.idHeader) Object.assign(base, { notaId: `En un aviso real el id sale de la cabecera ${h.idHeader}; en esta simulación se toma del cuerpo.` });
   if (!event) return { ...base, resultado: "SIN_EVENTO", nota: `El ejemplo no trae el campo «${h.eventField}». Cambia el campo del evento en la configuración.`, acciones: [] };
   if (shouldIgnore(asIgnore(h.ignoreOrigin), sample)) return { ...base, resultado: "IGNORADO", nota: "Se ignoraría por el filtro de origen.", acciones: [] };
   const rule = matchRule(asRules(h.rules), event);

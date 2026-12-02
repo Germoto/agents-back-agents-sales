@@ -115,8 +115,9 @@ export function eventNameOf(payload: unknown, eventField: string): string {
  * Identificador para no procesar dos veces el mismo aviso: «<evento>:<id del aviso>».
  * Si el aviso no trae id en ese campo, se usa la huella del cuerpo.
  */
-export function externalIdOf(payload: unknown, idField: string, event: string, rawBody: Buffer | string): string {
-  const id = idField.trim() ? asText(getPath(payload, idField)) : "";
+export function externalIdOf(payload: unknown, idField: string, event: string, rawBody: Buffer | string, headerId?: string | null): string {
+  // El id que viene en una cabecera manda; si no llegó, se busca en el cuerpo.
+  const id = asText(headerId) || (idField.trim() ? asText(getPath(payload, idField)) : "");
   if (id) return `${event}:${id}`.slice(0, 190);
   return `sha:${crypto.createHash("sha256").update(rawBody).digest("hex")}`;
 }

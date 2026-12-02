@@ -2725,9 +2725,13 @@ model InboundHook {
   // EXTERNO = lo pega el dueño (lo da el otro sistema). Null = aún no se puso.
   secret       String?
   secretSource String   @default("FLOWAPP")
-  // HMAC_HEX | HMAC_BASE64 | HMAC_TIMESTAMP | TOKEN | NONE
+  // HMAC_HEX | HMAC_BASE64 | HMAC_TIMESTAMP | HMAC_TIMESTAMP_CABECERA | TOKEN | NONE
   signMode     String   @default("HMAC_HEX")
   signHeader   String   @default("X-Signature")
+  // Solo HMAC_TIMESTAMP_CABECERA: { cabeceraTimestamp, plantilla, prefijo, salida, toleranciaSeg }
+  signOptions  Json?
+  // Cabecera con el id único del aviso (si no, se lee del cuerpo con idField).
+  idHeader     String?
   // Rutas dentro del aviso: nombre del evento e id del aviso (idempotencia).
   eventField   String   @default("evento")
   idField      String   @default("id")
