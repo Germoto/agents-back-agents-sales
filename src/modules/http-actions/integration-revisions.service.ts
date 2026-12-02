@@ -9,7 +9,7 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { currentActor } from "../../lib/actor-context";
 
-export type RevisionEntity = "HTTP_ACTION" | "HTTP_CONNECTION" | "OUTGOING_WEBHOOK";
+export type RevisionEntity = "HTTP_ACTION" | "HTTP_CONNECTION" | "OUTGOING_WEBHOOK" | "INBOUND_HOOK";
 export type RevisionChange = "CREATE" | "UPDATE" | "DELETE" | "RESTORE";
 
 /** Versiones que se conservan por elemento. */
@@ -24,7 +24,7 @@ type Snapshot = Record<string, unknown>;
 export function cleanSnapshot(row: Record<string, unknown>): Snapshot {
   const out: Snapshot = {};
   for (const [k, v] of Object.entries(row)) {
-    if (VOLATILE.has(k) || k === "authSecret" || k === "testAuthSecret" || k === "signSecret") continue;
+    if (VOLATILE.has(k) || k === "authSecret" || k === "testAuthSecret" || k === "signSecret" || k === "secret" || k === "tokenEnc" || k === "tokenHash") continue;
     out[k] = v instanceof Date ? v.toISOString() : v;
   }
   return JSON.parse(JSON.stringify(out)) as Snapshot;

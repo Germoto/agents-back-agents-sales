@@ -82,6 +82,7 @@ export function newWebhookSecret(): string {
 export { signPayload } from "../../lib/hmac-signature";
 import { signPayload } from "../../lib/hmac-signature";
 import { currentActor } from "../../lib/actor-context";
+import { currentAviso, hookGoesToSameSystem } from "../../lib/aviso-context";
 
 // ---------------------------------------------------------------------------
 // Carga del evento
@@ -186,13 +187,21 @@ export async function emitBusinessEvent(companyId: string, event: WebhookEventNa
     // marcados con su origen para que el destino pueda ignorar sus propios cambios.
     const actor = currentActor();
     const fromApi = actor.startsWith("API · ");
-    const hooks = (await activeHooks(companyId)).filter((h) => h.events.includes(event) && !(fromApi && h.actionId));
+    let hooks = (await activeHooks(companyId)).filter((h) => h.events.includes(event) && !(fromApi && h.actionId));
+    // Cambio causado por un aviso entrante: no se le avisa de vuelta al mismo sistema
+    // (ni por sus acciones ni por una URL de su dominio). A los demás sí, con su origen.
+    const aviso = currentAviso();
+    if (aviso && hooks.length) {
+      const own = new Set((await prisma.httpAction.findMany({ where: { companyId, connectionId: aviso.connectionId }, select: { id: true } })).map((a) => a.id));
+      hooks = hooks.filter((h) => !hookGoesToSameSystem(h, aviso, own));
+    }
     if (!hooks.length) return 0;
     const eventId = crypto.randomUUID();
     const subject = refs.receiptId ?? refs.orderId ?? refs.conversationId ?? refs.customerId ?? "negocio";
     const dedupeKey = `${event}:${subject}${refs.dedupe ? `:${refs.dedupe}` : ""}`.slice(0, 190);
     const payload = await buildPayload(companyId, eventId, event, refs);
     if (fromApi) payload.origen = "api";
+    if (aviso) payload.origen = "aviso";
     let queued = 0;
     for (const h of hooks) {
       try {

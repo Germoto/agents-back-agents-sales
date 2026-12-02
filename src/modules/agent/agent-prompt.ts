@@ -472,6 +472,8 @@ export interface PromptExtras {
   } | null;
   /** Tienda web de productos físicos, solo si el negocio encendió «El agente comparte la tienda». */
   storeLinks?: { url: string; products: { name: string; url: string }[]; more: number } | null;
+  /** Notas que dejó un sistema externo en este chat (avisos entrantes). El cliente no las vio. */
+  externalNotes?: { when: string; text: string }[] | null;
 }
 
 const ORDER_STATUS_TEXT: Record<string, string> = {
@@ -862,6 +864,12 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
       : []),
     ...(extra?.flowNote?.trim()
       ? [`INSTRUCCIÓN DEL FLUJO PARA ESTE CLIENTE (el chatbot te lo pasó con esta indicación): ${extra.flowNote.trim()}`, ""]
+      : []),
+    ...(extra?.externalNotes?.length
+      ? [
+          `NOTAS DE SISTEMAS EXTERNOS SOBRE ESTE CLIENTE (el cliente NO las vio; son hechos ya ocurridos en el sistema del negocio, de la más reciente a la más antigua; tenlas en cuenta si pregunta por eso y no las contradigas): ${extra.externalNotes.map((n) => `[${n.when}] ${n.text}`).join(" | ")}`,
+          "",
+        ]
       : []),
     ...(httpResultsText
       ? [`DATOS OBTENIDOS DE ACCIONES EXTERNAS EN ESTE CHAT (ya se ejecutaron; NO las repitas para lo mismo, usa estos datos): ${httpResultsText}.`, ""]

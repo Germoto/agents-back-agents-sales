@@ -55,6 +55,8 @@ import secureLinksPublicRoutes from "../modules/secure-links/secure-links.public
 import integrationCatalogAdminRoutes from "../modules/integration-catalog/integration-catalog.admin.routes";
 import inboundApiRoutes from "../modules/inbound-api/inbound-api.routes";
 import inboundKeysRoutes from "../modules/inbound-api/inbound-keys.routes";
+import inboundHooksRoutes from "../modules/inbound-hooks/inbound-hooks.routes";
+import inboundHooksPublicRoutes from "../modules/inbound-hooks/inbound-hooks.public.routes";
 import { billingGuard } from "../middlewares/billing.middleware";
 
 const router = Router();
@@ -117,7 +119,10 @@ router.use("/http-actions", billingGuard(), httpActionsRoutes);
 router.use("/outgoing-webhooks", billingGuard(), outgoingWebhooksRoutes);
 // Claves de la API entrante (panel).
 router.use("/inbound-api", billingGuard(), inboundKeysRoutes);
+router.use("/inbound-hooks", billingGuard(), inboundHooksRoutes);
 // API entrante v1: la usa un sistema externo con su clave (sin JWT; el propio router valida la clave y la suscripción).
+// Avisos entrantes (una URL por conexión): va ANTES de la API con clave, que exige Authorization.
+router.use("/v1/avisos", inboundHooksPublicRoutes);
 router.use("/v1", inboundApiRoutes);
 // Respuestas rápidas del panel de conversaciones
 router.use("/quick-replies", billingGuard({ module: "QUICK_REPLIES" }), quickRepliesRoutes);

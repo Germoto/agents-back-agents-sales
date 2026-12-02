@@ -236,6 +236,7 @@ model Company {
   secureLinks          SecureLink[]
   inboundApiKeys InboundApiKey[]
   installedIntegrations InstalledIntegration[]
+  inboundHooks InboundHook[]
 }
 
 // Config singleton a nivel plataforma (no por tenant). Hoy guarda los rubros
@@ -2286,6 +2287,7 @@ model HttpConnection {
   updatedAt  DateTime     @updatedAt
   company    Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
   actions    HttpAction[]
+  inboundHook InboundHook?
 
   @@index([companyId])
 }
@@ -2708,4 +2710,57 @@ model WhatsappGroupMember {
   @@index([status, nextAttemptAt])
   @@index([groupId, status])
   @@index([companyId, customerId])
+}
+
+// URL de avisos entrantes de una conexión: el sistema externo pega UNA dirección en su
+// sección de webhooks y FlowApp reacciona según el mapeo evento → acciones.
+model InboundHook {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId    String   @db.Uuid
+  connectionId String   @unique @db.Uuid
+  // Huella del token de la URL (para buscar) y el token cifrado (para volver a mostrar la URL).
+  tokenHash    String   @unique
+  tokenEnc     String
+  // Secreto de la firma, cifrado. FLOWAPP = lo genera FlowApp (se ve una vez);
+  // EXTERNO = lo pega el dueño (lo da el otro sistema). Null = aún no se puso.
+  secret       String?
+  secretSource String   @default("FLOWAPP")
+  // HMAC_HEX | HMAC_BASE64 | HMAC_TIMESTAMP | TOKEN | NONE
+  signMode     String   @default("HMAC_HEX")
+  signHeader   String   @default("X-Signature")
+  // Rutas dentro del aviso: nombre del evento e id del aviso (idempotencia).
+  eventField   String   @default("evento")
+  idField      String   @default("id")
+  // { campo: "origen", valores: ["AGENTE"] }: avisos que se ignoran.
+  ignoreOrigin Json?
+  // [{ evento, acciones: [{ tipo, ... }] }]
+  rules        Json     @default("[]")
+  active       Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  company      Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  connection   HttpConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  events       InboundHookEvent[]
+
+  @@index([companyId])
+}
+
+// Registro de cada aviso recibido (qué llegó, qué hizo).
+model InboundHookEvent {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId   String    @db.Uuid
+  hookId      String    @db.Uuid
+  // Id del aviso según el sistema externo (o huella del cuerpo si no trae).
+  externalId  String
+  event       String
+  payload     Json
+  // RECIBIDO | PROCESADO | PARCIAL | ERROR | IGNORADO
+  status      String    @default("RECIBIDO")
+  results     Json      @default("[]")
+  createdAt   DateTime  @default(now())
+  processedAt DateTime?
+  hook        InboundHook @relation(fields: [hookId], references: [id], onDelete: Cascade)
+
+  @@unique([hookId, externalId])
+  @@index([companyId, createdAt])
 }

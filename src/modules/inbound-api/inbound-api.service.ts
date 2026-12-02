@@ -56,7 +56,7 @@ export async function resolveCustomer(companyId: string, ref: ClienteRef) {
 }
 
 /** Cliente + su conversación más reciente (WhatsApp o chat web). */
-async function resolveChat(companyId: string, ref: ClienteRef) {
+export async function resolveChat(companyId: string, ref: ClienteRef) {
   const customer = await resolveCustomer(companyId, ref);
   const convo = await prisma.conversation.findFirst({
     where: { companyId, customerId: customer.id, channel: { in: ["whatsapp", "web"] } },

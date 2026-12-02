@@ -15,7 +15,7 @@ import { env } from "../../config/env";
 import { currentActor, runAsActor } from "../../lib/actor-context";
 import { decryptCredential } from "../../lib/credentials-crypto";
 
-export type SecureLinkKind = "CONNECTION_SECRET" | "CONNECTION_TEST_SECRET" | "WEBHOOK_SECRET" | "INBOUND_KEY" | "CONNECTION_SIGN_SECRET";
+export type SecureLinkKind = "CONNECTION_SECRET" | "CONNECTION_TEST_SECRET" | "WEBHOOK_SECRET" | "INBOUND_KEY" | "CONNECTION_SIGN_SECRET" | "INBOUND_HOOK_SECRET" | "INBOUND_HOOK_SECRET_WRITE";
 
 const TTL_MS = 30 * 60_000;
 export const hashToken = (token: string) => crypto.createHash("sha256").update(token).digest("hex");
@@ -78,6 +78,13 @@ export async function describeSecureLink(token: string) {
     if (!c) throw new AppError("La conexión de este enlace ya no existe", 410);
     return { ...base, firma: { nombre: c.name, destino: hostOf(c.baseUrl) } };
   }
+  if (link.kind === "INBOUND_HOOK_SECRET" || link.kind === "INBOUND_HOOK_SECRET_WRITE") {
+    // targetId = la conexión dueña de la URL de avisos.
+    const h = link.targetId ? await prisma.inboundHook.findFirst({ where: { connectionId: link.targetId, companyId: link.companyId }, select: { secret: true, connection: { select: { name: true } } } }) : null;
+    if (!h) throw new AppError("La URL de avisos de este enlace ya no existe", 410);
+    if (link.kind === "INBOUND_HOOK_SECRET" && !h.secret) throw new AppError("Esa URL de avisos no tiene un secreto para mostrar", 410);
+    return { ...base, avisos: { nombre: h.connection.name, yaTieneSecreto: Boolean(h.secret) } };
+  }
   if (link.kind === "INBOUND_KEY") {
     const k = link.targetId ? await prisma.inboundApiKey.findFirst({ where: { id: link.targetId, companyId: link.companyId }, select: { name: true, keyHash: true, revokedAt: true } }) : null;
     if (!k || k.revokedAt || k.keyHash) throw new AppError("Esta clave ya se generó o se revocó. Pide una nueva.", 410);
@@ -95,6 +102,15 @@ async function consume(id: string): Promise<boolean> {
 /** El dueño escribe la credencial de una conexión. */
 export async function submitSecureLinkSecret(token: string, secret: string): Promise<{ ok: true; conexion: string }> {
   const link = await loadLink(token);
+  if (link.kind === "INBOUND_HOOK_SECRET_WRITE") {
+    // El dueño pega el secreto que le dio el otro sistema para firmar sus avisos.
+    if (!link.targetId) throw new AppError("Enlace no válido", 404);
+    if (secret.trim().length < 8) throw new AppError("El secreto debe tener al menos 8 caracteres", 422);
+    if (!(await consume(link.id))) throw new AppError("Este enlace ya se usó. Pide uno nuevo.", 410);
+    const { setHookExternalSecret } = await import("../inbound-hooks/inbound-hooks.service");
+    const h = await runAsActor(`${link.createdBy} · enlace seguro`, () => setHookExternalSecret(link.companyId, link.targetId!, secret));
+    return { ok: true, conexion: h.conexion };
+  }
   if (link.kind !== "CONNECTION_SECRET" && link.kind !== "CONNECTION_TEST_SECRET") throw new AppError("Este enlace no es para escribir una credencial", 422);
   const value = secret.trim();
   if (!value) throw new AppError("Escribe la credencial", 422);
@@ -123,6 +139,13 @@ export async function revealSecureLinkSecret(token: string): Promise<{ secreto: 
     if (!c?.signSecret) throw new AppError("Esa conexión ya no tiene la firma encendida", 410);
     if (!(await consume(link.id))) throw new AppError("Este enlace ya se usó. Pide uno nuevo.", 410);
     return { secreto: decryptCredential(c.signSecret), nombre: c.name };
+  }
+  if (link.kind === "INBOUND_HOOK_SECRET") {
+    const h = link.targetId ? await prisma.inboundHook.findFirst({ where: { connectionId: link.targetId, companyId: link.companyId }, select: { secret: true, secretSource: true, connection: { select: { name: true } } } }) : null;
+    // Solo se muestra el secreto que generó FlowApp; uno pegado por el dueño nunca vuelve.
+    if (!h?.secret || h.secretSource !== "FLOWAPP") throw new AppError("Esa URL de avisos ya no tiene un secreto para mostrar", 410);
+    if (!(await consume(link.id))) throw new AppError("Este enlace ya se usó. Pide uno nuevo.", 410);
+    return { secreto: decryptCredential(h.secret), nombre: `Avisos · ${h.connection.name}` };
   }
   if (link.kind === "INBOUND_KEY") {
     if (!link.targetId) throw new AppError("Enlace no válido", 404);

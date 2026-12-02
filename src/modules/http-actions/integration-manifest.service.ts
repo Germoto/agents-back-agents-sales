@@ -20,6 +20,9 @@ import { createActionSchema, HTTP_AUTH_TYPES } from "./http-actions.schemas";
 import { createAction, createConnection, updateAction, updateConnection } from "./http-actions.service";
 import { asCreateOrderConfig } from "../orders/external-order.service";
 import { WEBHOOK_EVENTS, createWebhook, updateWebhook } from "../outgoing-webhooks/outgoing-webhooks.service";
+import { SIGN_MODES } from "../inbound-hooks/inbound-hook-signature";
+import { asRules, checkRules, ignoreOriginSchema } from "../inbound-hooks/inbound-hook-mapping";
+import { createHook, getHook, updateHook } from "../inbound-hooks/inbound-hooks.service";
 
 export const MANIFEST_FORMAT = "flowapp-integracion";
 export const MANIFEST_VERSION = 1;
@@ -74,6 +77,18 @@ const manifestSchema = z.object({
         oauthTokenUrl: z.string().trim().max(500).optional().nullable(),
         oauthScope: z.string().trim().max(300).optional().nullable(),
         signRequests: z.boolean().optional(),
+        // URL de avisos entrantes: viaja la configuración y el mapeo, NUNCA la dirección ni el secreto.
+        avisos: z
+          .object({
+            campoEvento: z.string().trim().min(1).max(80).default("evento"),
+            campoId: z.string().trim().max(80).default("id"),
+            firma: z.object({ modo: z.enum(SIGN_MODES).default("HMAC_HEX"), cabecera: z.string().trim().max(60).default("X-Signature") }).default({ modo: "HMAC_HEX", cabecera: "X-Signature" }),
+            secretoExterno: z.boolean().optional(),
+            ignorarOrigen: ignoreOriginSchema.nullable().optional(),
+            reglas: z.array(z.unknown()).max(40).default([]),
+          })
+          .optional()
+          .nullable(),
       }),
     )
     .max(20)
@@ -92,6 +107,16 @@ const manifestSchema = z.object({
 });
 
 export type IntegrationManifest = z.infer<typeof manifestSchema>;
+
+/** Parte «avisos» de una conexión para el manifiesto (sin dirección ni secreto). */
+function hookManifest(h: { eventField: string; idField: string; signMode: string; signHeader: string; secretSource: string; ignoreOrigin: unknown; rules: unknown } | undefined, connName: string, avisos: string[]) {
+  if (!h) return null;
+  // Sin firma no viaja: quien importe debe decidirlo a mano en el panel.
+  const modo = (SIGN_MODES as readonly string[]).includes(h.signMode) && h.signMode !== "NONE" ? (h.signMode as (typeof SIGN_MODES)[number]) : "HMAC_HEX";
+  const ignore = ignoreOriginSchema.safeParse(h.ignoreOrigin);
+  avisos.push(`La URL de avisos de «${connName}» no viaja: al importar nace una dirección nueva, apagada y con secreto nuevo.`);
+  return { avisos: { campoEvento: h.eventField, campoId: h.idField, firma: { modo, cabecera: h.signHeader }, secretoExterno: h.secretSource === "EXTERNO", ignorarOrigen: ignore.success ? ignore.data : null, reglas: asRules(h.rules) as unknown[] } };
+}
 
 export async function exportIntegration(companyId: string, scope: { connectionId?: string | null; actionIds?: string[] | null } = {}) {
   const [connections, actions, products] = await Promise.all([
@@ -112,6 +137,7 @@ export async function exportIntegration(companyId: string, scope: { connectionId
   if (scope.connectionId) usedConnIds.add(scope.connectionId);
 
   const avisos: string[] = [];
+  const inHooks = new Map((await prisma.inboundHook.findMany({ where: { companyId, connectionId: { in: [...usedConnIds] } } })).map((h) => [h.connectionId, h]));
   const conexiones = connections
     .filter((c) => usedConnIds.has(c.id))
     .map((c) => {
@@ -123,7 +149,7 @@ export async function exportIntegration(companyId: string, scope: { connectionId
         } else headers[k] = String(v ?? "");
       }
       if (c.authType !== "NONE") avisos.push(`La credencial de «${c.name}» no viaja en el manifiesto: al importar hay que escribirla en el panel.`);
-      return { name: c.name, baseUrl: c.baseUrl, authType: c.authType, authName: c.authName, headers, timeoutMs: c.timeoutMs, agentInstructions: c.agentInstructions, testBaseUrl: c.testBaseUrl, allowedHosts: Array.isArray(c.allowedHosts) ? c.allowedHosts : [], oauthTokenUrl: c.oauthTokenUrl, oauthScope: c.oauthScope, signRequests: c.signRequests };
+      return { name: c.name, baseUrl: c.baseUrl, authType: c.authType, authName: c.authName, headers, timeoutMs: c.timeoutMs, agentInstructions: c.agentInstructions, testBaseUrl: c.testBaseUrl, allowedHosts: Array.isArray(c.allowedHosts) ? c.allowedHosts : [], oauthTokenUrl: c.oauthTokenUrl, oauthScope: c.oauthScope, signRequests: c.signRequests, ...(hookManifest(inHooks.get(c.id), c.name, avisos) ?? {}) };
     });
 
   const acciones = chosen.map((a) => {
@@ -191,6 +217,12 @@ export function checkManifest(raw: unknown): { ok: boolean; errores: string[]; r
     if (typeof a.conexion === "string" && a.conexion.trim() && !connNames.has(low(a.conexion))) errores.push(`La acción «${name}» usa la conexión «${a.conexion}», que no está en el paquete.`);
   }
   for (const w of m.webhooks) if (!actionNames.has(low(w.accion))) errores.push(`El webhook «${w.name}» ejecuta la acción «${w.accion}», que no está en el paquete.`);
+  for (const c of m.conexiones) {
+    if (!c.avisos) continue;
+    if (c.avisos.firma.modo === "NONE") errores.push(`Avisos de «${c.name}»: un paquete no puede traer avisos sin firma.`);
+    const r = checkRules(c.avisos.reglas);
+    if (!r.ok) errores.push(`Avisos de «${c.name}»: ${r.errores.join(" ")}`);
+  }
   if (!m.conexiones.length && !m.acciones.length) errores.push("El paquete está vacío: necesita al menos una conexión o una acción.");
   return { ok: !errores.length, errores, resumen: { conexiones: m.conexiones.length, acciones: m.acciones.length, webhooks: m.webhooks.length } };
 }
@@ -230,6 +262,9 @@ export async function importIntegration(companyId: string, raw: unknown, opts: I
   const plan: PlanItem[] = [];
   const avisos: string[] = [];
   const errores: string[] = [];
+  for (const c of manifest.conexiones) {
+    if (c.avisos) avisos.push(`«${c.name}» trae avisos entrantes (${c.avisos.reglas.length} evento(s)): si la conexión no tiene URL de avisos se crea una nueva, APAGADA y ${c.avisos.secretoExterno ? "esperando el secreto del otro sistema" : "con secreto nuevo"}; si ya la tiene, solo cambian el mapeo y los campos.`);
+  }
 
   for (const c of manifest.conexiones) {
     const existing = connByName.get(low(c.name));
@@ -343,6 +378,14 @@ export async function importIntegration(companyId: string, raw: unknown, opts: I
         connByName.set(low(c.name), { id: created.id, name: created.name, authSecret: null });
         creados.connectionIds.push(created.id);
       }
+    }
+    // Avisos entrantes: la URL nueva nace apagada; en una que ya existe solo cambia el
+    // mapeo y los campos (su dirección, su secreto y su interruptor no se tocan).
+    for (const c of manifest.conexiones) {
+      const connId = connByName.get(low(c.name))?.id;
+      if (!c.avisos || !connId) continue;
+      if (!(await getHook(companyId, connId))) await createHook(companyId, connId, { externalSecret: c.avisos.secretoExterno === true });
+      await updateHook(companyId, connId, { eventField: c.avisos.campoEvento, idField: c.avisos.campoId, signMode: c.avisos.firma.modo, signHeader: c.avisos.firma.cabecera, ignoreOrigin: c.avisos.ignorarOrigen ?? null, rules: c.avisos.reglas });
     }
     for (const p of prepared) {
       const connectionId = p.conexion ? connByName.get(low(p.conexion))?.id ?? null : null;

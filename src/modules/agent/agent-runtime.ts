@@ -6,6 +6,7 @@
 
 import { chatCompletion, type ChatMessage } from "../../lib/openai";
 import { buildSystemPrompt } from "./agent-prompt";
+import { loadExternalNotes } from "./external-notes";
 import { HUMAN_AGENT_TAG, REMINDER_TAG } from "./conversation.service";
 import { buildKnowledgeHint, trailingUserText } from "./faq-match";
 import { toolDefinitionsFor, executeTool, emailDeliveryAvailable, shippingOf, postponeAvailable, reportPaymentForReview, externalOrdersEnabled, agentHttpActionsOf, chatScopeOf, type TurnContext } from "./agent-tools";
@@ -488,6 +489,10 @@ export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Pr
     storeLinks = await agentStoreLinks(ctx.companyId).catch(() => null);
   }
 
+  // Notas internas que dejó un sistema externo (avisos entrantes) en este chat: el agente
+  // las conoce aunque el cliente no las haya visto. Sin notas el prompt no cambia.
+  const externalNotes = ctx.simulate ? null : await loadExternalNotes(ctx.conversationId, tzOf(ctx)).catch(() => null);
+
   const systemPrompt = buildSystemPrompt(ctx.config, ctx.state, {
     flowVars: ctx.customerFlowVars ?? ((ctx.state.flow as { variables?: Record<string, string> } | undefined)?.variables ?? null),
     flowNote: (ctx.state.flow as { aiTakeover?: { note?: string } } | undefined)?.aiTakeover?.note ?? null,
@@ -495,6 +500,7 @@ export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Pr
     currentOrder,
     storeLinks,
     lastInboundWasAudio: ctx.lastInboundWasAudio,
+    externalNotes,
   });
   // Con Mercado Pago en el chat, el modelo no ve la URL de los links de pago ya
   // enviados (queda un marcador): así no puede copiar un link viejo en vez de llamar a
