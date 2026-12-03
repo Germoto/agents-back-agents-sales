@@ -110,6 +110,7 @@ import { searchAgencies, courierLabel } from "../shipping/agency-search";
 import { resolveOrderShipping, resolvePaymentModeChoice, type OrderPayMode } from "../shipping/order-shipping-resolver";
 import { autoGroupAdd } from "../whatsapp-groups/whatsapp-groups.service";
 import { orderDueFor, applyOrderPayment, acceptsAmount, moneyOf, type OrderDue } from "../orders/order-money";
+import { candidatesText, reopenIfLateExpired, resolvePaymentOrder, type PayCandidate } from "../orders/payment-target";
 
 /** Tope de archivos por envío (enviar_multimedia con fileIds y presentación). */
 const MAX_FILES_PER_SEND = 12;
@@ -637,6 +638,8 @@ async function runAgentHttpAction(ctx: TurnContext, action: AgentHttpAction, arg
           error: err instanceof Error ? err.message : "error al crear el pedido",
         }));
         if (made.ok) {
+          // El chat queda cobrando ESTE pedido: si luego llega un pago, es de aquí.
+          ctx.state.pendingOrderId = made.order.orderId;
           const sym = symbolFor(ctx.config.business.currency);
           pedido = {
             codigo: made.order.orderCode,
@@ -1248,16 +1251,34 @@ async function registerOrderWithShipping(
   });
 }
 
+/** Pedidos posibles cuando un pago no se pudo asociar solo a uno (por turno). */
+const payAmbiguity = new WeakMap<TurnContext, PayCandidate[]>();
+
 /**
  * Pedido con saldo pendiente del cliente (solo con «Envíos» encendido): de ahí sale
  * cuánto toca cobrar y contra qué se valida el pago. null = todo sigue como siempre.
  */
-async function orderDueOf(ctx: TurnContext): Promise<OrderDue | null> {
+async function orderDueOf(ctx: TurnContext, opts: { forPayment?: boolean } = {}): Promise<OrderDue | null> {
   if (!shippingOf(ctx.config)) {
     // Sin «Envíos» solo cuentan los pedidos creados por una Acción HTTP, y solo si el
     // negocio tiene esa opción configurada. Cualquier otro negocio: null, como siempre.
     if (!externalOrdersEnabled(ctx.config) || ctx.simulate) return null;
-    return orderDueFor(ctx.companyId, ctx.customerId, { externalOnly: true }).catch(() => null);
+    if (!opts.forPayment) return orderDueFor(ctx.companyId, ctx.customerId, { externalOnly: true }).catch(() => null);
+    // Llegó un pago: el pedido correcto lo decide payment-target (incluye el que venció
+    // hace poco). Con más de un pedido posible y sin señal clara no se adivina.
+    payAmbiguity.delete(ctx);
+    try {
+      const { target } = await resolvePaymentOrder(ctx.companyId, ctx.customerId, {
+        externalOnly: true,
+        hintOrderId: ctx.state.pendingOrderId ?? null,
+        amount: parseAmountNumber(ctx.state.lastReceipt?.amountText) ?? null,
+      });
+      if (target.tipo === "UNO") return { ...target.pedido.money, orderId: target.pedido.id, orderCode: target.pedido.orderCode, status: target.pedido.status };
+      if (target.tipo === "AMBIGUO") payAmbiguity.set(ctx, target.candidatos);
+      return null;
+    } catch {
+      return null;
+    }
   }
   if (ctx.simulate) {
     const sim = ctx.state.simOrder;
@@ -1340,7 +1361,8 @@ export async function reportPaymentForReview(ctx: TurnContext): Promise<{ report
   // Qué se está pagando: pedido con saldo («Envíos»), carrito o producto en foco.
   const sym = symbolFor(ctx.config.business.currency);
   const money = (n: number) => `${sym} ${n.toFixed(2)}`;
-  const due = await orderDueOf(ctx);
+  const due = await orderDueOf(ctx, { forPayment: true });
+  const ambiguous = payAmbiguity.get(ctx) ?? null;
   const cart = await summarizeCart(ctx.companyId, ctx.customerId).catch(() => null);
   let expected: number | undefined = cart && cart.total > 0 ? cart.total : undefined;
   if (expected === undefined && ctx.state.selectedProductId) {
@@ -1358,6 +1380,8 @@ export async function reportPaymentForReview(ctx: TurnContext): Promise<{ report
       : [];
   const concept = due
     ? `pedido ${due.orderCode}`
+    : ambiguous
+      ? `hay más de un pedido posible, elige a cuál corresponde al aprobar (${candidatesText(ambiguous, sym)})`
     : productIds.map((id) => findProductById(ctx, id)?.name).filter(Boolean).join(", ") || "compra";
   const detail = [
     concept,
@@ -2263,6 +2287,9 @@ export async function creditOrderPayment(opts: {
   sym: string;
 }): Promise<{ already: boolean; order: NonNullable<ApprovePaymentResult["order"]>; customerMessage: string } | null> {
   const { state } = opts;
+  // Pago que llegó después del vencimiento: el pedido vuelve a estar pendiente de pago
+  // antes de acreditarlo. No-op en cualquier otro pedido.
+  await reopenIfLateExpired(opts.companyId, opts.orderId).catch(() => false);
   const applied = await applyOrderPayment({
     companyId: opts.companyId,
     orderId: opts.orderId,
@@ -4217,8 +4244,18 @@ export async function executeTool(
       }
 
       // «Envíos»: el pago se valida contra el pedido registrado (adelanto o saldo).
-      const dueVp = await orderDueOf(ctx);
+      const dueVp = await orderDueOf(ctx, { forPayment: true });
       const symVp = symbolFor(ctx.config.business.currency);
+      const ambiguousVp = payAmbiguity.get(ctx);
+      if (ambiguousVp && !dueVp) {
+        // Más de un pedido posible y ninguna señal clara: no se acredita a ciegas.
+        markHandoff(ctx, `HUMAN[PAGO]: el cliente pagó y tiene más de un pedido posible (${candidatesText(ambiguousVp, symVp)}); elige a cuál corresponde`);
+        return JSON.stringify({
+          ok: false,
+          approved: false,
+          note: "El cliente tiene más de un pedido al que podría corresponder este pago y no se puede saber cuál: NO lo des por confirmado. Ya quedó derivado a una persona, que lo confirma en breve. Díselo al cliente en una línea y no vuelvas a llamar a validar_pago.",
+        });
+      }
       if (shippingOf(ctx.config) && !dueVp && ctx.state.status !== "PAGADO" && ctx.state.status !== "ENTREGADO") {
         const cartShip = await summarizeCart(ctx.companyId, ctx.customerId);
         const physicalCtx = cartShip.items.length

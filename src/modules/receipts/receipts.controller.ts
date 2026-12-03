@@ -28,6 +28,7 @@ export async function approveReceiptController(req: Request, res: Response) {
     String(req.params.id),
     req.body?.productId ?? null,
     req.body?.payerPhone ?? undefined,
+    req.body?.orderId ?? null,
   );
   // Aprobar también ENTREGA por el chat (igual que el agente al validar). Un fallo
   // de la entrega no deshace la aprobación: se devuelve para que el panel lo muestre.

@@ -83,6 +83,7 @@ export { signPayload } from "../../lib/hmac-signature";
 import { signPayload } from "../../lib/hmac-signature";
 import { currentActor } from "../../lib/actor-context";
 import { currentAviso, hookGoesToSameSystem } from "../../lib/aviso-context";
+import { alertPaymentActionFailure, shouldAlertPaymentFailure } from "./payment-failure-alert";
 
 // ---------------------------------------------------------------------------
 // Carga del evento
@@ -304,6 +305,11 @@ export async function deliverWebhookEvent(deliveryId: string, opts: { manual?: b
       nextAttemptAt: retry ? new Date(Date.now() + delay) : null,
     },
   });
+  // El cliente pagó y la acción del sistema externo falló: el dueño se entera y el chat
+  // pasa a una persona (solo en el primer intento; los reintentos siguen igual).
+  if (shouldAlertPaymentFailure({ ok, isAction: Boolean(row.webhook.actionId), attempts, manual: opts.manual === true, event: row.event, payload })) {
+    void alertPaymentActionFailure({ companyId: row.companyId, actionId: row.webhook.actionId!, payload, error, httpStatus: httpStatus === 0 ? null : httpStatus });
+  }
   return { ok, status: httpStatus === 0 ? null : httpStatus, error };
 }
 

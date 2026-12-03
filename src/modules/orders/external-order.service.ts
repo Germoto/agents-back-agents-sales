@@ -33,6 +33,12 @@ export const createOrderSchema = z
     referenciaExterna: optPath,
     /** Ruta de la fecha y hora de vencimiento (ISO): sin pago a esa hora, se cancela solo. */
     venceEn: optPath,
+    /**
+     * Minutos tras el vencimiento en que todavía se acepta el pago: si llega a tiempo, el
+     * pedido se reabre y se avisa al sistema externo, que decide. 0 = no se acepta.
+     * Sin indicar: 120.
+     */
+    pagoTardioMin: z.number().int().min(0).max(7 * 24 * 60).optional().nullable(),
   })
   .nullable();
 

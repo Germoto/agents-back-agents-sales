@@ -281,9 +281,12 @@ export async function markOrderPaid(
   if (!orderId) return;
   const order = await prisma.order.findFirst({
     where: { id: orderId, companyId },
-    select: { id: true, status: true },
+    select: { id: true, status: true, externalActionId: true },
   });
   if (!order || order.status === "PAGADO" || order.status === "ENTREGADO") return;
+  // Un pedido creado por una Acción HTTP nunca se marca pagado «a ojo»: su pago se
+  // acredita por montos (applyOrderPayment), que es lo que avisa al sistema externo.
+  if (order.externalActionId) return;
   await updateOrderStatus(companyId, orderId, "PAGADO", {
     changedBy: "sistema",
     note: `Pago confirmado${opts.source ? ` (${opts.source})` : ""}`,
@@ -293,7 +296,9 @@ export async function markOrderPaid(
 /** Último pedido pendiente de pago de un cliente (para vincular un pago sin orderId). */
 export async function findPendingOrderForCustomer(companyId: string, customerId: string): Promise<string | null> {
   const order = await prisma.order.findFirst({
-    where: { companyId, customerId, status: { in: ["PENDIENTE_PAGO", "PEDIDO_REGISTRADO", "EN_COORDINACION"] } },
+    // Los pedidos creados por una Acción HTTP no entran aquí: su pago se acredita por
+    // montos al pedido correcto (payment-target), nunca «al último pendiente».
+    where: { companyId, customerId, externalActionId: null, status: { in: ["PENDIENTE_PAGO", "PEDIDO_REGISTRADO", "EN_COORDINACION"] } },
     orderBy: { createdAt: "desc" },
     select: { id: true },
   });

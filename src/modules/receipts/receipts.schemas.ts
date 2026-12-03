@@ -13,6 +13,8 @@ export const approveReceiptSchema = z.object({
   productId: z.string().uuid().nullable().optional(),
   // Teléfono que hizo el pago (puede no existir en Conversaciones)
   payerPhone: z.string().trim().max(30).nullable().optional(),
+  // Pedido al que corresponde el pago, cuando el cliente tiene más de uno posible.
+  orderId: z.string().uuid().nullable().optional(),
 });
 
 export const deliverReceiptSchema = z.object({

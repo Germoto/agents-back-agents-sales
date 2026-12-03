@@ -12,6 +12,7 @@ import { clearMpLinkState } from "../agent/payment-methods";
 import { resumeFlowOnPaymentOutcome } from "../flows/flow-engine";
 import { recordSaleForMeta } from "../meta-capi/meta-sales.service";
 import { singleOpenOrderFor, applyOrderPayment } from "../orders/order-money";
+import { candidatesText, paymentCandidatesFor, pickPaymentOrder, reopenIfLateExpired, type PayCandidate } from "../orders/payment-target";
 import { afterOrderPaymentOutsideChat, resumeChatAfterOwnerReview } from "../orders/order-notify.service";
 
 export interface ReceiptFilters {
@@ -219,6 +220,8 @@ export async function approveReceipt(
   receiptId: string,
   productId?: string | null,
   payerPhone?: string | null,
+  /** Pedido elegido por el dueño cuando el cliente tiene más de uno posible. */
+  orderId?: string | null,
 ) {
   const receipt = await findReceipt(companyId, receiptId);
 
@@ -238,6 +241,10 @@ export async function approveReceipt(
 
   // Vincular al cliente si el receipt estaba huérfano (atribución por anuncio).
   const resolvedCustomerId = await resolveReceiptCustomerId(companyId, receipt, { payerPhone });
+
+  // A qué pedido va el pago. Se decide ANTES de aprobar: si hay más de un pedido posible
+  // y no hay una señal clara, la aprobación se detiene para que el dueño elija.
+  const orderPlan = await planReceiptOrder(companyId, { ...receipt, customerId: resolvedCustomerId ?? receipt.customerId }, orderId ?? null);
 
   const updated = await prisma.$transaction(async (tx) => {
     const approved = await applyReceiptApproval(tx, receipt.id, receipt.digitalSaleId);
@@ -264,7 +271,7 @@ export async function approveReceipt(
 
   // Pedido con «Envíos»: si el cliente tiene UN solo pedido con saldo, el comprobante
   // aprobado se le acredita (adelanto o saldo). No-op para los pedidos de siempre.
-  const credited = await creditReceiptToOpenOrder(companyId, updated).catch((err) => {
+  const credited = await creditReceiptToOpenOrder(companyId, updated, orderPlan).catch((err) => {
     console.warn("[receipts] no se pudo acreditar el comprobante al pedido:", err instanceof Error ? err.message : err);
     return null;
   });
@@ -301,26 +308,71 @@ export async function approveReceipt(
   return updated;
 }
 
+type ReceiptOrderPlan = "LEGACY" | null | { orderId: string; orderCode: string; balance: number; reopen: boolean };
+
 /**
- * Aplica un comprobante aprobado a mano al único pedido con saldo de su cliente.
- * Solo si el monto del comprobante cabe en el saldo; si no, lo decide el dueño en Pedidos.
+ * Decide a qué pedido se acredita un comprobante que se va a aprobar a mano.
+ *  - Cliente sin pedidos creados por una Acción HTTP: "LEGACY" (la regla de siempre: el
+ *    único pedido con saldo).
+ *  - Con pedidos externos: el que diga payment-target. Si hay más de un pedido posible y
+ *    ninguna señal clara, lanza 409 con los candidatos para que el dueño elija.
+ */
+async function planReceiptOrder(
+  companyId: string,
+  receipt: { id: string; customerId: string | null; amountPaid: string | null; orderId?: string | null },
+  chosenOrderId: string | null,
+): Promise<ReceiptOrderPlan> {
+  if (!receipt.customerId || receipt.orderId) return null;
+  const { candidatos, hasExternal } = await paymentCandidatesFor(companyId, receipt.customerId);
+  const asPlan = (c: PayCandidate) => ({ orderId: c.id, orderCode: c.orderCode, balance: c.money.balance, reopen: c.reopen });
+  if (chosenOrderId) {
+    const c = candidatos.find((x) => x.id === chosenOrderId);
+    if (!c) throw new AppError("Ese pedido no es uno de los posibles para este pago (debe ser del mismo cliente y tener cobro pendiente)", 422);
+    return asPlan(c);
+  }
+  if (!hasExternal) return "LEGACY";
+  const amount = Number(String(receipt.amountPaid ?? "").replace(/[^0-9.]/g, ""));
+  // El pedido que el chat estaba cobrando, si lo hay.
+  const convo = await prisma.conversation.findFirst({ where: { companyId, customerId: receipt.customerId }, orderBy: { lastMessageAt: "desc" }, select: { state: true } });
+  const hintOrderId = ((convo?.state as { pendingOrderId?: string | null } | null) ?? null)?.pendingOrderId ?? null;
+  const target = pickPaymentOrder(candidatos, { hintOrderId, amount });
+  if (target.tipo === "NINGUNO") return null;
+  if (target.tipo === "AMBIGUO") {
+    throw new AppError(`Este cliente tiene más de un pedido posible para este pago: ${candidatesText(target.candidatos)}. Elige a cuál corresponde.`, 409, {
+      code: "ORDER_CHOICE_REQUIRED",
+      details: { pedidosPosibles: target.candidatos.map((c) => ({ id: c.id, codigo: c.orderCode, referenciaExterna: c.externalRef, porCobrar: c.money.now, vencido: c.reopen })) },
+    });
+  }
+  return asPlan(target.pedido);
+}
+
+/**
+ * Acredita un comprobante aprobado a mano a su pedido. Solo si el monto cabe en el saldo;
+ * si no, lo decide el dueño en Pedidos. Un pedido vencido hace poco se reabre antes.
  */
 async function creditReceiptToOpenOrder(
   companyId: string,
   receipt: { id: string; customerId: string | null; amountPaid: string | null; orderId?: string | null },
+  plan: ReceiptOrderPlan,
 ) {
-  if (!receipt.customerId || receipt.orderId) return null;
-  const due = await singleOpenOrderFor(companyId, receipt.customerId);
-  if (!due) return null;
+  if (!receipt.customerId || receipt.orderId || !plan) return null;
+  let due: { orderId: string; balance: number; reopen: boolean };
+  if (plan === "LEGACY") {
+    const single = await singleOpenOrderFor(companyId, receipt.customerId);
+    if (!single) return null;
+    due = { orderId: single.orderId, balance: single.balance, reopen: false };
+  } else due = plan;
   const amount = Number(String(receipt.amountPaid ?? "").replace(/[^0-9.]/g, ""));
   if (!Number.isFinite(amount) || amount <= 0 || amount > due.balance + 0.005) return null;
+  // Pago que llegó después del vencimiento: el pedido vuelve a estar pendiente de pago.
+  if (due.reopen) await reopenIfLateExpired(companyId, due.orderId);
   const payment = await applyOrderPayment({
     companyId,
     orderId: due.orderId,
     amount,
     source: "PANEL",
     receiptId: receipt.id,
-    note: "Comprobante aprobado en el panel",
+    note: due.reopen ? "Comprobante aprobado en el panel (pago tras el vencimiento)" : "Comprobante aprobado en el panel",
     createdBy: "panel",
   });
   if (payment && !payment.already) await afterOrderPaymentOutsideChat(companyId, due.orderId, { fullyPaid: payment.fullyPaid });
