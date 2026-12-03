@@ -19,6 +19,8 @@ import { getEntitlements } from "../billing/entitlements";
 import { recordRevision } from "../http-actions/integration-revisions.service";
 import { cancelRemindersByIds } from "../scheduler/scheduler.service";
 import { recordMessage } from "../agent/conversation.service";
+import { applyOrderPayment, moneyOf } from "../orders/order-money";
+import { afterOrderPaymentOutsideChat } from "../orders/order-notify.service";
 import { EXTERNAL_NOTE_SOURCE } from "../agent/external-notes";
 import {
   apiCancelReminder,
@@ -28,6 +30,7 @@ import {
   apiSendMessage,
   apiUpdateOrder,
   crmSchema,
+  findOrder,
   handoffSchema,
   resolveChat,
   resolveCustomer,
@@ -46,6 +49,8 @@ import {
   ignoreOriginSchema,
   matchRule,
   overallStatus,
+  parseAmount,
+  paymentDelta,
   renderAction,
   shouldIgnore,
   type HookAction,
@@ -336,6 +341,44 @@ export interface ActionResult {
   error?: string;
 }
 
+// Un pedido a la vez: dos avisos simultáneos con el mismo acumulado no deben sumar dos veces.
+const orderLocks = new Map<string, Promise<unknown>>();
+function withOrderLock<T>(orderId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = orderLocks.get(orderId) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  orderLocks.set(orderId, next);
+  void next.catch(() => undefined).finally(() => {
+    if (orderLocks.get(orderId) === next) orderLocks.delete(orderId);
+  });
+  return next;
+}
+
+/**
+ * El otro sistema informa cuánto lleva PAGADO el pedido (acumulado). Se registra solo la
+ * diferencia contra lo que FlowApp ya tiene, así un aviso repetido no suma dos veces. El
+ * estado de pago se recalcula solo (pago parcial o pagado) con el registro de siempre.
+ */
+async function applyAccumulatedPaid(companyId: string, ref: string, pagado: unknown, opts: { referencia?: string; metodo?: string; avisar: boolean; actorName: string }): Promise<string> {
+  const accumulated = parseAmount(pagado);
+  if (accumulated === null) throw new AppError(`«pagado» no es un monto válido: ${String(pagado).slice(0, 40)}`, 422);
+  const found = await findOrder(companyId, ref);
+  return withOrderLock(found.id, async () => {
+    const order = await prisma.order.findFirst({ where: { id: found.id, companyId }, select: { id: true, orderCode: true, status: true, totalAmount: true, advanceAmount: true, paidAmount: true } });
+    if (!order) throw new AppError("Pedido no encontrado", 404);
+    const money = moneyOf(order);
+    if (!money) throw new AppError(`El pedido ${order.orderCode} no maneja montos: no se puede registrar un pago`, 409);
+    const delta = paymentDelta(accumulated, money.paid);
+    if (!delta) return `Pago sin cambios (ya tenía ${money.paid.toFixed(2)} pagado)`;
+    if (order.status === "CANCELADO") throw new AppError(`El pedido ${order.orderCode} está cancelado: no se registró el pago`, 409);
+    const note = [opts.referencia ? `Ref. ${opts.referencia}` : null, `Acumulado informado: ${accumulated.toFixed(2)}`].filter(Boolean).join(" · ");
+    const r = await applyOrderPayment({ companyId, orderId: order.id, amount: delta, source: "AVISO", method: opts.metodo ?? null, note, createdBy: opts.actorName.slice(0, 60) });
+    if (!r) throw new AppError("No se pudo registrar el pago", 409);
+    // Deja el chat listo para seguir; al cliente solo se le avisa si la acción lo pide.
+    await afterOrderPaymentOutsideChat(companyId, order.id, { fullyPaid: r.fullyPaid, notify: opts.avisar }).catch(() => undefined);
+    return `Pago registrado: ${delta.toFixed(2)} (${r.fullyPaid ? "pagado completo" : `pago parcial, saldo ${r.money.balance.toFixed(2)}`})`;
+  });
+}
+
 /** Cliente dueño de un pedido ubicado por referencia externa, código o id. */
 async function customerOfOrder(companyId: string, ref: string): Promise<string | null> {
   const raw = ref.trim();
@@ -354,10 +397,17 @@ async function runAction(companyId: string, action: HookAction, fallbackCliente:
   };
   switch (action.tipo) {
     case "actualizar_pedido": {
-      const { pedido, tipo: _t, costoEnvio, ...rest } = action;
-      const input = updateOrderSchema.parse({ ...rest, ...(costoEnvio !== undefined ? { costoEnvio } : {}) });
-      const o = await apiUpdateOrder(companyId, pedido, input, actorName);
-      return `Pedido ${o.codigo}: ${o.estado}`;
+      const { pedido, tipo: _t, costoEnvio, pagado, referenciaPago, metodo, ...rest } = action;
+      const parts: string[] = [];
+      // Primero el pago: así un cambio de estado posterior ya ve el pedido con su monto al día.
+      if (pagado !== undefined) parts.push(await applyAccumulatedPaid(companyId, pedido, pagado, { referencia: referenciaPago, metodo, avisar: rest.avisar === true, actorName }));
+      const changes = { ...rest, ...(costoEnvio !== undefined ? { costoEnvio } : {}) };
+      const hasUpdate = Boolean(rest.estado) || rest.guia !== undefined || rest.clave !== undefined || rest.courier !== undefined || costoEnvio !== undefined;
+      if (hasUpdate) {
+        const o = await apiUpdateOrder(companyId, pedido, updateOrderSchema.parse(changes), actorName);
+        parts.unshift(`Pedido ${o.codigo}: ${o.estado}`);
+      }
+      return parts.join(" · ");
     }
     case "enviar_mensaje": {
       const { tipo: _t, cliente, ...rest } = action;

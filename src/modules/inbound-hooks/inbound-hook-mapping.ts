@@ -27,6 +27,10 @@ export const hookActionSchema = z.discriminatedUnion("tipo", [
     clave: tpl(120).optional(),
     courier: tpl(120).optional(),
     costoEnvio: z.union([z.number(), tpl(60)]).optional(),
+    /** Total PAGADO hasta ahora según el otro sistema (acumulado). Se registra solo la diferencia. */
+    pagado: z.union([z.number().min(0), tpl(120)]).optional(),
+    referenciaPago: tpl(200).optional(),
+    metodo: tpl(60).optional(),
   }),
   z.object({ tipo: z.literal("enviar_mensaje"), cliente: clienteTpl.optional(), texto: tpl(3500).optional(), mediaUrl: tpl(1000).optional(), pasarAHumano: z.boolean().optional() }),
   z.object({ tipo: z.literal("programar_recordatorio"), cliente: clienteTpl.optional(), mensaje: tpl(3500), enMinutos: z.number().int().min(1).max(60 * 24 * 90).optional(), enviarEn: tpl(120).optional(), mediaUrl: tpl(1000).optional() }),
@@ -85,7 +89,7 @@ export function checkRules(raw: unknown): { ok: boolean; reglas: HookRule[]; err
       if (a.tipo === "cancelar_recordatorio" && Boolean(a.id) === Boolean(a.todos)) errores.push(`${where}: indica id o todos:true (solo uno).`);
       if (a.tipo === "crm" && Boolean(a.crm) !== Boolean(a.columna)) errores.push(`${where}: crm y columna van juntos.`);
       if (a.tipo === "crm" && !a.agregarEtiquetas?.length && !a.quitarEtiquetas?.length && !a.crm) errores.push(`${where}: indica etiquetas y/o crm + columna.`);
-      if (a.tipo === "actualizar_pedido" && !a.estado && a.guia === undefined && a.clave === undefined && a.courier === undefined && a.costoEnvio === undefined) errores.push(`${where}: indica estado y/o datos de envío.`);
+      if (a.tipo === "actualizar_pedido" && !a.estado && a.guia === undefined && a.clave === undefined && a.courier === undefined && a.costoEnvio === undefined && a.pagado === undefined) errores.push(`${where}: indica estado, pago y/o datos de envío.`);
     });
   }
   return { ok: !errores.length, reglas: p.data, errores };
@@ -159,6 +163,28 @@ export function renderAction<T>(action: T, vars: FlatVars): { value: T; faltan: 
     return v;
   };
   return { value: walk(action) as T, faltan: [...faltan] };
+}
+
+/** Monto de un aviso: número o texto («150», «150.50», «150,50», «S/ 150.00»). Null si no es un monto. */
+export function parseAmount(v: unknown): number | null {
+  if (typeof v === "number") return Number.isFinite(v) && v >= 0 ? Math.round(v * 100) / 100 : null;
+  let t = String(v ?? "").replace(/[^\d.,-]/g, "");
+  if (!t || t.includes("-")) return null;
+  // Coma decimal («150,50») o separador de miles («1,500.00»).
+  if (t.includes(",") && t.includes(".")) t = t.replace(/,/g, "");
+  else if (/,\d{1,2}$/.test(t)) t = t.replace(",", ".");
+  else t = t.replace(/,/g, "");
+  const n = Number(t);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
+}
+
+/**
+ * Cuánto falta registrar cuando el otro sistema informa lo pagado ACUMULADO: la diferencia
+ * contra lo que el pedido ya tiene pagado. 0 si no hay nada nuevo (aviso repetido o menor).
+ */
+export function paymentDelta(accumulated: number, alreadyPaid: number): number {
+  const d = Math.round((accumulated - alreadyPaid) * 100) / 100;
+  return d > 0.005 ? d : 0;
 }
 
 /** Estado final del aviso según el resultado de sus acciones. */

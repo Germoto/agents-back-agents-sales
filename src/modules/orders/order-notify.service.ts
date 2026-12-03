@@ -249,7 +249,7 @@ export async function notifyOrderEvent(companyId: string, orderId: string, event
 export async function afterOrderPaymentOutsideChat(
   companyId: string,
   orderId: string,
-  opts: { fullyPaid: boolean },
+  opts: { fullyPaid: boolean; /** false = solo deja lista la conversación; no le escribe al cliente. */ notify?: boolean },
 ): Promise<OrderNoticeResult> {
   const event: NotifyEvent = opts.fullyPaid ? "PAGO_COMPLETO" : "ADELANTO_RECIBIDO";
   // «La reviso yo»: el chat esperaba al dueño por este pago.
@@ -280,6 +280,7 @@ export async function afterOrderPaymentOutsideChat(
   } catch (err) {
     console.warn("[order-notify] no se pudo actualizar la conversación tras el pago:", err instanceof Error ? err.message : err);
   }
+  if (opts.notify === false) return { sent: false, event, reason: "sin aviso al cliente" } as OrderNoticeResult;
   const notice = await notifyOrderEvent(companyId, orderId, event);
   // Sin aviso del pedido (apagado o no enviado), el cliente igual recibe la confirmación.
   if (ownerReviewCustomerId && !notice.sent) await sendPaymentConfirmed(companyId, ownerReviewCustomerId);

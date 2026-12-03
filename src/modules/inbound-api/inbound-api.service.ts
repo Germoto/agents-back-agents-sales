@@ -175,7 +175,7 @@ export const updateOrderSchema = z
   .refine((v) => Boolean(v.estado) || v.guia !== undefined || v.clave !== undefined || v.courier !== undefined || v.costoEnvio !== undefined, "Indica estado y/o datos de envío (guia, clave, courier, costoEnvio)");
 
 /** Pedido por id, código (P-0001) o referencia externa. */
-async function findOrder(companyId: string, ref: string) {
+export async function findOrder(companyId: string, ref: string) {
   const raw = ref.trim();
   if (!raw) throw new AppError("Indica el pedido", 422);
   const where = UUID_RE.test(raw) ? { id: raw } : { orderCode: { equals: raw, mode: "insensitive" as const } };

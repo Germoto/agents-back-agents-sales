@@ -1511,7 +1511,7 @@ model OrderPayment {
   amount    Decimal  @db.Decimal(12, 2)
   kind      String // 'ADELANTO' | 'SALDO' | 'TOTAL' | 'OTRO'
   method    String? // yape, plin, transferencia, efectivo, mercadopago…
-  source    String // 'AGENTE' | 'PANEL' | 'COPILOTO' | 'MERCADOPAGO'
+  source    String // 'AGENTE' | 'PANEL' | 'COPILOTO' | 'MERCADOPAGO' | 'WEB' | 'AVISO' (aviso entrante de un sistema externo)
   receiptId String?  @unique @db.Uuid // PaymentReceipt.id cuando vino de un comprobante
   note      String?
   createdBy String? // nombre o id de quien lo registró a mano
