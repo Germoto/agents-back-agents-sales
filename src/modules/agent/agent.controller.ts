@@ -7,9 +7,10 @@ import {
   parseInboundWebhook,
   parseStatusWebhook,
   parseTypingWebhook,
+  parseCallWebhook,
   webhookType,
 } from "../../lib/smstools-client";
-import { handleInbound, handleTypingEvent } from "./agent.service";
+import { handleCallEvent, handleInbound, handleTypingEvent } from "./agent.service";
 import {
   applyGroupDeliveryStatus,
   handleGroupEvent,
@@ -68,11 +69,22 @@ export const inboundController = asyncHandler(async (req: Request, res: Response
     return;
   }
 
+  // Resultado de una llamada (type: "whatsapp_call"): se anota en el aviso de la llamada.
+  // No es un mensaje: nunca crea clientes ni entra al flujo de mensajes.
+  const call = parseCallWebhook(req.body);
+  if (call) {
+    res.json({ success: true });
+    void handleCallEvent(call).catch((err) => {
+      console.warn("[agent] handleCallEvent error:", err instanceof Error ? err.message : err);
+    });
+    return;
+  }
+
   // BARRERA: lo que venga de un grupo (o un evento que no es un mensaje, como un
   // estado sin `status`) nunca entra al flujo 1 a 1: crearía un cliente falso,
   // gastaría un lead y el bot respondería.
   const type = webhookType(req.body);
-  if (isGroupWebhook(req.body) || type === "whatsapp_status" || type === "whatsapp_typing") {
+  if (isGroupWebhook(req.body) || type === "whatsapp_status" || type === "whatsapp_typing" || type === "whatsapp_call") {
     res.json({ success: true });
     return;
   }

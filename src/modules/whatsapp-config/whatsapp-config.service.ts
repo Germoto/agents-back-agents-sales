@@ -109,7 +109,7 @@ export async function upsertWhatsappConfig(companyId: string, data: {
   // Guardar credenciales NO cambia el proveedor activo: eso ahora es exclusivo
   // del toggle explícito (setActiveProvider). En creación, `provider` toma el
   // default del schema (SMSTOOLS).
-  return prisma.whatsappConfig.upsert({
+  const saved = await prisma.whatsappConfig.upsert({
     where: { companyId },
     update: { ...data },
     create: {
@@ -117,6 +117,10 @@ export async function upsertWhatsappConfig(companyId: string, data: {
       ...data,
     },
   });
+  // Al vincular de nuevo, SMS Tools vuelve a rechazar llamadas: se reaplica lo que eligió
+  // el negocio (no hace nada si el negocio rechaza, que es el valor por defecto).
+  if (saved.account) void reapplyCallRejection(companyId);
+  return saved;
 }
 
 /**
@@ -397,6 +401,8 @@ export async function syncWhatsappAccount(companyId: string, callerPhone: string
 
   const nextAccount = match?.unique ?? null;
   if (nextAccount === config.account) {
+    // Misma cuenta, pero pudo volver a vincularse: se reaplica el ajuste de llamadas.
+    if (nextAccount) void reapplyCallRejection(companyId);
     return {
       action: "unchanged" as const,
       account: config.account,
@@ -410,6 +416,7 @@ export async function syncWhatsappAccount(companyId: string, callerPhone: string
     where: { companyId },
     data: { account: nextAccount },
   });
+  if (nextAccount) void reapplyCallRejection(companyId);
 
   return {
     action: nextAccount ? ("linked" as const) : ("unlinked" as const),
@@ -540,4 +547,61 @@ export async function deleteWhatsappSent(companyId: string, id: number | string)
 export async function deleteWhatsappReceived(companyId: string, id: number | string) {
   const creds = await getCredentials(companyId);
   return smsTools.deleteReceived(creds, id);
+}
+
+// ---------------------------------------------------------------------------
+// Llamadas de WhatsApp: rechazo automático configurable (solo SMS Tools)
+// ---------------------------------------------------------------------------
+export type CallSettings = {
+  /** Lo que eligió el negocio (por defecto: rechazar). */
+  rechazar: boolean;
+  /** Lo que tiene hoy la cuenta en SMS Tools; null si no se pudo consultar. */
+  rechazarReal: boolean | null;
+  /** false = no aplica (proveedor Meta o sin número vinculado). */
+  disponible: boolean;
+  motivo: string | null;
+};
+
+async function callContext(companyId: string) {
+  const config = await prisma.whatsappConfig.findUnique({ where: { companyId } });
+  if (!config) return { config: null, motivo: "Aún no has configurado WhatsApp." };
+  if (config.provider === "META") return { config, motivo: "Con la API oficial de Meta las llamadas no pasan por FlowApp." };
+  if (config.provisionPending || !config.secret || !config.apiUrl) return { config, motivo: "Tu canal de WhatsApp todavía se está preparando." };
+  if (!config.account) return { config, motivo: "Vincula tu número de WhatsApp para configurar las llamadas." };
+  return { config, motivo: null };
+}
+
+export async function getCallSettings(companyId: string): Promise<CallSettings> {
+  const { config, motivo } = await callContext(companyId);
+  const rechazar = config?.rejectCalls ?? true;
+  if (!config || motivo) return { rechazar, rechazarReal: null, disponible: false, motivo };
+  const real = await smsTools
+    .callReject({ apiUrl: config.apiUrl, secret: config.secret }, config.account!)
+    .then((r) => r.reject)
+    .catch(() => null);
+  return { rechazar, rechazarReal: real, disponible: true, motivo: null };
+}
+
+/** Cambia el rechazo: primero en SMS Tools y, solo si respondió bien, se guarda. */
+export async function setCallRejection(companyId: string, rechazar: boolean): Promise<CallSettings> {
+  const { config, motivo } = await callContext(companyId);
+  if (!config || motivo) throw new AppError(motivo ?? "No se pudo cambiar el ajuste de llamadas.", 400);
+  const res = await smsTools.callReject({ apiUrl: config.apiUrl, secret: config.secret }, config.account!, rechazar);
+  if (res.reject !== rechazar) throw new AppError("SMS TOOLS no aplicó el cambio. Inténtalo de nuevo en un momento.", 502);
+  await prisma.whatsappConfig.update({ where: { companyId }, data: { rejectCalls: rechazar } });
+  return { rechazar, rechazarReal: res.reject, disponible: true, motivo: null };
+}
+
+/**
+ * Tras vincular o volver a vincular el número: si el negocio eligió NO rechazar, se
+ * vuelve a aplicar en la cuenta nueva (SMS Tools la crea rechazando). Nunca lanza.
+ */
+export async function reapplyCallRejection(companyId: string): Promise<void> {
+  try {
+    const { config, motivo } = await callContext(companyId);
+    if (!config || motivo || config.rejectCalls) return;
+    await smsTools.callReject({ apiUrl: config.apiUrl, secret: config.secret }, config.account!, false);
+  } catch (err) {
+    console.warn("[whatsapp] no se pudo reaplicar el ajuste de llamadas:", err instanceof Error ? err.message : err);
+  }
 }

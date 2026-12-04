@@ -23,6 +23,8 @@ import {
   updateMetaConfigController,
   getMetaStatusController,
   listMetaTemplatesController,
+  getCallSettingsController,
+  setCallRejectionController,
 } from "./whatsapp-config.controller";
 import {
   linkSchema,
@@ -33,6 +35,7 @@ import {
   tokenQuerySchema,
   upsertWhatsappConfigSchema,
   updateMetaConfigSchema,
+  setCallRejectionSchema,
 } from "./whatsapp-config.schemas";
 
 const router = Router();
@@ -49,6 +52,10 @@ router.post("/test", validate({ body: testWhatsappConnectionSchema }), asyncHand
 router.put("/meta", validate({ body: updateMetaConfigSchema }), asyncHandler(updateMetaConfigController));
 router.get("/meta/status", asyncHandler(getMetaStatusController));
 router.get("/meta/templates", asyncHandler(listMetaTemplatesController));
+
+// Llamadas de WhatsApp (SMS Tools): rechazo automático configurable por negocio
+router.get("/calls", asyncHandler(getCallSettingsController));
+router.put("/calls", validate({ body: setCallRejectionSchema }), asyncHandler(setCallRejectionController));
 
 router.get("/servers", asyncHandler(listWhatsappServersController));
 

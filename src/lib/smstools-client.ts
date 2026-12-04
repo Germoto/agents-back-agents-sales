@@ -368,6 +368,27 @@ export const smsTools = {
   },
 
   /**
+   * Rechazo automático de llamadas de una cuenta. Sin `reject` solo consulta.
+   * `reject`: true = rechazar, false = que suene en el celular, "default" = valor del servidor.
+   * Ojo: al volver a vincular el número la cuenta nueva vuelve a rechazar.
+   */
+  async callReject(creds: SmsToolsCredentials, unique: string, reject?: boolean | "default"): Promise<{ reject: boolean; isDefault: boolean }> {
+    const base = deriveApiBase(creds.apiUrl);
+    const body = new URLSearchParams({ secret: creds.secret, unique });
+    if (reject !== undefined) body.set("reject", reject === "default" ? "default" : reject ? "1" : "0");
+    const data = await smsToolsRequest<{ reject?: unknown; default?: unknown } | null>(base, "/calls/whatsapp", {
+      method: "POST",
+      body,
+      timeoutMs: 30_000,
+    });
+    const yes = (v: unknown) => v === true || v === 1 || v === "1" || v === "true";
+    if (!data || data.reject === undefined || data.reject === null) {
+      throw new AppError("SMS TOOLS no devolvió el ajuste de llamadas de esta cuenta.", 502);
+    }
+    return { reject: yes(data.reject), isDefault: yes(data.default) };
+  },
+
+  /**
    * Datos de identidad de un lead (nombre, foto, LID, negocio). Best-effort:
    * devuelve null si no hay datos (404) o ante cualquier error — nunca lanza.
    */
@@ -883,6 +904,31 @@ export function parseStatusWebhook(raw: unknown): DeliveryStatusEvent | null {
     status,
     phone: field(body, data, ["phone"]),
   };
+}
+
+/** Resultado de una llamada, tal como lo informa el gateway al terminar. */
+export const CALL_RESULTS = ["answered", "missed", "declined", "rejected"] as const;
+export type CallResult = (typeof CALL_RESULTS)[number];
+export type CallEvent = { callId: string; phone: string; status: CallResult; account: string | null };
+
+/** true si el id corresponde a una llamada («CALL_<id>»). */
+export function isCallId(id: string | null | undefined): boolean {
+  return typeof id === "string" && id.startsWith("CALL_");
+}
+
+/**
+ * Si el webhook es el RESULTADO de una llamada (type: "whatsapp_call"), lo parsea; si
+ * viene incompleto o con un estado desconocido devuelve null (y la barrera lo descarta).
+ */
+export function parseCallWebhook(raw: unknown): CallEvent | null {
+  const body = (raw && typeof raw === "object" ? raw : {}) as Record<string, any>;
+  if (String(body.type ?? "").toLowerCase() !== "whatsapp_call") return null;
+  const data = (body.data && typeof body.data === "object" ? body.data : {}) as Record<string, any>;
+  const callId = field(body, data, ["id", "wamid", "call_id"]) ?? "";
+  const status = (field(body, data, ["status"]) ?? "").toLowerCase() as CallResult;
+  const phone = (field(body, data, ["phone", "from", "sender"]) ?? "").replace(/\D/g, "");
+  if (!isCallId(callId) || !CALL_RESULTS.includes(status)) return null;
+  return { callId, phone, status, account: field(body, data, ["account", "unique", "device"]) };
 }
 
 /**

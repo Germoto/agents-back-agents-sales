@@ -55,3 +55,6 @@ export const updateMetaConfigSchema = z.object({
   isActive: z.boolean().default(true),
 });
 
+
+// Llamadas de WhatsApp: rechazo automático (true) o que suenen en el celular (false).
+export const setCallRejectionSchema = z.object({ reject: z.boolean() });

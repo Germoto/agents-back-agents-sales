@@ -20,6 +20,8 @@ import {
   updateMetaConfig,
   getMetaStatus,
   listMetaTemplates,
+  getCallSettings,
+  setCallRejection,
 } from "./whatsapp-config.service";
 
 export async function getWhatsappConfigController(req: Request, res: Response) {
@@ -136,4 +138,12 @@ export async function deleteWhatsappReceivedController(req: Request, res: Respon
   const id = String(req.params.id);
   const data = await deleteWhatsappReceived(req.user!.companyId, id);
   return res.json(data);
+}
+
+export async function getCallSettingsController(req: Request, res: Response) {
+  return res.json(await getCallSettings(req.user!.companyId));
+}
+
+export async function setCallRejectionController(req: Request, res: Response) {
+  return res.json(await setCallRejection(req.user!.companyId, req.body.reject));
 }

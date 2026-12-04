@@ -516,6 +516,8 @@ model WhatsappConfig {
   provisionPending  Boolean              @default(false)
   // Ritmo de altas a grupos (SMS Tools): { perMinute, perHour, perDay }. null = por defecto.
   groupAddPacing    Json?
+  /// Llamadas entrantes (SMS Tools): true = se rechazan solas; false = suenan en el celular.
+  rejectCalls       Boolean              @default(true)
   isActive          Boolean              @default(true)
   createdAt         DateTime             @default(now())
   updatedAt         DateTime             @updatedAt
@@ -1092,6 +1094,8 @@ model ConversationMessage {
   quotedPreview   String?
   // Mensaje destacado (estrella) por el equipo en el panel; null = no destacado.
   starredAt       DateTime?
+  /// Resultado de una llamada de WhatsApp (ringing|answered|missed|declined|rejected). Null = no es llamada.
+  callStatus      String?
   createdAt       DateTime         @default(now())
   company         Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
   customer        Customer         @relation(fields: [customerId], references: [id], onDelete: Cascade)

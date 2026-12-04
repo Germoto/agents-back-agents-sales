@@ -10,7 +10,8 @@ import { Prisma, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { env } from "../../config/env";
 import { buildBotConfig } from "../bot/bot.service";
-import type { InboundMessage, TypingEvent } from "../../lib/smstools-client";
+import { isCallId, type CallEvent, type InboundMessage, type TypingEvent } from "../../lib/smstools-client";
+import { callNoticeStartsTurn, callResultStartsTurn, initialCallStatus } from "./call-status";
 import { socketService, SOCKET_EVENTS } from "../../lib/socket";
 import { persistInboundMedia } from "../../lib/inbound-media";
 import {
@@ -268,6 +269,76 @@ export async function handleTypingEvent(event: TypingEvent): Promise<void> {
       at: Date.now(),
     });
   }
+}
+
+/** ¿El negocio rechaza solo las llamadas de WhatsApp? (valor por defecto: sí). */
+async function companyRejectsCalls(companyId: string): Promise<boolean> {
+  const cfg = await prisma.whatsappConfig.findUnique({ where: { companyId }, select: { rejectCalls: true } });
+  return cfg?.rejectCalls ?? true;
+}
+
+const CALL_RESULT_RETRY_MS = 4000;
+
+/**
+ * Resultado de una llamada (webhook `whatsapp_call`): lo anota en el mensaje del aviso y
+ * refresca el chat. Nunca crea clientes ni conversaciones. Si el aviso aún no se guardó
+ * (el resultado llegó primero), reintenta una vez; si sigue sin existir, lo ignora.
+ */
+export async function handleCallEvent(event: CallEvent, attempt = 0): Promise<void> {
+  const companyByAccount = await resolveCompanyByAccount(event.account);
+  const msg = await prisma.conversationMessage.findFirst({
+    where: {
+      role: "USER",
+      OR: [{ wamid: event.callId }, { gatewayId: event.callId }],
+      ...(companyByAccount ? { companyId: companyByAccount } : {}),
+    },
+    orderBy: { createdAt: "desc" },
+    select: {
+      id: true,
+      companyId: true,
+      customerId: true,
+      conversationId: true,
+      callStatus: true,
+      customer: { select: { phone: true } },
+    },
+  });
+  if (!msg) {
+    if (attempt === 0) {
+      setTimeout(() => {
+        void handleCallEvent(event, 1).catch((err) => {
+          console.warn("[agent] handleCallEvent error:", err instanceof Error ? err.message : err);
+        });
+      }, CALL_RESULT_RETRY_MS);
+    } else {
+      console.log(`[agent] resultado de llamada ${event.status} sin aviso previo: ignorado`);
+    }
+    return;
+  }
+  // Sin cuenta en el aviso: el teléfono debe ser el del cliente de ese mensaje.
+  const phone = normalizePhone(event.phone);
+  const customerPhone = normalizePhone(msg.customer?.phone ?? "");
+  if (!companyByAccount && phone && customerPhone && phone.slice(-9) !== customerPhone.slice(-9)) return;
+  if (msg.callStatus === event.status) return;
+
+  await prisma.conversationMessage.update({ where: { id: msg.id }, data: { callStatus: event.status } });
+  socketService.emitToCompany(msg.companyId, SOCKET_EVENTS.MESSAGE_UPDATED, {
+    conversationId: msg.conversationId,
+    customerId: msg.customerId,
+    id: msg.id,
+    callStatus: event.status,
+  });
+
+  // La llamada sonó en el celular y nadie la atendió: ahora sí responde el agente.
+  if (!callResultStartsTurn(msg.callStatus, event.status) || !msg.conversationId) return;
+  const convo = await prisma.conversation.findUnique({ where: { id: msg.conversationId }, select: { botPaused: true, channel: true } });
+  if (!convo || convo.botPaused || convo.channel !== "whatsapp" || !customerPhone) return;
+  scheduleTurn({
+    companyId: msg.companyId,
+    conversationId: msg.conversationId,
+    customerId: msg.customerId,
+    customerPhone,
+    account: event.account,
+  });
 }
 
 /** Procesa un mensaje entrante. Pensado para correr en background (no bloquea el webhook). */
@@ -564,6 +635,11 @@ export async function handleInbound(inbound: InboundMessage): Promise<void> {
     return;
   }
 
+  // Aviso de llamada de WhatsApp («📞 Te estoy llamando», wamid CALL_<id>): se guarda con
+  // su estado y, si el negocio no rechaza las llamadas, el agente espera el resultado.
+  const isCall = isCallId(inbound.wamid) || isCallId(inbound.messageId);
+  const rejectCalls = isCall ? await companyRejectsCalls(companyId) : true;
+
   // Persistir el mensaje del cliente (con su wamid: ancla de reacciones/citas)
   const userMessageId = await recordMessage({
     companyId,
@@ -578,6 +654,7 @@ export async function handleInbound(inbound: InboundMessage): Promise<void> {
     wamid: inbound.wamid,
     quotedWamid: anchorWamid,
     quotedPreview,
+    callStatus: isCall ? initialCallStatus(rejectCalls) : null,
     rawPayload: inbound.raw as any,
   });
   await markInboundProcessed(convo.conversationId, inbound.messageId);
@@ -626,6 +703,10 @@ export async function handleInbound(inbound: InboundMessage): Promise<void> {
     });
     return;
   }
+
+  // Llamada que está sonando en el celular del negocio: el turno lo decide el resultado
+  // (handleCallEvent). Contestada = el agente no escribe; perdida = responde.
+  if (isCall && !callNoticeStartsTurn(rejectCalls)) return;
 
   // No respondemos inline: agendamos el turno con debounce para JUNTAR la ráfaga
   // de mensajes del cliente (escribe en varios mensajes seguidos) y responder UNA

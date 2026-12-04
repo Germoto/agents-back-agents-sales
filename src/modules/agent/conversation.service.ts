@@ -6,6 +6,7 @@
  * ConversationMessage que se le pasa a OpenAI cada turno.
  */
 
+import { callHistoryText } from "./call-status";
 import { emitBusinessEvent } from "../outgoing-webhooks/outgoing-webhooks.service";
 import { customerWaGroupsSelect, toCustomerWaGroups } from "../whatsapp-groups/customer-groups";
 import { Prisma, ConversationRole, ScheduledMessageType } from "@prisma/client";
@@ -337,6 +338,8 @@ export async function recordMessage(opts: {
   wamid?: string | null;
   quotedWamid?: string | null;
   quotedPreview?: string | null;
+  /** Solo en el aviso de una llamada de WhatsApp (ver call-status.ts). */
+  callStatus?: string | null;
   /** Nota silenciosa: queda en el chat pero no lo sube en la lista ni avisa como mensaje nuevo. */
   silent?: boolean;
 }): Promise<string> {
@@ -357,6 +360,7 @@ export async function recordMessage(opts: {
       wamid: opts.wamid ?? null,
       quotedWamid: opts.quotedWamid ?? null,
       quotedPreview: opts.quotedPreview ?? null,
+      ...(opts.callStatus ? { callStatus: opts.callStatus } : {}),
       ...(opts.rawPayload !== undefined ? { rawPayload: opts.rawPayload } : {}),
     },
     select: { id: true, role: true, message: true, mediaUrl: true, mediaType: true, fileName: true, createdAt: true },
@@ -1306,6 +1310,8 @@ const conversationMessageSelect = {
   reaction: true,
   quotedPreview: true,
   starredAt: true,
+  // Resultado de la llamada (solo en avisos de llamada).
+  callStatus: true,
   // wamid (normalizado abajo): el panel decide si un mensaje ya es
   // reaccionable/citable; ownReaction: la reacción del asesor.
   wamid: true,
@@ -1424,6 +1430,7 @@ type HistoryRow = {
   fileName: string | null;
   quotedPreview: string | null;
   rawPayload?: unknown;
+  callStatus?: string | null;
 };
 
 export async function buildHistory(conversationId: string): Promise<ChatMessage[]> {
@@ -1432,7 +1439,7 @@ export async function buildHistory(conversationId: string): Promise<ChatMessage[
     where: { conversationId, role: { in: ["USER", "ASSISTANT", "ADMIN"] } },
     orderBy: { createdAt: "desc" },
     take: limit,
-    select: { role: true, message: true, mediaUrl: true, mediaType: true, fileName: true, quotedPreview: true, rawPayload: true },
+    select: { role: true, message: true, mediaUrl: true, mediaType: true, fileName: true, quotedPreview: true, rawPayload: true, callStatus: true },
   });
   rows.reverse();
   return rows.map(historyMessageFor);
@@ -1449,6 +1456,9 @@ export function historyMessageFor(r: HistoryRow): ChatMessage {
     const role: "user" | "assistant" = isUser ? "user" : "assistant";
 
     let content = decodeEntities((r.message ?? "").trim());
+    // Llamada de WhatsApp: el modelo lee qué pasó, no el texto «📞 Te estoy llamando».
+    const callText = isUser ? callHistoryText(r.callStatus) : null;
+    if (callText) return { role, content: callText };
     // Imagen/video CON texto: el modelo debe saber que hubo un adjunto (si no, solo ve el
     // caption — p. ej. "[@Cliente]" — y trata una captura de pago como un mensaje vacío).
     if (content && r.mediaUrl && isUser) {
