@@ -193,7 +193,7 @@ const REPEATED_CLOSING_EVENT = "cierre repetido descartado: el cliente escribió
  * Nunca deben llegar al cliente.
  */
 const INTERNAL_NOTE_RE =
-  /(respuesta vac[ií]a|mi respuesta anterior|respuesta anterior (tuvo|ten[ií]a|fue)|el cliente (solo |s[oó]lo )?(envi[oó]|escribi[oó]|mand[oó])|nota interna|texto (final )?vac[ií]o|dej(o|ar[eé]|é) (el |mi )?(texto|mensaje|respuesta)( final)? (vac[ií]|en blanco)|el sistema ya (se )?le (respond|ped|pid|envi|avis|mand)|ya (le (respond[ií]|ped[ií]|envi[eé]|avis[eé]|mand[eé])|se le (respondi[oó]|pidi[oó]|envi[oó]|avis[oó]|mand[oó])) (el [a-záéíóú ]{0,25})?al cliente|no hay nada nuevo que|lo [uú]ltimo que me dijiste fue|pausa (ya )?(programada|activa)|(dejo|dejar[eé]|dej[eé]|mantengo|queda|qued[oó]) el seguimiento (para|pospuesto|programado|en pausa|pausado)|seguimiento (est[aá] |qued[oó] |queda )?(pospuesto|pausado)|el seguimiento (ya )?(est[aá]|qued[oó]|queda) programado|\(sin respuesta\)|\bSIN_RESPUESTA\b.+|.+\bSIN_RESPUESTA\b)/i;
+  /(respuesta vac[ií]a|mi respuesta anterior|respuesta anterior (tuvo|ten[ií]a|fue)|el cliente (solo |s[oó]lo )?(envi[oó]|escribi[oó]|mand[oó])|nota interna|texto (final )?vac[ií]o|dej(o|ar[eé]|é) (el |mi )?(texto|mensaje|respuesta)( final)? (vac[ií]|en blanco)|el sistema ya (se )?le (respond|ped|pid|envi|avis|mand)|ya (le (respond[ií]|ped[ií]|envi[eé]|avis[eé]|mand[eé])|se le (respondi[oó]|pidi[oó]|envi[oó]|avis[oó]|mand[oó])) (el [a-záéíóú ]{0,25})?al cliente|no hay nada nuevo que|lo [uú]ltimo que me dijiste fue|pausa (ya )?(programada|activa)|(dejo|dejar[eé]|dej[eé]|mantengo|queda|qued[oó]) el seguimiento (para|pospuesto|programado|en pausa|pausado)|seguimiento (est[aá] |qued[oó] |queda )?(pospuesto|pausado)|el seguimiento (ya )?(est[aá]|qued[oó]|queda) programado|\(sin respuesta\)|SIN_RESPUESTA|turno en silencio|mi respuesta debe (ser|ir)|mientras (yo )?respond[ií]a)/i;
 export function isInternalNote(text: string | null | undefined): boolean {
   const t = (text ?? "").trim();
   if (!t) return false;
@@ -362,11 +362,24 @@ function mpLinkGuardNote(sent: boolean, toolResult: string, kind: "promise" | "p
   );
 }
 
+/** ¿La última línea con texto es solo el token (con o sin formato alrededor)? */
+export function endsWithNoReplyToken(text: string | null | undefined): boolean {
+  const lines = (text ?? "").split("\n").map((l) => l.replace(/^[*_`"'.\[\]()\s]+|[*_`"'.\[\]()\s]+$/g, "")).filter(Boolean);
+  return lines.length > 1 && lines[lines.length - 1] === NO_REPLY_TOKEN;
+}
+
 /** Texto final del modelo → lo que se envía ("" si contestó NO_REPLY_TOKEN). */
-function finalReply(text: string | null | undefined): string {
+export function finalReply(text: string | null | undefined): string {
   const raw = (text ?? "").trim();
   // Tolera formato alrededor del token (*SIN_RESPUESTA*, "SIN_RESPUESTA.", etc.).
   if (raw === NO_REPLY_TOKEN || raw.replace(/[*`"'.\[\]()]/g, "").trim() === NO_REPLY_TOKEN) return "";
+  // El modelo razonó en voz alta y cerró con el token en su propia línea (pasó en prod:
+  // «…lo correcto es dejar el turno en silencio.\n\nSIN_RESPUESTA»). Su decisión es el
+  // silencio: lo de arriba es razonamiento, no un mensaje para el cliente.
+  if (endsWithNoReplyToken(raw)) {
+    console.warn(`[agent] razonamiento con ${NO_REPLY_TOKEN} al final tratado como sin respuesta: ${raw.slice(0, 160)}`);
+    return "";
+  }
   // Variantes propias del modelo para "no digo nada": equivalen al token (sin reintento,
   // que solo provocaría un cierre repetido). Las líneas-nota sueltas se quitan del mensaje.
   const t = stripNoteLines(stripHistoryTags(raw));
