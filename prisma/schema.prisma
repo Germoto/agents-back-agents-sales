@@ -248,6 +248,8 @@ model PlatformConfig {
   landingScene              String             @default("constelacion")
   // Color de acento de la landing pública (#rrggbb); independiente del tema de cada usuario.
   landingAccent             String?            @default("#3451b2")
+  // Logos extra de la sección «Integraciones» de la landing: [{ id, name, logoUrl }].
+  landingIntegrations       Json?
   // Agente de ventas de la PLATAFORMA (chat del landing que capta tenants):
   // puntero al tenant oculto "FlowApp Ventas" + base de conocimiento estructurada.
   salesAgentCompanyId       String?            @db.Uuid
@@ -2414,6 +2416,9 @@ model IntegrationTemplate {
   notes       String?
   manifest    Json
   published   Boolean  @default(false)
+  // Vitrina: logo (lo sube el superadmin) y pasos para conectarla, en texto simple.
+  logoUrl     String?
+  setupGuide  String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 }
@@ -2736,6 +2741,8 @@ model InboundHook {
   signOptions  Json?
   // Cabecera con el id único del aviso (si no, se lee del cuerpo con idField).
   idHeader     String?
+  // Cabecera con el nombre del evento (WooCommerce, Shopify); si no, se lee del cuerpo con eventField.
+  eventHeader  String?
   // Rutas dentro del aviso: nombre del evento e id del aviso (idempotencia).
   eventField   String   @default("evento")
   idField      String   @default("id")

@@ -43,6 +43,7 @@ import adminConsoleRoutes from "../modules/admin-console/admin-console.routes";
 import webhookEndpointsRoutes from "../modules/webhook-endpoints/webhook-endpoints.routes";
 import webhooksRoutes from "../modules/webhooks/webhooks.routes";
 import platformConfigPublicRoutes from "../modules/platform-config/platform-config.routes";
+import integrationShowcasePublicRoutes from "../modules/integration-catalog/integration-showcase.public.routes";
 import billingRoutes from "../modules/billing/billing.routes";
 import trainingRoutes from "../modules/training/training.routes";
 import registrationRoutes from "../modules/registration/registration.routes";
@@ -164,6 +165,8 @@ router.use("/public/upload", uploadLinkPublicRoutes);
 router.use("/public/secure-link", secureLinksPublicRoutes);
 // Config pública del landing (animación 3D elegida por el superadmin)
 router.use("/public/landing", platformConfigPublicRoutes);
+// Vitrina pública de integraciones (logos de la landing): sin auth y sin billingGuard.
+router.use("/public/integrations", integrationShowcasePublicRoutes);
 // Billing del tenant (Mi plan, canje de vales, créditos). Debe funcionar
 // también con la suscripción vencida: NUNCA montarle billingGuard.
 router.use("/billing", billingRoutes);

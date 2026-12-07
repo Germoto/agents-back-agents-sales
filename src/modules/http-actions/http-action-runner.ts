@@ -243,6 +243,8 @@ export function parseFormBody(raw: string): Array<[string, string]> {
 function joinUrl(baseUrl: string, url: string): string {
   if (/^https?:\/\//i.test(url)) return url;
   if (!baseUrl) return url;
+  // «/» a secas = la URL base tal cual la escribió el dueño (webhooks de Make, Zapier, n8n).
+  if (!url.replace(/^\/+/, "")) return baseUrl;
   return `${baseUrl.replace(/\/+$/, "")}/${url.replace(/^\/+/, "")}`;
 }
 

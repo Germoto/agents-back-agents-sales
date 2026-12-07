@@ -98,14 +98,15 @@ export function verifyHookSignature(input: { mode: SignMode; secret: string; hea
     return same ? { ok: true } : { ok: false, error: "La firma no coincide" };
   }
   if (mode === "HMAC_TIMESTAMP") {
-    const parts = Object.fromEntries(header.split(",").map((p) => p.trim().split("=").map((s) => s.trim()) as [string, string]));
-    const t = Number(parts.t);
-    const v1 = String(parts.v1 ?? "").toLowerCase();
-    if (!Number.isFinite(t) || !v1) return { ok: false, error: "Firma con formato no válido (se espera t=…,v1=…)" };
+    // Puede llegar más de un «v1» (el otro sistema está rotando su secreto): vale cualquiera.
+    const pairs = header.split(",").map((p) => p.trim().split("=").map((s) => s.trim()) as [string, string]);
+    const t = Number(pairs.find(([k]) => k === "t")?.[1]);
+    const v1s = pairs.filter(([k, v]) => k === "v1" && v).map(([, v]) => v.toLowerCase());
+    if (!Number.isFinite(t) || !v1s.length) return { ok: false, error: "Firma con formato no válido (se espera t=…,v1=…)" };
     const now = input.nowSec ?? Math.floor(Date.now() / 1000);
     if (Math.abs(now - t) > TIMESTAMP_TOLERANCE_SEC) return { ok: false, error: "El aviso es demasiado antiguo" };
     const mac = crypto.createHmac("sha256", secret).update(`${t}.`).update(body).digest("hex");
-    return safeEqual(v1, mac) ? { ok: true } : { ok: false, error: "La firma no coincide" };
+    return v1s.some((v1) => safeEqual(v1, mac)) ? { ok: true } : { ok: false, error: "La firma no coincide" };
   }
   const given = stripPrefix(header);
   const mac = crypto.createHmac("sha256", secret).update(body);

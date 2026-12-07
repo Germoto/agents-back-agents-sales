@@ -111,8 +111,9 @@ export function getPath(obj: unknown, path: string): unknown {
 
 const asText = (v: unknown): string => (v === null || v === undefined || typeof v === "object" ? "" : String(v).trim());
 
-export function eventNameOf(payload: unknown, eventField: string): string {
-  return asText(getPath(payload, eventField)).slice(0, 120);
+/** Nombre del evento: el de la cabecera manda (si se configuró y llegó); si no, el del cuerpo. */
+export function eventNameOf(payload: unknown, eventField: string, headerEvent?: string | null): string {
+  return (asText(headerEvent) || asText(getPath(payload, eventField))).slice(0, 120);
 }
 
 /**

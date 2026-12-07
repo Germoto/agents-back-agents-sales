@@ -89,6 +89,7 @@ function serialize(h: HookRow) {
     signHeader: h.signHeader,
     signOptions: h.signMode === "HMAC_TIMESTAMP_CABECERA" ? asSignOptions(h.signOptions) : null,
     idHeader: h.idHeader ?? "",
+    eventHeader: h.eventHeader ?? "",
     secretSource: h.secretSource as "FLOWAPP" | "EXTERNO",
     secretSet: Boolean(h.secret),
     eventField: h.eventField,
@@ -203,6 +204,8 @@ export interface HookPatch {
   idField?: string;
   /** Cabecera con el id único del aviso; vacío = se lee del cuerpo. */
   idHeader?: string | null;
+  /** Cabecera con el nombre del evento; vacío = se lee del cuerpo. */
+  eventHeader?: string | null;
   ignoreOrigin?: IgnoreOrigin | null;
   rules?: unknown;
 }
@@ -230,6 +233,11 @@ export async function updateHook(companyId: string, connectionId: string, patch:
     const name = (patch.idHeader ?? "").trim();
     if (name && !/^[A-Za-z0-9-]{2,60}$/.test(name)) throw new AppError("Nombre de la cabecera del id no válido (letras, números y guiones)", 422);
     data.idHeader = name || null;
+  }
+  if (patch.eventHeader !== undefined) {
+    const name = (patch.eventHeader ?? "").trim();
+    if (name && !/^[A-Za-z0-9-]{2,60}$/.test(name)) throw new AppError("Nombre de la cabecera del evento no válido (letras, números y guiones)", 422);
+    data.eventHeader = name || null;
   }
   if (patch.signOptions !== undefined) {
     if (patch.signOptions === null) data.signOptions = Prisma.DbNull;
@@ -297,6 +305,13 @@ export interface ReceiveResult {
   processId?: string;
 }
 
+/** ¿Es el aviso de prueba que algunos sistemas mandan al dar de alta el webhook? Puro. */
+export function isSetupPing(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+  const keys = Object.keys(payload as Record<string, unknown>);
+  return keys.length === 1 && keys[0] === "webhook_id";
+}
+
 /**
  * Valida y guarda un aviso. No procesa: devuelve `processId` para hacerlo en segundo
  * plano, así el sistema externo recibe la respuesta al instante.
@@ -306,6 +321,9 @@ export async function receiveHook(token: string, rawBody: Buffer | undefined, pa
   if (!/^av_[A-Za-z0-9_-]{20,60}$/.test(token)) return notFound;
   const h = await prisma.inboundHook.findUnique({ where: { tokenHash: hashToken(token) } });
   if (!h || !h.active) return notFound;
+  // «Ping» de alta de WooCommerce: un formulario con solo `webhook_id`, sin firma. Se
+  // responde bien para que el otro sistema no muestre error, y no se guarda ni se procesa nada.
+  if (!rawBody && isSetupPing(payload)) return { status: 200, body: { ok: true, ping: true } };
   if (!rawBody || payload === null || typeof payload !== "object") return { status: 415, body: { ok: false, error: "El aviso debe llegar en JSON (Content-Type: application/json)" } };
 
   const mode = h.signMode as SignMode;
@@ -318,7 +336,7 @@ export async function receiveHook(token: string, rawBody: Buffer | undefined, pa
   const ent = await getEntitlements(h.companyId);
   if (!ent.legacy && ent.blocked) return { status: 403, body: { ok: false, error: "La suscripción del negocio venció" } };
 
-  const event = eventNameOf(payload, h.eventField) || "(sin evento)";
+  const event = eventNameOf(payload, h.eventField, h.eventHeader ? headerOf(h.eventHeader) : null) || "(sin evento)";
   const externalId = externalIdOf(payload, h.idField, event, rawBody, h.idHeader ? headerOf(h.idHeader) : null);
   try {
     const row = await prisma.inboundHookEvent.create({ data: { companyId: h.companyId, hookId: h.id, externalId, event, payload: clipPayload(payload) }, select: { id: true } });
@@ -522,13 +540,19 @@ export async function processHookEvent(eventId: string): Promise<void> {
 }
 
 /** Dice qué haría FlowApp con un aviso de ejemplo. No ejecuta ni le escribe a nadie. */
-export async function previewHook(companyId: string, connectionId: string, sample: unknown) {
+export async function previewHook(companyId: string, connectionId: string, sample: unknown, headerEvent?: string | null) {
   const h = await loadHook(companyId, connectionId);
   if (sample === null || typeof sample !== "object") throw new AppError("El ejemplo debe ser un objeto JSON", 422);
-  const event = eventNameOf(sample, h.eventField);
-  const base = { evento: event || null, campoEvento: h.eventField, idAviso: externalIdOf(sample, h.idField, event || "(sin evento)", JSON.stringify(sample)), variables: Object.keys(avisoVars(sample)).slice(0, 60) };
+  // `headerEvent`: el nombre del evento que en un aviso real llegaría en la cabecera configurada.
+  const event = eventNameOf(sample, h.eventField, h.eventHeader ? headerEvent : null);
+  const base = { evento: event || null, campoEvento: h.eventField, ...(h.eventHeader ? { cabeceraEvento: h.eventHeader } : {}), idAviso: externalIdOf(sample, h.idField, event || "(sin evento)", JSON.stringify(sample)), variables: Object.keys(avisoVars(sample)).slice(0, 60) };
   if (h.idHeader) Object.assign(base, { notaId: `En un aviso real el id sale de la cabecera ${h.idHeader}; en esta simulación se toma del cuerpo.` });
-  if (!event) return { ...base, resultado: "SIN_EVENTO", nota: `El ejemplo no trae el campo «${h.eventField}». Cambia el campo del evento en la configuración.`, acciones: [] };
+  if (!event) {
+    const nota = h.eventHeader
+      ? `En un aviso real el evento llega en la cabecera ${h.eventHeader}. Para simular, indica el nombre del evento junto al ejemplo.`
+      : `El ejemplo no trae el campo «${h.eventField}». Cambia el campo del evento en la configuración.`;
+    return { ...base, resultado: "SIN_EVENTO", nota, acciones: [] };
+  }
   if (shouldIgnore(asIgnore(h.ignoreOrigin), sample)) return { ...base, resultado: "IGNORADO", nota: "Se ignoraría por el filtro de origen.", acciones: [] };
   const rule = matchRule(asRules(h.rules), event);
   if (!rule) return { ...base, resultado: "SIN_MAPEO", nota: `No hay mapeo para «${event}»: solo quedaría en el registro.`, acciones: [] };

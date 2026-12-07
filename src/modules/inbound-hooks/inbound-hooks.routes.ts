@@ -68,6 +68,7 @@ router.patch(
       eventField: z.string().trim().max(80).optional(),
       idField: z.string().trim().max(80).optional(),
       idHeader: z.string().trim().max(60).nullable().optional(),
+      eventHeader: z.string().trim().max(60).nullable().optional(),
       signOptions: signOptionsSchema.partial().nullable().optional(),
       ignoreOrigin: ignoreOriginSchema.nullable().optional(),
       rules: z.array(z.unknown()).max(40).optional(),
@@ -97,9 +98,9 @@ router.put(
 
 router.post(
   "/:connectionId/preview",
-  validate({ body: z.object({ sample: z.record(z.string(), z.unknown()) }) }),
+  validate({ body: z.object({ sample: z.record(z.string(), z.unknown()), event: z.string().trim().max(120).optional() }) }),
   asyncHandler(async (req: Request, res: Response) => {
-    res.json({ success: true, data: await previewHook(cid(req), conn(req), req.body.sample) });
+    res.json({ success: true, data: await previewHook(cid(req), conn(req), req.body.sample, req.body.event) });
   }),
 );
 
