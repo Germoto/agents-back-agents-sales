@@ -368,6 +368,16 @@ export function endsWithNoReplyToken(text: string | null | undefined): boolean {
   return lines.length > 1 && lines[lines.length - 1] === NO_REPLY_TOKEN;
 }
 
+/**
+ * ¿El modelo ELIGIÓ no decir nada? Escribió algo (la palabra clave o una de sus variantes)
+ * y eso equivale a silencio. Distinto de una respuesta vacía, que es un fallo: el silencio
+ * elegido nunca se reemplaza por el genérico «tuve un problema» (pasaba en prod cuando el
+ * cliente contestaba «ok» tras quedar en una fecha).
+ */
+export function choseSilence(text: string | null | undefined): boolean {
+  return Boolean((text ?? "").trim()) && finalReply(text) === "";
+}
+
 /** Texto final del modelo → lo que se envía ("" si contestó NO_REPLY_TOKEN). */
 export function finalReply(text: string | null | undefined): string {
   const raw = (text ?? "").trim();
@@ -713,6 +723,7 @@ export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Pr
     // cliente ya se gestionó por fuera (auto-validación), para no tapar ese
     // mensaje con el genérico "tuve un problema".
     let final = finalReply(res.content);
+    const silent = choseSilence(res.content);
     // Freno del cierre repetido: en el turno que corre porque el cliente escribió durante
     // la respuesta, un texto igual a uno que el bot ya envió no sale otra vez.
     if (trailingAssistant && final && repeatsRecentBotText(final, history)) {
@@ -859,6 +870,14 @@ export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Pr
     // Tras la guardia del link, sin nada más que decir, el link enviado es la respuesta.
     if (mpLinkGuardTried && !final && ctx.mpLinkSentThisTurn) return "";
     if (trailingAssistant && !final) return "";
+    // El modelo eligió el silencio (palabra clave): se respeta, sin el genérico.
+    if (silent && !final) {
+      console.log(`[agent] turno en silencio por decisión del modelo convo=${ctx.conversationId}`);
+      return "";
+    }
+    if (!final && !suppressFallback(ctx, history)) {
+      console.warn(`[agent] respuesta vacía del modelo: sale el genérico convo=${ctx.conversationId} iter=${i} tools=${(ctx.toolsCalled ?? []).join(",") || "ninguna"}`);
+    }
     return final || (suppressFallback(ctx, history) ? "" : FALLBACK_TEXT);
   }
 
@@ -909,6 +928,7 @@ export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Pr
     await systemPostpone(ctx, closingText, inboundText);
   }
   if (trailingAssistant && !closingText) return "";
+  if (!closingText && choseSilence(closing?.content)) return "";
   return closingText || (suppressFallback(ctx, history) ? "" : FALLBACK_TEXT);
 }
 
