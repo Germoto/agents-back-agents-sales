@@ -90,7 +90,7 @@ export async function updateTemplate(id: string, input: z.infer<typeof templateU
   if (input.manifest !== undefined) {
     const manifest = parseManifestInput(input.manifest);
     // La versión sube solo si el contenido cambió de verdad.
-    if (JSON.stringify(manifest) !== JSON.stringify(existing.manifest)) {
+    if (!sameManifest(manifest, existing.manifest)) {
       data.manifest = manifest as Prisma.InputJsonValue;
       data.version = existing.version + 1;
     }
@@ -255,7 +255,16 @@ export async function uninstallFromCatalog(companyId: string, ref: string, opts:
 // ---------------------------------------------------------------------------
 // Plantillas incluidas (vienen con FlowApp; el superadmin decide cuáles agrega)
 // ---------------------------------------------------------------------------
-const sameManifest = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+/** Texto estable de un JSON: mismas claves en cualquier orden dan el mismo texto (la base las reordena al guardar). */
+export function canonicalJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
+  if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    return `{${Object.keys(o).sort().filter((k) => o[k] !== undefined).map((k) => `${JSON.stringify(k)}:${canonicalJson(o[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+const sameManifest = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
 
 /** Plantillas que trae FlowApp, con su estado en el catálogo. No escribe nada. */
 export async function listBuiltinTemplates() {
