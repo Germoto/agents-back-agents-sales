@@ -193,7 +193,7 @@ const REPEATED_CLOSING_EVENT = "cierre repetido descartado: el cliente escribió
  * Nunca deben llegar al cliente.
  */
 const INTERNAL_NOTE_RE =
-  /(respuesta vac[ií]a|mi respuesta anterior|respuesta anterior (tuvo|ten[ií]a|fue)|el cliente (solo |s[oó]lo )?(envi[oó]|escribi[oó]|mand[oó])|nota interna|texto (final )?vac[ií]o|dej(o|ar[eé]|é) (el |mi )?(texto|mensaje|respuesta)( final)? (vac[ií]|en blanco)|el sistema ya (se )?le (respond|ped|pid|envi|avis|mand)|ya (le (respond[ií]|ped[ií]|envi[eé]|avis[eé]|mand[eé])|se le (respondi[oó]|pidi[oó]|envi[oó]|avis[oó]|mand[oó])) (el [a-záéíóú ]{0,25})?al cliente|no hay nada nuevo que|lo [uú]ltimo que me dijiste fue|pausa (ya )?(programada|activa)|(dejo|dejar[eé]|dej[eé]|mantengo|queda|qued[oó]) el seguimiento (para|pospuesto|programado|en pausa|pausado)|seguimiento (est[aá] |qued[oó] |queda )?(pospuesto|pausado)|el seguimiento (ya )?(est[aá]|qued[oó]|queda) programado|\(sin respuesta\)|SIN_RESPUESTA|turno en silencio|mi respuesta debe (ser|ir)|mientras (yo )?respond[ií]a)/i;
+  /(respuesta vac[ií]a|mi respuesta anterior|respuesta anterior (tuvo|ten[ií]a|fue)|el cliente (solo |s[oó]lo )?(envi[oó]|escribi[oó]|mand[oó])|nota interna|texto (final )?vac[ií]o|dej(o|ar[eé]|é) (el |mi )?(texto|mensaje|respuesta)( final)? (vac[ií]|en blanco)|el sistema ya (se )?le (respond|ped|pid|envi|avis|mand)|ya (le (respond[ií]|ped[ií]|envi[eé]|avis[eé]|mand[eé])|se le (respondi[oó]|pidi[oó]|envi[oó]|avis[oó]|mand[oó])) (el [a-záéíóú ]{0,25})?al cliente|no hay nada nuevo que|lo [uú]ltimo que me dijiste fue|pausa (ya )?(programada|activa)|(dejo|dejar[eé]|dej[eé]|mantengo|queda|qued[oó]) el seguimiento (para|pospuesto|programado|en pausa|pausado)|seguimiento (est[aá] |qued[oó] |queda )?(pospuesto|pausado)|el seguimiento (ya )?(est[aá]|qued[oó]|queda) programado|\(sin respuesta\)|SIN_RESPUESTA|turno en silencio|mi respuesta debe (ser|ir)|mientras (yo )?respond[ií]a|(mensaje|aviso|nota|instrucci[oó]n) (de|del) sistema|no (lo|la) escribi[oó] el cliente|reviso tu [uú]ltimo mensaje)/i;
 export function isInternalNote(text: string | null | undefined): boolean {
   const t = (text ?? "").trim();
   if (!t) return false;
@@ -307,7 +307,7 @@ export function stripDisownSentences(text: string): string {
 const DISOWN_RETRY_NOTE =
   "Tu respuesta anterior NO se envió al cliente: se disculpaba por un mensaje anterior o lo desautorizaba. " +
   "Los mensajes anteriores del negocio que ves en el historial (incluidos los seguimientos automáticos) son correctos y el cliente ya los recibió: no hay nada que corregir ni aclarar sobre ellos. " +
-  `Escribe SOLO la respuesta a lo último que dijo el cliente, sin disculpas ni menciones a errores o a mensajes anteriores, o exactamente ${NO_REPLY_TOKEN} si no corresponde decir nada.`;
+  `Escribe SOLO la respuesta a lo último que dijo el cliente, sin disculpas ni menciones a errores o a mensajes anteriores, o exactamente ${NO_REPLY_TOKEN} si no corresponde decir nada.]`;
 
 /** Las etiquetas del historial son solo contexto del modelo: si las copia, se quitan. */
 function stripHistoryTags(text: string): string {
@@ -325,7 +325,7 @@ function toolNameRetryNote(names: string[]): string {
 }
 
 const INTERNAL_NOTE_RETRY =
-  `Tu respuesta anterior era un comentario interno y NO se envió al cliente. Escribe SOLO el mensaje que verá el cliente (natural, sin corchetes ni comentarios sobre la conversación), o exactamente ${NO_REPLY_TOKEN} si no corresponde decir nada.`;
+  `[Sistema: Tu respuesta anterior era un comentario interno y NO se envió al cliente. Escribe SOLO el mensaje que verá el cliente (natural, sin corchetes ni comentarios sobre la conversación), o exactamente ${NO_REPLY_TOKEN} si no corresponde decir nada.`;
 
 /**
  * Nota en rol usuario tras la guardia del link de pago (ver el bucle de runAgentTurn):
