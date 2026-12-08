@@ -32,6 +32,7 @@ import {
 import { createSecureLink } from "../secure-links/secure-links.service";
 import { createPendingInboundKey, listInboundKeys, revokeInboundKey } from "../inbound-api/inbound-keys.service";
 import { installFromCatalog, listCatalog as listIntegrationCatalog, uninstallFromCatalog } from "../integration-catalog/integration-catalog.service";
+import { hasLibraryAccess, installLibraryProduct, listLibraryForCompany } from "../product-library/product-library.service";
 import { testIntegration } from "../http-actions/integration-test.service";
 import {
   WEBHOOK_EVENTS as OUTGOING_WEBHOOK_EVENTS,
@@ -251,6 +252,12 @@ interface CopilotBody {
 
 /** Herramientas SOLO de interfaz (no escriben; el panel las dibuja). No se exportan al MCP. */
 export const UI_ONLY_TOOLS = new Set(["proponer_productos", "proponer_formulario", "ofrecer_opciones", "mostrar_grafico"]);
+/** Biblioteca de productos: solo se ofrecen a negocios del rubro infoproductos. */
+export const LIBRARY_ONLY_TOOLS = new Set(["ver_biblioteca_productos", "agregar_producto_biblioteca"]);
+/** Quita las herramientas de la biblioteca si el negocio no tiene acceso. */
+export async function toolsForCompany(companyId: string, tools: ToolDefinition[]): Promise<ToolDefinition[]> {
+  return (await hasLibraryAccess(companyId)) ? tools : tools.filter((t) => !LIBRARY_ONLY_TOOLS.has(t.function.name));
+}
 /** Paso 2 del asistente: el modelo SOLO propone (la tabla del panel y «Crear N productos» hacen la creación). */
 const ONBOARDING_STEP2_BLOCKED = new Set(["crear_producto", "actualizar_producto", "eliminar_producto"]);
 function toolsFor(mode?: "panel" | "onboarding", step?: number): ToolDefinition[] {
@@ -2449,6 +2456,24 @@ export const TOOLS: ToolDefinition[] = [
       description:
         "SIMULA un aviso entrante: dice qué haría FlowApp con un aviso de ejemplo (qué evento detecta, qué acciones correría y con qué datos ya reemplazados, y qué variables le faltan). No ejecuta nada, no toca pedidos y no le escribe a nadie. conexion = id o nombre; ejemplo = el JSON tal como lo mandaría el sistema externo; evento = solo si la conexión lee el evento de una cabecera (cabeceraEvento): el nombre que llegaría en esa cabecera. Solo lectura. Ejemplo: {conexion:'Reservas', ejemplo:{evento:'reserva.cancelada', id:'ev_1', codigo:'R7K2M9', motivo:'Lluvia'}}.",
       parameters: { type: "object", additionalProperties: false, required: ["conexion", "ejemplo"], properties: { conexion: { type: "string" }, ejemplo: { type: "object" }, evento: { type: "string" } } },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "ver_biblioteca_productos",
+      description:
+        "BIBLIOTECA DE PRODUCTOS LISTOS de FlowApp (panel: Productos → Biblioteca de productos; solo rubro infoproductos): productos ya configurados que publica FlowApp para agregarlos al catálogo del negocio con toda su configuración (ficha, multimedia, entrega, preguntas frecuentes, objeciones, recordatorios). Devuelve cada uno con su identificador, descripción, categoría, precio sugerido, `trae` (qué viene configurado) y `yaAgregado` (ya está en el catálogo del negocio). Úsala cuando el dueño no tiene productos, pregunta qué puede vender o pide un producto listo. No cambia nada.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "agregar_producto_biblioteca",
+      description:
+        "AGREGA al catálogo del negocio un producto de la biblioteca (ver_biblioteca_productos). producto = identificador o nombre. El producto se crea completo pero APAGADO: después hay que revisar el precio (viene el sugerido) y el mensaje y enlace de entrega, y activarlo con actualizar_producto {active:true}. Dile al dueño esos pasos. Si ya lo había agregado antes devuelve un aviso sin duplicar; solo con otraVez:true crea otra copia.",
+      parameters: { type: "object", additionalProperties: false, required: ["producto"], properties: { producto: { type: "string" }, otraVez: { type: "boolean" } } },
     },
   },
   {
@@ -7757,6 +7782,45 @@ export async function runCopilotTool(
         wrote: false,
       };
     }
+    case "ver_biblioteca_productos": {
+      try {
+        const rows = await listLibraryForCompany(companyId);
+        return {
+          result: JSON.stringify({
+            productos: rows.map((r) => ({
+              identificador: r.slug,
+              nombre: r.name,
+              descripcion: r.description,
+              categoria: r.category,
+              precioSugerido: r.suggestedPrice,
+              moneda: r.currency,
+              trae: { archivos: r.summary.archivos, preguntasFrecuentes: r.summary.preguntas, objeciones: r.summary.objeciones, pasosDeRecordatorio: r.summary.pasosRecordatorio, ficha: r.summary.tieneFicha, entrega: r.summary.tieneEntrega, recursosExtra: r.recursosExtra },
+              yaAgregado: Boolean(r.productoId),
+              ...(r.otraMoneda ? { nota: "El precio sugerido está en otra moneda que la del negocio." } : {}),
+            })),
+            nota: rows.length ? "Agrega uno con agregar_producto_biblioteca: nace apagado." : "La biblioteca está vacía por ahora.",
+          }),
+          wrote: false,
+        };
+      } catch (err) {
+        return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "No se pudo leer la biblioteca" }), wrote: false };
+      }
+    }
+    case "agregar_producto_biblioteca": {
+      try {
+        const rows = await listLibraryForCompany(companyId);
+        const wanted = String(args.producto ?? "").trim().toLowerCase();
+        const row = rows.find((r) => r.slug === wanted) ?? rows.find((r) => r.name.toLowerCase() === wanted) ?? rows.find((r) => wanted.length >= 4 && r.name.toLowerCase().includes(wanted));
+        if (!row) return { result: JSON.stringify({ ok: false, error: "No encontré ese producto en la biblioteca. Revisa ver_biblioteca_productos." }), wrote: false };
+        if (row.productoId && args.otraVez !== true) {
+          return { result: JSON.stringify({ ok: false, yaAgregado: true, productId: row.productoId, mensaje: `«${row.name}» ya está en el catálogo del negocio. Para crear otra copia, repite con otraVez:true.` }), wrote: false };
+        }
+        const out = await installLibraryProduct(companyId, row.id, "copilot");
+        return { result: JSON.stringify({ ok: true, ...out }), wrote: true };
+      } catch (err) {
+        return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "No se pudo agregar el producto" }), wrote: false };
+      }
+    }
     case "ver_catalogo_integraciones": {
       const rows = await listIntegrationCatalog(companyId);
       return {
@@ -8399,6 +8463,7 @@ const SYSTEM_GUIDE = [
   "- ENVÍOS (solo rubro comercial; Empresa → pestaña Envíos, sub-pestañas Tipos de entrega · Cobro · Avisos al cliente; nace APAGADO y apagado nada cambia): el negocio elige cómo entrega (a domicilio con costo, por AGENCIA con el catálogo de Shalom, recojo en tienda), quién paga el flete de agencia (incluido, monto fijo que se suma, o el cliente lo paga al recoger), si pide DNI de quien recoge, y CÓMO COBRA por tipo de entrega: según el modo de Pagos, todo antes, ADELANTO (monto fijo, % o solo el envío) y SALDO después, o contra entrega. Encendido, el agente ofrece esos tipos, busca agencias por zona (catálogo que se refresca solo cada 24 h; no cotiza ni rastrea), registra el pedido con su envío, suma el costo al total, cobra primero el adelanto y luego el saldo, y sabe el estado del pedido vigente (total, pagado, saldo, agencia, guía y la clave cuando ya corresponde). NO DUPLICA PEDIDOS: si el cliente ya tiene un pedido abierto del chat, sin pagos y de los últimos 7 días, con los mismos productos, registrar de nuevo CORRIGE ese pedido (mismo código; en leer_conversacion la herramienta sale con `actualizado`); con otros productos no crea otro salvo que el cliente pida un pedido aparte. Si el agente agregó el producto al carrito y luego llama a registrar_pedido con ese mismo producto, el pedido se registra con el carrito (ya no se rechaza); el rechazo queda solo cuando el carrito trae otros productos. FRENO GENERAL (todos los rubros): si el texto del agente nombra una herramienta interna, no sale: el modelo lo reescribe y, si insiste, se quita esa frase (en leer_conversacion queda la guardia «nombre interno»). PASAR A UN ASESOR AL REGISTRAR (handoffOnOrder, por tipo de entrega, apagado al nacer; Empresa → Envíos → Tipos de entrega): el sistema pasa el chat a atención humana apenas se registra el pedido, sin depender del prompt, y avisa al dueño «🛒 Pedido por coordinar» con link al chat. La validación automática del adelanto necesita ValidPay; sin ValidPay el dueño registra el pago en Pedidos («Registrar pago») o con registrar_pago_pedido: el bot se reactiva solo y el cliente recibe la confirmación. Mercado Pago cobra lo que toca del pedido. AVISOS POR ESTADO (todos apagados al nacer, plantilla editable con {nombre} {pedido} {total} {pagado} {saldo} {agencia} {direccionAgencia} {guia} {clave} {courier} {seguimiento} (enlace a la página del pedido; solo en pedidos de la tienda web)): Despachado, Listo para recoger, Entregado, Cancelado, Adelanto recibido, Pago completo; al cambiar el estado en Pedidos hay una casilla «Avisar al cliente» (aquí: actualizar_pedido avisar=true) y solo sale si ese aviso está encendido; respeta «no contactar» y la ventana de 24 h de Meta, y si no sale queda una nota en el chat. Por chat: ver_configuracion → envios, configurar_envios (fusiona), buscar_agencias, listar_pedidos (envío, pagado, saldo, pagos), actualizar_pedido (estado, guía, clave, agencia, avisar) y registrar_pago_pedido. Cuándo ofrecer agencia o cómo pedir el adelanto lo escribe el dueño en el prompt del agente. Fuera de alcance por ahora: rastreo y creación de guías en Shalom, cotizar flete por destino, catálogo de otras couriers (se anotan como texto). Estas mismas reglas (tipos de entrega, costos, DNI y cobro) gobiernan el checkout de la tienda web de productos físicos.",
   "- Pedidos (/pedidos): solo rubros restaurante y comercial. Reservas (/reservas) y Reservas online (Canales → pestaña Reservas online, /whatsapp?tab=reservas): solo rubros servicios e inmobiliaria. Vencimientos (/vencimientos): solo rubro streaming.",
   "- Productos (/productos): el catálogo que vende el agente (esto también lo configuro YO por chat). Los productos digitales pueden tener ENTREGA POR CORREO a pedido del cliente (editar producto → pestaña 'Entrega del acceso' → sub-pestaña 'Correo', o digitalDelivery.emailEnabled por chat): si el cliente que ya pagó pide el acceso por email, el agente se lo envía y guarda su correo. También pueden tener INVITACIÓN A LA TIENDA (sub-pestaña 'Tienda' o digitalDelivery.storeInviteEnabled): el último mensaje tras entregar invita a visitar la tienda web con su link (reemplaza al cross-sell y al catálogo; requiere tienda publicada). Cada producto puede tener OFERTA con vigencia (precio de oferta + desde/hasta): vigente, el agente la presenta, cobra y valida ese precio y el normal sale tachado como 'antes'. Además hay OFERTAS ESCALONADAS en los recordatorios: cada paso puede llevar su precio (si el cliente no compra, el recordatorio 1 ofrece un precio y el 2 uno mejor — solo para ese cliente). La PRESENTACIÓN (mensaje fijo presentationMessage, banner y mensajes adicionales) se edita en editar producto → pestaña 'Detalles' (en Infoproducto se llama 'Contenido') → sub-pestaña 'Lo que envía al presentar', en todos los rubros salvo Restaurante y Streaming; si no hay mensaje fijo, la ficha se arma sola con descripción, beneficios, 'incluye' y precio (previsualizar_ficha la muestra).",
+  "- BIBLIOTECA DE PRODUCTOS (Productos → botón «Biblioteca de productos»; SOLO rubro infoproductos): productos listos que publica FlowApp. El dueño agrega uno a su catálogo con un clic y lo recibe completo (ficha, multimedia, entrega, preguntas frecuentes, objeciones, recordatorios) pero APAGADO: revisa el precio sugerido y la entrega y lo activa. Por chat: ver_biblioteca_productos y agregar_producto_biblioteca; después actualizar_producto para el precio y active:true. Si un dueño de infoproductos no tiene productos o no sabe qué vender, ofrécele la biblioteca. En otros rubros no existe: no la menciones.",
   "- Empresa (/empresa): pestañas Negocio (nombre, identificador, teléfono administrador, rubro, MONEDA del negocio — soles S/ por defecto o dólares $, todo el embudo la usa: fichas, carrito, cobro, validación, reportes — y zona horaria), Entrega (delivery, rubros físicos), Agenda (horario de atención, videollamada, bloqueos, calendario) y Anuncios. Los reportes programados se movieron a Dashboard → Reportes programados. El modo del bot, la firma y el ritmo de mensajes YA NO están aquí: viven en Agente IA → Bot y avisos. Incluye el tab Anuncios: catálogo de anuncios Meta (mapea IDs/títulos de anuncios a descripciones amigables para los leads y el reporte por anuncio).",
   "- Mi plan (/mi-plan): plan actual, leads del mes, renovar/cambiar plan pagando con Mercado Pago (1 o 12 meses), recargar créditos y canjear vales.",
   "- Agente IA (/agente): pestañas Modelo (proveedor, modelo, temperatura, API keys) · Comportamiento (sub-pestañas Prompt, Estilo de venta, Reglas, Catálogo) · Bot y avisos (sub-pestañas Modo del bot [modo de operación AI/FLOW/HYBRID y a quién responde: abierto o solo números permitidos], Firma y ritmo, Avisos al dueño [WhatsApp de avisos], Atención humana [números sin respuesta del bot, pase tras la venta, chats en manos de un humano]) · CRM automático · Probar (simulador y prueba de envío real). Un solo botón «Guardar cambios» para todo. Detalle: prompt del agente, estilo, comportamiento comercial, PROVEEDOR DE IA (OpenAI, Anthropic Claude o Google Gemini), modelo y API keys (necesarias para el agente y para este copiloto). Cambiar de proveedor pide ingresar la API key de ese proveedor. Modelos Claude disponibles: claude-haiku-5-5 (rápido y económico, recomendado), claude-sonnet-5-5 (alta calidad) y claude-opus-5-5 (máxima calidad, más caro); en los Claude 5.x la temperatura no aplica (el panel la deshabilita). Las notas de voz de WhatsApp se transcriben con OpenAI (Whisper) y las imágenes del copiloto se generan con OpenAI: si el proveedor es Claude/Gemini hay un campo aparte y opcional para una key de OpenAI para audios e imágenes — sin ella los audios no se transcriben (el agente pide al cliente que lo escriba y el dueño recibe un aviso por WhatsApp como máximo una vez al día) ni se generan imágenes; si la transcripción falla por algo puntual se reintenta una vez; el resto (agente, comprobantes, copiloto) corre con el proveedor elegido. HERRAMIENTA DE CRM DEL AGENTE (Agente IA → pestaña «CRM automático»; por chat configurar_agente crmTool): APAGADA por defecto; cuando se activa, el agente puede mover al cliente SOLO a las columnas permitidas y poner/quitar SOLO las etiquetas permitidas de UN tablero, y SOLO cuando se cumple la regla 'cuando' escrita para cada una (obligatoria); además 'solo avanzar' (no retrocede columnas), tope de acciones por turno (default 1), rastro en Notas del cliente y aviso por WhatsApp al dueño en cada cambio. Buenas prácticas al proponerla: columnas de hitos conversacionales (p. ej. «Propuesta enviada» cuando pide la cotización por escrito, «Reunión agendada» cuando la cita quedó confirmada, «Perdido / En pausa» cuando dice explícitamente que no le interesa) y etiquetas de temperatura (p. ej. «🔥 Caliente» cuando pide precio/fecha/propuesta); NO permitir columnas de entrada (las maneja el flujo/anuncio) ni de pago/ganado (las maneja la validación de comprobantes). Propón las reglas por escrito y actívala SOLO tras confirmación.",
@@ -8660,7 +8725,7 @@ export async function runCopilotTurn(
     }
     return Object.keys(ui).length ? ui : undefined;
   };
-  const baseTools = toolsFor(body.mode, body.step);
+  const baseTools = await toolsForCompany(companyId, toolsFor(body.mode, body.step));
   const knownTools = new Set(baseTools.map((t) => t.function.name));
   const tools = stillPending.length ? [...baseTools, CONFIRM_PENDING_TOOL] : baseTools;
 

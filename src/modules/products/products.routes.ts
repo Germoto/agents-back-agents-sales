@@ -1,4 +1,5 @@
-import { Router } from "express";
+import { Router, type Request, type Response } from "express";
+import { z } from "zod";
 import { asyncHandler } from "../../lib/async-handler";
 import { requireAuth } from "../../middlewares/auth.middleware";
 import { validate } from "../../middlewares/validate";
@@ -13,6 +14,7 @@ import {
   importZipMiddleware,
 } from "./product-transfer.controller";
 import { confirmImportBodySchema } from "./product-transfer.schemas";
+import { installLibraryProduct, listLibraryForCompany } from "../product-library/product-library.service";
 
 const router = Router();
 
@@ -24,6 +26,20 @@ router.patch("/reorder", asyncHandler(reorderProductsController));
 router.post("/export", asyncHandler(exportProductsController));
 router.post("/import", importZipMiddleware, importZipErrorTrap, asyncHandler(analyzeImportController));
 router.post("/import/confirm", validate({ body: confirmImportBodySchema }), asyncHandler(confirmImportController));
+// Biblioteca de productos listos (solo rubro infoproductos; se valida en el servicio). ANTES de /:id.
+router.get(
+  "/library",
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await listLibraryForCompany(req.user!.companyId) });
+  }),
+);
+router.post(
+  "/library/:id/install",
+  validate({ params: z.object({ id: z.string().uuid() }) }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.status(201).json({ success: true, data: await installLibraryProduct(req.user!.companyId, String(req.params.id), req.user!.id) });
+  }),
+);
 router.post("/ai-suggest", validate({ body: aiSuggestBodySchema }), asyncHandler(aiSuggestProductFieldController));
 router.get("/:id", validate({ params: productIdParamsSchema }), asyncHandler(getProductController));
 router.put("/:id", validate({ params: productIdParamsSchema, body: productBodySchema }), asyncHandler(updateProductController));

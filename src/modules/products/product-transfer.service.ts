@@ -30,7 +30,7 @@ import { manifestSchema, type TransferManifest } from "./product-transfer.schema
 export const MANIFEST_FORMAT = "flowapp-products-export";
 export const MANIFEST_VERSION = 1;
 
-const uploadsRoot = () => path.resolve(process.cwd(), env.UPLOAD_DIR);
+export const uploadsRoot = () => path.resolve(process.cwd(), env.UPLOAD_DIR);
 
 /** Directorio temporal de ZIPs subidos (dentro de uploads/ para compartir volumen). */
 export const importTmpDir = () => path.join(uploadsRoot(), "tmp", "product-imports");
@@ -46,7 +46,7 @@ function companyMediaPrefix(companyId: string): string {
 }
 
 /** URL absoluta → storagePath relativo ("products/<cid>/<file>") si es media propia de la empresa; null si no. */
-function urlToStoragePath(url: string, companyId: string): string | null {
+export function urlToStoragePath(url: string, companyId: string): string | null {
   const prefix = companyMediaPrefix(companyId);
   if (!url.startsWith(prefix)) return null;
   const rel = `products/${companyId}/${url.slice(prefix.length)}`;
@@ -61,7 +61,7 @@ function urlToStoragePath(url: string, companyId: string): string | null {
  * presentationMessageMediaUrl, followups, crossSellPitchMediaUrl,
  * reminderConfig y cualquier JSON (verticalData) con URLs embebidas.
  */
-function walkStrings(value: unknown, fn: (s: string) => string | void): unknown {
+export function walkStrings(value: unknown, fn: (s: string) => string | void): unknown {
   if (typeof value === "string") {
     const out = fn(value);
     return out === undefined ? value : out;
@@ -78,7 +78,7 @@ function walkStrings(value: unknown, fn: (s: string) => string | void): unknown 
 }
 
 /** Extensión saneada de un storagePath (mismo criterio que upload.middleware). */
-function safeExtension(storagePath: string): string {
+export function safeExtension(storagePath: string): string {
   const ext = path.extname(storagePath).replace(/[^a-zA-Z0-9.]/g, "").toLowerCase();
   return ext && ext.length <= 10 ? ext : ".bin";
 }
@@ -261,12 +261,163 @@ export async function analyzeImport(companyId: string, zipPath: string) {
 // ---------------------------------------------------------------------------
 
 /** Slug único dentro de la empresa y del lote: base, base-2, base-3… */
-function uniqueSlug(base: string, taken: Set<string>): string {
+export function uniqueSlug(base: string, taken: Set<string>): string {
   let slug = base;
   let i = 2;
   while (taken.has(slug)) slug = `${base}-${i++}`;
   taken.add(slug);
   return slug;
+}
+
+/** Mapa de la multimedia ya copiada: URL de origen → URL y ruta nuevas en el negocio destino. */
+export type ImportUrlMap = Map<string, { newUrl: string; newStoragePath: string }>;
+
+/**
+ * Arma el producto a crear a partir de su copia serializada (con las URLs YA reescritas).
+ * Limpia lo que no es portable entre negocios (CRM, etiquetas, enganche, grupos, acción
+ * HTTP). Lo usan el import por ZIP y la biblioteca de productos.
+ */
+export function buildImportCandidate(rewritten: Record<string, unknown>, slug: string, sourceName: string, urlMap: ImportUrlMap) {
+  // files[]: storagePath nuevo (lookup por la URL YA reescrita) y sin id.
+  const newFiles = (Array.isArray(rewritten.files) ? (rewritten.files as Array<Record<string, unknown>>) : [])
+    .filter((f) => {
+      const url = String(f.url ?? "");
+      return url && [...urlMap.values()].some((m) => m.newUrl === url);
+    })
+    .map((f, index) => {
+      const url = String(f.url);
+      const mapped = [...urlMap.values()].find((m) => m.newUrl === url)!;
+      const type = ["IMAGE", "PDF", "VIDEO", "AUDIO", "OTHER"].includes(String(f.type))
+        ? (String(f.type) as "IMAGE" | "PDF" | "VIDEO" | "AUDIO" | "OTHER")
+        : "OTHER";
+      return {
+        type,
+        url,
+        storagePath: mapped.newStoragePath,
+        originalName: String(f.originalName ?? ""),
+        extension: String(f.extension ?? ""),
+        mimeType: String(f.mimeType ?? ""),
+        size: Number(f.size ?? 0),
+        description: String(f.description ?? ""),
+        sortOrder: index,
+        showInPresentation: f.showInPresentation !== false,
+        sendByEmail: f.sendByEmail === true,
+      };
+    });
+
+  const dd = (rewritten.digitalDelivery ?? null) as Record<string, unknown> | null;
+  const digitalDelivery = dd
+    ? {
+        link: String(dd.link ?? ""),
+        instructions: String(dd.instructions ?? ""),
+        assignmentMode: (["STATIC", "POOL_AUTO", "MANUAL"] as const).includes(
+          dd.assignmentMode as "STATIC",
+        )
+          ? (dd.assignmentMode as "STATIC" | "POOL_AUTO" | "MANUAL")
+          : "STATIC",
+        followupMessages: Array.isArray(dd.followupMessages) ? dd.followupMessages : [],
+        followupMessage: String(dd.followupMessage ?? ""),
+        followupMediaUrl: String(dd.followupMediaUrl ?? ""),
+        followupMediaType: String(dd.followupMediaType ?? ""),
+        crossSellPitch: String(dd.crossSellPitch ?? ""),
+        crossSellPitchMediaUrl: String(dd.crossSellPitchMediaUrl ?? ""),
+        crossSellPitchMediaType: String(dd.crossSellPitchMediaType ?? ""),
+        emailEnabled: dd.emailEnabled === true,
+        emailSubject: dd.emailSubject ? String(dd.emailSubject) : null,
+        emailBody: dd.emailBody ? String(dd.emailBody) : null,
+        storeInviteEnabled: dd.storeInviteEnabled === true,
+        storeInviteText: String(dd.storeInviteText ?? ""),
+        // Referencias de OTRA empresa: crossSell se remapea después por slug;
+        // ids de CRM/columnas/tags se limpian SIEMPRE.
+        crossSellProductId: null,
+        onSaleCrmId: null,
+        onSaleCrmColumnId: null,
+        onSaleTagIds: [],
+        onSaleRemoveTagIds: [],
+        onPresentationCrmId: null,
+        onPresentationCrmColumnId: null,
+        onPresentationTagIds: [],
+        onPresentationRemoveTagIds: [],
+        onPaymentCrmId: null,
+        onPaymentCrmColumnId: null,
+        onPaymentTagIds: [],
+        onPaymentRemoveTagIds: [],
+      }
+    : null;
+
+  const pd = (rewritten.physicalDelivery ?? null) as Record<string, unknown> | null;
+  const toOrdered = (arr: unknown) =>
+    (Array.isArray(arr) ? arr : [])
+      .map((v, i) => ({ value: String(v ?? "").trim(), sortOrder: i }))
+      .filter((x) => x.value);
+  const toQa = (arr: unknown) =>
+    (Array.isArray(arr) ? (arr as Array<Record<string, unknown>>) : [])
+      .map((q, i) => ({
+        question: String(q.question ?? "").trim(),
+        answer: String(q.answer ?? "").trim(),
+        sortOrder: i,
+      }))
+      .filter((q) => q.question && q.answer);
+
+  const candidate = {
+    slug,
+    active: rewritten.active !== false,
+    showInCatalog: rewritten.showInCatalog !== false,
+    pauseHumanAfterSale: rewritten.pauseHumanAfterSale === true,
+    productType: rewritten.productType === "PHYSICAL" ? "PHYSICAL" : "DIGITAL",
+    name: sourceName,
+    price: String(rewritten.price ?? "0"),
+    regularPrice: rewritten.regularPrice == null ? null : String(rewritten.regularPrice),
+    stock: rewritten.stock == null ? null : Number(rewritten.stock),
+    durationMin: rewritten.durationMin == null ? null : Number(rewritten.durationMin),
+    slotCapacity: rewritten.slotCapacity == null ? null : Number(rewritten.slotCapacity),
+    bookingLeadMinutes: rewritten.bookingLeadMinutes == null ? null : Number(rewritten.bookingLeadMinutes),
+    bookingHorizonDays: rewritten.bookingHorizonDays == null ? null : Number(rewritten.bookingHorizonDays),
+    shortDescription: String(rewritten.shortDescription ?? ""),
+    fullDescription: String(rewritten.fullDescription ?? ""),
+    presentationMessage: rewritten.presentationMessage == null ? null : String(rewritten.presentationMessage),
+    presentationMessageMediaUrl: String(rewritten.presentationMessageMediaUrl ?? ""),
+    presentationMessageMediaType: String(rewritten.presentationMessageMediaType ?? ""),
+    presentationFollowups: Array.isArray(rewritten.presentationFollowups)
+      ? rewritten.presentationFollowups
+      : [],
+    presentationClosesTurn: rewritten.presentationClosesTurn === true,
+    deliveryMethod: rewritten.deliveryMethod == null ? null : String(rewritten.deliveryMethod),
+    support: rewritten.support == null ? null : String(rewritten.support),
+    attributes: (rewritten.attributes as Record<string, string> | null) ?? null,
+    category: rewritten.category == null ? null : String(rewritten.category),
+    verticalData: (rewritten.verticalData as Record<string, unknown> | null) ?? null,
+    reminderConfig: (rewritten.reminderConfig as Record<string, unknown> | null) ?? null,
+    aliases: (Array.isArray(rewritten.aliases) ? rewritten.aliases : [])
+      .map((a) => String(a ?? "").trim())
+      .filter(Boolean),
+    benefits: toOrdered(rewritten.benefits),
+    includes: toOrdered(rewritten.includes),
+    bonuses: toOrdered(rewritten.bonuses),
+    faqs: toQa(rewritten.faqs),
+    objections: toQa(rewritten.objections),
+    files: newFiles,
+    digitalDelivery,
+    physicalDelivery: pd
+      ? {
+          requiresAddress: pd.requiresAddress !== false,
+          deliveryCost: pd.deliveryCost == null ? null : String(pd.deliveryCost),
+          deliveryTime: pd.deliveryTime == null ? null : String(pd.deliveryTime),
+          pickupAvailable: pd.pickupAvailable === true,
+          deliveryAreas: (Array.isArray(pd.deliveryAreas) ? pd.deliveryAreas : [])
+            .map((a) => String(a ?? "").trim())
+            .filter(Boolean),
+        }
+      : null,
+    variants: (Array.isArray(rewritten.variants) ? (rewritten.variants as Array<Record<string, unknown>>) : [])
+      .map((v, i) => ({
+        name: String(v.name ?? "").trim(),
+        options: (Array.isArray(v.options) ? v.options : []).map((o) => String(o ?? "")),
+        sortOrder: i,
+      }))
+      .filter((v) => v.name),
+  };
+  return candidate;
 }
 
 export async function confirmImport(companyId: string, token: string) {
@@ -294,7 +445,7 @@ export async function confirmImport(companyId: string, token: string) {
     const destDir = path.join(uploadsRoot(), "products", companyId);
     await fsp.mkdir(destDir, { recursive: true });
 
-    const urlMap = new Map<string, { newUrl: string; newStoragePath: string }>();
+    const urlMap: ImportUrlMap = new Map();
     const base = env.PUBLIC_BASE_URL.replace(/\/$/, "");
 
     for (const [oldUrl, entry] of Object.entries(manifest.media)) {
@@ -355,145 +506,7 @@ export async function confirmImport(companyId: string, token: string) {
 
         const slug = uniqueSlug(sourceSlug, taken);
 
-        // files[]: storagePath nuevo (lookup por la URL YA reescrita) y sin id.
-        const newFiles = (Array.isArray(rewritten.files) ? (rewritten.files as Array<Record<string, unknown>>) : [])
-          .filter((f) => {
-            const url = String(f.url ?? "");
-            return url && [...urlMap.values()].some((m) => m.newUrl === url);
-          })
-          .map((f, index) => {
-            const url = String(f.url);
-            const mapped = [...urlMap.values()].find((m) => m.newUrl === url)!;
-            const type = ["IMAGE", "PDF", "VIDEO", "AUDIO", "OTHER"].includes(String(f.type))
-              ? (String(f.type) as "IMAGE" | "PDF" | "VIDEO" | "AUDIO" | "OTHER")
-              : "OTHER";
-            return {
-              type,
-              url,
-              storagePath: mapped.newStoragePath,
-              originalName: String(f.originalName ?? ""),
-              extension: String(f.extension ?? ""),
-              mimeType: String(f.mimeType ?? ""),
-              size: Number(f.size ?? 0),
-              description: String(f.description ?? ""),
-              sortOrder: index,
-              showInPresentation: f.showInPresentation !== false,
-              sendByEmail: f.sendByEmail === true,
-            };
-          });
-
-        const dd = (rewritten.digitalDelivery ?? null) as Record<string, unknown> | null;
-        const digitalDelivery = dd
-          ? {
-              link: String(dd.link ?? ""),
-              instructions: String(dd.instructions ?? ""),
-              assignmentMode: (["STATIC", "POOL_AUTO", "MANUAL"] as const).includes(
-                dd.assignmentMode as "STATIC",
-              )
-                ? (dd.assignmentMode as "STATIC" | "POOL_AUTO" | "MANUAL")
-                : "STATIC",
-              followupMessages: Array.isArray(dd.followupMessages) ? dd.followupMessages : [],
-              followupMessage: String(dd.followupMessage ?? ""),
-              followupMediaUrl: String(dd.followupMediaUrl ?? ""),
-              followupMediaType: String(dd.followupMediaType ?? ""),
-              crossSellPitch: String(dd.crossSellPitch ?? ""),
-              crossSellPitchMediaUrl: String(dd.crossSellPitchMediaUrl ?? ""),
-              crossSellPitchMediaType: String(dd.crossSellPitchMediaType ?? ""),
-              emailEnabled: dd.emailEnabled === true,
-              emailSubject: dd.emailSubject ? String(dd.emailSubject) : null,
-              emailBody: dd.emailBody ? String(dd.emailBody) : null,
-              storeInviteEnabled: dd.storeInviteEnabled === true,
-              storeInviteText: String(dd.storeInviteText ?? ""),
-              // Referencias de OTRA empresa: crossSell se remapea después por slug;
-              // ids de CRM/columnas/tags se limpian SIEMPRE.
-              crossSellProductId: null,
-              onSaleCrmId: null,
-              onSaleCrmColumnId: null,
-              onSaleTagIds: [],
-              onSaleRemoveTagIds: [],
-              onPresentationCrmId: null,
-              onPresentationCrmColumnId: null,
-              onPresentationTagIds: [],
-              onPresentationRemoveTagIds: [],
-              onPaymentCrmId: null,
-              onPaymentCrmColumnId: null,
-              onPaymentTagIds: [],
-              onPaymentRemoveTagIds: [],
-            }
-          : null;
-
-        const pd = (rewritten.physicalDelivery ?? null) as Record<string, unknown> | null;
-        const toOrdered = (arr: unknown) =>
-          (Array.isArray(arr) ? arr : [])
-            .map((v, i) => ({ value: String(v ?? "").trim(), sortOrder: i }))
-            .filter((x) => x.value);
-        const toQa = (arr: unknown) =>
-          (Array.isArray(arr) ? (arr as Array<Record<string, unknown>>) : [])
-            .map((q, i) => ({
-              question: String(q.question ?? "").trim(),
-              answer: String(q.answer ?? "").trim(),
-              sortOrder: i,
-            }))
-            .filter((q) => q.question && q.answer);
-
-        const candidate = {
-          slug,
-          active: rewritten.active !== false,
-          showInCatalog: rewritten.showInCatalog !== false,
-          pauseHumanAfterSale: rewritten.pauseHumanAfterSale === true,
-          productType: rewritten.productType === "PHYSICAL" ? "PHYSICAL" : "DIGITAL",
-          name: sourceName,
-          price: String(rewritten.price ?? "0"),
-          regularPrice: rewritten.regularPrice == null ? null : String(rewritten.regularPrice),
-          stock: rewritten.stock == null ? null : Number(rewritten.stock),
-          durationMin: rewritten.durationMin == null ? null : Number(rewritten.durationMin),
-          slotCapacity: rewritten.slotCapacity == null ? null : Number(rewritten.slotCapacity),
-          bookingLeadMinutes: rewritten.bookingLeadMinutes == null ? null : Number(rewritten.bookingLeadMinutes),
-          bookingHorizonDays: rewritten.bookingHorizonDays == null ? null : Number(rewritten.bookingHorizonDays),
-          shortDescription: String(rewritten.shortDescription ?? ""),
-          fullDescription: String(rewritten.fullDescription ?? ""),
-          presentationMessage: rewritten.presentationMessage == null ? null : String(rewritten.presentationMessage),
-          presentationMessageMediaUrl: String(rewritten.presentationMessageMediaUrl ?? ""),
-          presentationMessageMediaType: String(rewritten.presentationMessageMediaType ?? ""),
-          presentationFollowups: Array.isArray(rewritten.presentationFollowups)
-            ? rewritten.presentationFollowups
-            : [],
-          presentationClosesTurn: rewritten.presentationClosesTurn === true,
-          deliveryMethod: rewritten.deliveryMethod == null ? null : String(rewritten.deliveryMethod),
-          support: rewritten.support == null ? null : String(rewritten.support),
-          attributes: (rewritten.attributes as Record<string, string> | null) ?? null,
-          category: rewritten.category == null ? null : String(rewritten.category),
-          verticalData: (rewritten.verticalData as Record<string, unknown> | null) ?? null,
-          reminderConfig: (rewritten.reminderConfig as Record<string, unknown> | null) ?? null,
-          aliases: (Array.isArray(rewritten.aliases) ? rewritten.aliases : [])
-            .map((a) => String(a ?? "").trim())
-            .filter(Boolean),
-          benefits: toOrdered(rewritten.benefits),
-          includes: toOrdered(rewritten.includes),
-          bonuses: toOrdered(rewritten.bonuses),
-          faqs: toQa(rewritten.faqs),
-          objections: toQa(rewritten.objections),
-          files: newFiles,
-          digitalDelivery,
-          physicalDelivery: pd
-            ? {
-                requiresAddress: pd.requiresAddress !== false,
-                deliveryCost: pd.deliveryCost == null ? null : String(pd.deliveryCost),
-                deliveryTime: pd.deliveryTime == null ? null : String(pd.deliveryTime),
-                pickupAvailable: pd.pickupAvailable === true,
-                deliveryAreas: (Array.isArray(pd.deliveryAreas) ? pd.deliveryAreas : [])
-                  .map((a) => String(a ?? "").trim())
-                  .filter(Boolean),
-              }
-            : null,
-          variants: (Array.isArray(rewritten.variants) ? (rewritten.variants as Array<Record<string, unknown>>) : [])
-            .map((v, i) => ({
-              name: String(v.name ?? "").trim(),
-              options: (Array.isArray(v.options) ? v.options : []).map((o) => String(o ?? "")),
-              sortOrder: i,
-            }))
-            .filter((v) => v.name),
-        };
+        const candidate = buildImportCandidate(rewritten, slug, sourceName, urlMap);
 
         // 2) La validación fuerte la hace el MISMO schema del panel: cualquier
         // manifest corrupto falla aquí con un error legible por producto.

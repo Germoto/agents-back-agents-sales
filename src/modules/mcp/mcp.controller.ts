@@ -15,6 +15,7 @@ import type { Request, Response } from "express";
 import {
   TOOLS,
   UI_ONLY_TOOLS,
+  toolsForCompany,
   runCopilotTool,
   buildSystem,
   type CopilotAttachment,
@@ -107,7 +108,8 @@ export async function mcpHttpController(req: Request, res: Response) {
         return res.json(
           rpcResult(id, {
             // Las herramientas de interfaz (botones, propuestas del asistente) no aplican fuera del panel.
-            tools: TOOLS.filter((t) => !UI_ONLY_TOOLS.has(t.function.name)).map((t) => ({
+            // Las de la biblioteca de productos solo salen para negocios de infoproductos.
+            tools: (await toolsForCompany(companyId, TOOLS)).filter((t) => !UI_ONLY_TOOLS.has(t.function.name)).map((t) => ({
               name: t.function.name,
               description: t.function.description,
               inputSchema: t.function.parameters,

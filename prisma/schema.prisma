@@ -236,6 +236,8 @@ model Company {
   secureLinks          SecureLink[]
   inboundApiKeys InboundApiKey[]
   installedIntegrations InstalledIntegration[]
+  installedLibraryProducts InstalledLibraryProduct[]
+  marketingResources    MarketingResource[]
   inboundHooks InboundHook[]
 }
 
@@ -2777,5 +2779,101 @@ model InboundHookEvent {
   hook        InboundHook @relation(fields: [hookId], references: [id], onDelete: Cascade)
 
   @@unique([hookId, externalId])
+  @@index([companyId, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Biblioteca de productos listos (rubro infoproductos). El superadmin publica una COPIA
+// de un producto de un negocio; los negocios de infoproductos la agregan a su catálogo
+// (nace apagada). La multimedia de la copia vive en uploads/platform/product-library/<id>/.
+// ---------------------------------------------------------------------------
+model LibraryProduct {
+  id              String                    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  slug            String                    @unique
+  name            String
+  description     String?
+  category        String?
+  coverUrl        String?
+  // Precio sugerido (solo el monto) y la moneda del negocio de origen.
+  suggestedPrice  String?
+  currency        String                    @default("PEN")
+  published       Boolean                   @default(false)
+  sortOrder       Int                       @default(0)
+  // Sube cada vez que se vuelve a tomar la copia desde el producto original.
+  version         Int                       @default(1)
+  notes           String?
+  // Reservado para la capa comercial (hoy todo es FREE).
+  access          String                    @default("FREE")
+  // Copia del producto: { product, media: { url: { file, size } } }. Nunca sale en listados.
+  manifest        Json
+  // Resumen para la vitrina (archivos, preguntas, recordatorios…): evita leer el manifiesto.
+  summary         Json                      @default("{}")
+  mediaBytes      Int                       @default(0)
+  // Origen (sin FK: si el negocio o el producto se borran, la copia sigue viva).
+  sourceCompanyId String?                   @db.Uuid
+  sourceProductId String?                   @db.Uuid
+  sourceSyncedAt  DateTime                  @default(now())
+  createdAt       DateTime                  @default(now())
+  updatedAt       DateTime                  @updatedAt
+  resources       LibraryResource[]
+  installs        InstalledLibraryProduct[]
+
+  @@index([published, sortOrder])
+}
+
+// Recurso extra de un producto de la biblioteca (para campañas): copy, archivo o enlace.
+model LibraryResource {
+  id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  libraryProductId String         @db.Uuid
+  // COPY | IMAGE | VIDEO | AUDIO | FILE | LINK
+  kind             String
+  title            String
+  body             String?
+  url              String?
+  storagePath      String?
+  size             Int            @default(0)
+  sortOrder        Int            @default(0)
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+  libraryProduct   LibraryProduct @relation(fields: [libraryProductId], references: [id], onDelete: Cascade)
+
+  @@index([libraryProductId, sortOrder])
+}
+
+// Qué negocio agregó qué producto de la biblioteca (productId sin FK: puede borrarse).
+model InstalledLibraryProduct {
+  id               String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId        String          @db.Uuid
+  libraryProductId String?         @db.Uuid
+  productId        String?         @db.Uuid
+  name             String
+  version          Int
+  installedBy      String
+  createdAt        DateTime        @default(now())
+  company          Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  libraryProduct   LibraryProduct? @relation(fields: [libraryProductId], references: [id], onDelete: SetNull)
+
+  @@index([companyId])
+  @@index([libraryProductId])
+}
+
+// Kit de marketing del negocio: copia de los recursos extra recibidos de la biblioteca.
+model MarketingResource {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId        String   @db.Uuid
+  // Sin FK: si el producto o la entrada de la biblioteca se borran, el recurso se queda.
+  productId        String?  @db.Uuid
+  libraryProductId String?  @db.Uuid
+  productName      String   @default("")
+  kind             String
+  title            String
+  body             String?
+  url              String?
+  storagePath      String?
+  size             Int      @default(0)
+  sortOrder        Int      @default(0)
+  createdAt        DateTime @default(now())
+  company          Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
   @@index([companyId, createdAt])
 }
