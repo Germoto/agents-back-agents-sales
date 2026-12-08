@@ -21,7 +21,7 @@ import { requireRole } from "../../middlewares/role.middleware";
 import { validate } from "../../middlewares/validate";
 import { addFromCompany, addFromCompanySchema, deleteLibraryProduct, libraryUpdateSchema, listLibraryAdmin, listSourceCompanies, listSourceProducts, refreshLibraryProduct, setLibraryCover, updateLibraryProduct } from "./product-library.service";
 import { createLibraryFileResource, createLibraryResource, deleteLibraryResource, libraryResourceUpload, listLibraryResources, resourceCreateSchema, resourceUpdateSchema, updateLibraryResource } from "./product-library-resources";
-import { coverPublicUrl, libraryCoverUpload, removeCoverFile } from "./product-library-upload";
+import { coverPublicUrl, libraryCoverUpload, optimizeCover, removeCoverFile } from "./product-library-upload";
 
 const idParams = z.object({ id: z.string().uuid() });
 const companyParams = z.object({ companyId: z.string().uuid() });
@@ -116,7 +116,7 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const file = (req as Request & { file?: Express.Multer.File }).file;
     if (!file) throw new AppError("Adjunta la imagen de la portada", 422);
-    const coverUrl = coverPublicUrl(file.filename);
+    const coverUrl = coverPublicUrl(await optimizeCover(file.filename));
     try {
       removeCoverFile(await setLibraryCover(String(req.params.id), coverUrl));
     } catch (err) {
