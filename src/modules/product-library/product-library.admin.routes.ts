@@ -8,6 +8,9 @@
  *   POST   /control-room-7m4x/product-library/:id/refresh           vuelve a copiar desde el original
  *   POST|DELETE /control-room-7m4x/product-library/:id/cover        portada
  *   DELETE /control-room-7m4x/product-library/:id                   quitar de la biblioteca
+ *   GET|POST /control-room-7m4x/product-library/:id/resources       recursos extra (copy o enlace)
+ *   POST   /control-room-7m4x/product-library/:id/resources/file    recurso extra subido
+ *   PUT|DELETE /control-room-7m4x/product-library/resources/:rid    editar o quitar un recurso
  */
 import { Router, type Request, type Response } from "express";
 import { z } from "zod";
@@ -17,6 +20,7 @@ import { requireAuth } from "../../middlewares/auth.middleware";
 import { requireRole } from "../../middlewares/role.middleware";
 import { validate } from "../../middlewares/validate";
 import { addFromCompany, addFromCompanySchema, deleteLibraryProduct, libraryUpdateSchema, listLibraryAdmin, listSourceCompanies, listSourceProducts, refreshLibraryProduct, setLibraryCover, updateLibraryProduct } from "./product-library.service";
+import { createLibraryFileResource, createLibraryResource, deleteLibraryResource, libraryResourceUpload, listLibraryResources, resourceCreateSchema, resourceUpdateSchema, updateLibraryResource } from "./product-library-resources";
 import { coverPublicUrl, libraryCoverUpload, removeCoverFile } from "./product-library-upload";
 
 const idParams = z.object({ id: z.string().uuid() });
@@ -49,6 +53,46 @@ router.post(
   validate({ body: addFromCompanySchema }),
   asyncHandler(async (req: Request, res: Response) => {
     res.status(201).json({ success: true, data: await addFromCompany(req.body) });
+  }),
+);
+const ridParams = z.object({ rid: z.string().uuid() });
+// Recursos extra. Las rutas /resources/:rid van ANTES de /:id.
+router.put(
+  "/resources/:rid",
+  validate({ params: ridParams, body: resourceUpdateSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await updateLibraryResource(String(req.params.rid), req.body) });
+  }),
+);
+router.delete(
+  "/resources/:rid",
+  validate({ params: ridParams }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await deleteLibraryResource(String(req.params.rid)) });
+  }),
+);
+router.get(
+  "/:id/resources",
+  validate({ params: idParams }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await listLibraryResources(String(req.params.id)) });
+  }),
+);
+router.post(
+  "/:id/resources",
+  validate({ params: idParams, body: resourceCreateSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.status(201).json({ success: true, data: await createLibraryResource(String(req.params.id), req.body) });
+  }),
+);
+router.post(
+  "/:id/resources/file",
+  validate({ params: idParams }),
+  libraryResourceUpload,
+  asyncHandler(async (req: Request, res: Response) => {
+    const file = (req as Request & { file?: Express.Multer.File }).file;
+    if (!file) throw new AppError("Adjunta el archivo", 422);
+    res.status(201).json({ success: true, data: await createLibraryFileResource(String(req.params.id), file, String(req.body?.title ?? "")) });
   }),
 );
 router.put(

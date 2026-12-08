@@ -24,6 +24,7 @@ import { mapAdminProduct, productRelations } from "../../lib/product";
 import { productBodySchema } from "../products/products.schemas";
 import { createProduct } from "../products/products.service";
 import { buildImportCandidate, safeExtension, uniqueSlug, uploadsRoot, urlToStoragePath, walkStrings, type ImportUrlMap } from "../products/product-transfer.service";
+import { copyResourcesToCompany } from "./product-library-resources";
 import { HEAVY_PRODUCT_BYTES, LIBRARY_VERTICAL, asManifest, asSummary, createInstallGate, stripSourceIdentity, summarizeProduct, type LibraryManifest, type LibraryMediaEntry } from "./product-library.core";
 
 const LIB_SUBDIR = ["platform", "product-library"] as const;
@@ -437,12 +438,21 @@ export async function installLibraryProduct(companyId: string, libraryId: string
       }
 
       await prisma.installedLibraryProduct.create({ data: { companyId, libraryProductId: lib.id, productId, name: lib.name, version: lib.version, installedBy } });
+      // Recursos extra → kit de marketing del negocio. Si falla, el producto ya quedó bien: solo se avisa.
+      let recursosExtra = 0;
+      try {
+        recursosExtra = (await copyResourcesToCompany(lib.id, companyId, { id: productId!, name: lib.name }, linkOrCopy)).count;
+      } catch (err) {
+        console.error(`[product-library] no se pudo copiar el kit de marketing de «${lib.name}»:`, err instanceof Error ? err.message : err);
+        warnings.push("Los recursos extra no se pudieron copiar a tu kit de marketing.");
+      }
       if (lib.currency !== company.currency) warnings.push(`El precio sugerido está en ${lib.currency} y tu negocio usa ${company.currency}: revísalo antes de activar.`);
       return {
         productId,
         name: lib.name,
         precio: lib.suggestedPrice,
         activo: false,
+        recursosExtra,
         avisos: warnings,
         siguientes: ["Revisa el precio.", "Revisa el mensaje y el enlace de entrega.", "Activa el producto."],
       };

@@ -16,7 +16,7 @@ import { stepsFrom } from "../agent/reminder-templates";
 import { isStickerGalleryUrl } from "../stickers/sticker-url";
 
 export type ResourceType = "IMAGE" | "VIDEO" | "AUDIO" | "PDF" | "OTHER" | "STICKER";
-export type ResourceOrigin = "archivo" | "recordatorio" | "presentacion" | "postventa" | "sticker";
+export type ResourceOrigin = "archivo" | "recordatorio" | "presentacion" | "postventa" | "sticker" | "marketing";
 
 export interface ResourceEntry {
   url: string;
@@ -209,6 +209,25 @@ export async function listResourceLibrary(companyId: string, filter: ResourceFil
   }
 
   col.reminders(config?.followupConfig, null, GENERAL_REMINDERS_LABEL);
+
+  // Kit de marketing (recursos extra de la biblioteca de productos): solo los archivos.
+  const kit = await prisma.marketingResource.findMany({
+    where: { companyId, kind: { in: ["IMAGE", "VIDEO", "AUDIO", "FILE"] }, url: { not: null }, ...(filter.productId ? { productId: filter.productId } : {}) },
+    orderBy: [{ createdAt: "desc" }, { sortOrder: "asc" }],
+  });
+  for (const r of kit) {
+    if (!r.url) continue;
+    col.push({
+      url: r.url,
+      tipo: normalizeResourceType(r.kind === "FILE" ? null : r.kind, r.url),
+      nombre: r.title || fileNameFromUrl(r.url),
+      descripcion: (r.body ?? "").trim(),
+      origen: "marketing",
+      detalle: "Kit de marketing",
+      productoId: r.productId,
+      producto: r.productName || "Kit de marketing",
+    });
+  }
 
   // Galería de stickers del negocio: se listan todos, se usen o no en algún mensaje.
   if (!filter.productId) {

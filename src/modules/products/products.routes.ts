@@ -15,6 +15,7 @@ import {
 } from "./product-transfer.controller";
 import { confirmImportBodySchema } from "./product-transfer.schemas";
 import { installLibraryProduct, listLibraryForCompany } from "../product-library/product-library.service";
+import { deleteMarketingResource, listMarketingKit } from "../product-library/product-library-resources";
 
 const router = Router();
 
@@ -38,6 +39,20 @@ router.post(
   validate({ params: z.object({ id: z.string().uuid() }) }),
   asyncHandler(async (req: Request, res: Response) => {
     res.status(201).json({ success: true, data: await installLibraryProduct(req.user!.companyId, String(req.params.id), req.user!.id) });
+  }),
+);
+// Kit de marketing: recursos extra recibidos con los productos de la biblioteca.
+router.get(
+  "/marketing-kit",
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await listMarketingKit(req.user!.companyId) });
+  }),
+);
+router.delete(
+  "/marketing-kit/:id",
+  validate({ params: z.object({ id: z.string().uuid() }) }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await deleteMarketingResource(req.user!.companyId, String(req.params.id)) });
   }),
 );
 router.post("/ai-suggest", validate({ body: aiSuggestBodySchema }), asyncHandler(aiSuggestProductFieldController));
