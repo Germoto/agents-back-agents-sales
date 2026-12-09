@@ -20,7 +20,7 @@ import { invalidateEntitlements } from "./entitlements";
 
 export type MpCheckoutInput =
   | { kind: "PLAN"; planId: string; cycle: "monthly" | "yearly" }
-  | { kind: "CREDITS"; amountPen: number };
+  | { kind: "CREDITS"; amountPen: number; libraryProductId?: string };
 
 // ---------------------------------------------------------------------------
 // Checkout (lo llama el tenant desde Mi plan)
@@ -83,15 +83,17 @@ export async function createMpCheckout(
   });
 
   const base = (origin || env.PUBLIC_BASE_URL).replace(/\/$/, "");
+  // La recarga que nace en la biblioteca vuelve al producto que se estaba comprando.
+  const returnTo = input.kind === "CREDITS" && input.libraryProductId ? `${base}/productos?biblioteca=${input.libraryProductId}&pago=` : `${base}/mi-plan?pago=`;
   const pref = await mpCreatePreference(accessToken, {
     title,
     amount: amountPen,
     externalReference: JSON.stringify({ platformPaymentId: purchase.id }),
     notificationUrl: `${env.PUBLIC_BASE_URL.replace(/\/$/, "")}/api/webhooks/platform/mercadopago`,
     backUrls: {
-      success: `${base}/mi-plan?pago=exito`,
-      failure: `${base}/mi-plan?pago=error`,
-      pending: `${base}/mi-plan?pago=pendiente`,
+      success: `${returnTo}exito`,
+      failure: `${returnTo}error`,
+      pending: `${returnTo}pendiente`,
     },
     autoReturn: true,
   });

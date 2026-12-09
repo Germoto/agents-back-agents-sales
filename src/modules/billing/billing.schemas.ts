@@ -176,5 +176,7 @@ export const mpCheckoutSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("CREDITS"),
     amountPen: z.coerce.number().min(10, "Mínimo S/ 10").max(5000, "Máximo S/ 5000").transform(round2),
+    // Recarga hecha desde la biblioteca de productos: el pago vuelve a ese producto.
+    libraryProductId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
   }),
 ]);
