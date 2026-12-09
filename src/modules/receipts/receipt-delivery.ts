@@ -30,6 +30,24 @@ export type ApprovedReceiptDelivery = {
   outOfStock: string[];
 };
 
+/** Enlaces de acceso de una entrega digital (campo link y los que van dentro del mensaje). Puro. */
+export function deliveryLinksOf(delivery: { link?: string | null; instructions?: string | null } | null | undefined): string[] {
+  const found = new Set<string>();
+  const link = (delivery?.link ?? "").trim();
+  if (/^https?:\/\//i.test(link)) found.add(link);
+  for (const m of (delivery?.instructions ?? "").match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) found.add(m.replace(/[.,;:!?]+$/, ""));
+  return [...found].filter((l) => l.length >= 12);
+}
+
+/** ¿El negocio ya mandó el acceso por el chat (a mano o con respuesta rápida)? Puro. */
+export function deliveredByHand(links: string[], sentMessages: Array<string | null | undefined>): boolean {
+  if (!links.length) return false;
+  return sentMessages.some((m) => !!m && links.some((l) => m.includes(l)));
+}
+
+/** Cuánto atrás se busca una entrega hecha a mano en el chat. */
+const HAND_DELIVERY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
 const skip = (reason: string): ApprovedReceiptDelivery => ({ delivered: false, sent: 0, reason, manualNeeded: [], outOfStock: [] });
 
 export async function deliverApprovedReceipt(companyId: string, receiptId: string): Promise<ApprovedReceiptDelivery> {
@@ -74,6 +92,50 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
   const product = config.products.find((p) => p.id === receipt.productId);
   if (!product) return skip("producto no encontrado");
   if (product.productType !== "digital" || !product.digitalDelivery) return skip("el producto no tiene entrega digital configurada");
+
+  // El asesor ya mandó el acceso por el chat (pasó en prod: captura en chat con asesor,
+  // entrega a mano y luego se aprueba el comprobante): no se entrega dos veces. El chat
+  // queda igual que tras una entrega normal para que la venta cuente y pare el seguimiento.
+  const links = deliveryLinksOf(product.digitalDelivery as { link?: string | null; instructions?: string | null });
+  if (links.length) {
+    const sent = await prisma.conversationMessage.findMany({
+      where: {
+        conversationId: conversation.id,
+        role: { in: ["ASSISTANT", "ADMIN"] },
+        createdAt: { gte: new Date(Date.now() - HAND_DELIVERY_WINDOW_MS) },
+        OR: links.map((l) => ({ message: { contains: l } })),
+      },
+      select: { message: true },
+      take: 5,
+    });
+    if (deliveredByHand(links, sent.map((m) => m.message))) {
+      state.status = "ENTREGADO";
+      state.purchasedProductIds = Array.from(new Set([...purchased, receipt.productId]));
+      state.activeOffer = null;
+      state.pendingRecheckAt = null;
+      markFollowupReset(state);
+      clearMpLinkState(state);
+      await saveState(conversation.id, state);
+      if (receipt.digitalSaleId) {
+        await prisma.digitalSale.update({ where: { id: receipt.digitalSaleId }, data: { status: "ENTREGADO", deliveredAt: new Date() } }).catch(() => undefined);
+      }
+      await cancelPendingReminders(companyId, receipt.customerId, [
+        ScheduledMessageType.ABANDONED_CART,
+        ScheduledMessageType.LEFT_ON_READ,
+        ScheduledMessageType.OFFER_COUNTDOWN,
+      ], { reason: CANCEL_REASON.purchased }).catch(() => undefined);
+      await recordMessage({
+        companyId,
+        customerId: receipt.customerId,
+        conversationId: conversation.id,
+        role: "SYSTEM",
+        message: "✅ Comprobante aprobado. La entrega ya se había enviado por este chat: no se volvió a enviar.",
+        rawPayload: { source: "approve-delivery" },
+      }).catch(() => undefined);
+      console.log(`[receipts] aprobado sin reenviar la entrega (ya enviada a mano) receipt=${receipt.id} conv=${conversation.id}`);
+      return skip("la entrega ya se había enviado por el chat");
+    }
+  }
 
   const waSender = await loadWhatsappSender(companyId);
   const sender = runtime.channel === "web" ? webSender(conversation.id) : waSender;

@@ -58,7 +58,7 @@ import {
   getCustomerFlowVars,
   type FlowTurnResult,
 } from "../flows/flow-engine";
-import { tryApprovePayment, approveExternalPayment, muteCustomerToHuman, autoSaleNotice, shouldDropFinalTextAfterPayment, shouldDropFinalTextAfterVoice, shippingOf, creditOrderPayment, voiceToolAvailable, type TurnContext } from "./agent-tools";
+import { createReviewReceipt, parseAmountNumber, tryApprovePayment, approveExternalPayment, muteCustomerToHuman, autoSaleNotice, shouldDropFinalTextAfterPayment, shouldDropFinalTextAfterVoice, shippingOf, creditOrderPayment, voiceToolAvailable, type TurnContext } from "./agent-tools";
 import { orderDueFor } from "../orders/order-money";
 import { recordSaleForMeta } from "../meta-capi/meta-sales.service";
 import { blockedFolderIdsFor, stripBlockedFolderLinks } from "../drive/drive-guard";
@@ -1728,6 +1728,12 @@ async function handleInboundImage(
   }
   await saveState(convo.conversationId, convo.state);
 
+  // Chat con un asesor: no habrá turno del agente que registre el pago, así que el
+  // comprobante se guarda aquí para que el dueño lo apruebe en Comprobantes.
+  await saveReceiptForHumanChat(companyId, config, convo, fromPhone, convo.state.lastReceipt).catch((err) =>
+    console.warn("[agent] no se guardó el comprobante del chat con asesor:", err instanceof Error ? err.message : err),
+  );
+
   // Reenviar el comprobante al admin (solo aviso; NO pausa el bot, NO responde al cliente).
   const sender = await loadWhatsappSender(companyId);
   if (sender) {
@@ -1751,6 +1757,91 @@ async function handleInboundImage(
   console.log(
     `[agent] comprobante de ${fromPhone} leído (monto=${receipt?.amountText ?? "-"} cód=${receipt?.securityCode ?? "-"}); lo validará el agente en su turno`,
   );
+}
+
+/**
+ * Qué comprobante se guarda cuando la captura llega con el chat en manos de un asesor.
+ * Con el bot activo devuelve null: ahí lo registra el agente en su turno. Puro.
+ */
+export function humanChatReceiptPlan(input: {
+  botPaused: boolean;
+  receipt: { amountText?: string | null; operationNumber?: string | null; securityCode?: string | null; mediaUrl?: string | null; at?: string | null } | null | undefined;
+  cartProductIds: string[];
+  selectedProductId?: string | null;
+}): { amount: number | undefined; productIds: string[]; operation: string | null; key: string } | null {
+  if (!input.botPaused || !input.receipt?.at) return null;
+  const productIds = input.cartProductIds.length
+    ? [...new Set(input.cartProductIds)]
+    : input.selectedProductId
+      ? [input.selectedProductId]
+      : [];
+  return {
+    amount: parseAmountNumber(input.receipt.amountText),
+    productIds,
+    operation: input.receipt.operationNumber?.trim() || null,
+    key: input.receipt.at,
+  };
+}
+
+/** Ventana para tratar dos capturas sin número de operación como el mismo pago. */
+const HUMAN_RECEIPT_DEDUP_MS = 30 * 60_000;
+
+/**
+ * Captura de pago en un chat con asesor: deja el comprobante EN_REVISION (pasó en prod:
+ * salía el aviso al dueño pero no quedaba ningún comprobante ni la venta). No le escribe
+ * al cliente; solo deja una nota interna. No duplica la misma operación ni el mismo pago.
+ */
+async function saveReceiptForHumanChat(
+  companyId: string,
+  config: Awaited<ReturnType<typeof buildBotConfig>>,
+  convo: { conversationId: string; customerId: string; state: ConversationState },
+  fromPhone: string,
+  receipt: ConversationState["lastReceipt"],
+): Promise<void> {
+  const current = await prisma.conversation.findUnique({ where: { id: convo.conversationId }, select: { botPaused: true } });
+  const cart = current?.botPaused ? await summarizeCart(companyId, convo.customerId).catch(() => null) : null;
+  const plan = humanChatReceiptPlan({
+    botPaused: current?.botPaused === true,
+    receipt,
+    cartProductIds: cart?.items.map((it) => it.productId) ?? [],
+    selectedProductId: convo.state.selectedProductId ?? null,
+  });
+  if (!plan) return;
+
+  const amount = String(plan.amount ?? 0);
+  const duplicate = await prisma.paymentReceipt.findFirst({
+    where: plan.operation
+      ? { companyId, operationCode: plan.operation }
+      : { companyId, customerId: convo.customerId, source: "chat", amountPaid: amount, createdAt: { gte: new Date(Date.now() - HUMAN_RECEIPT_DEDUP_MS) } },
+    select: { id: true },
+  });
+  if (duplicate) return;
+
+  const created = await createReviewReceipt({
+    companyId,
+    customerId: convo.customerId,
+    conversationId: convo.conversationId,
+    customerPhone: fromPhone,
+    currency: config.business.currency,
+    productIds: plan.productIds,
+    amount: plan.amount,
+    receipt,
+    key: plan.key,
+    meta: { humanChat: true, readAmount: plan.amount ?? null },
+  });
+  if (!created) return;
+
+  const sym = symbolFor(config.business.currency);
+  const detail = [plan.amount !== undefined ? `${sym} ${plan.amount.toFixed(2)}` : null, plan.operation ? `op ${plan.operation}` : null].filter(Boolean).join(", ");
+  await recordMessage({
+    companyId,
+    customerId: convo.customerId,
+    conversationId: convo.conversationId,
+    role: "SYSTEM",
+    message: `🧾 Comprobante guardado en revisión${detail ? ` (${detail})` : ""}. Apruébalo o recházalo en Comprobantes.`,
+    rawPayload: { source: "human-chat-receipt" },
+  }).catch(() => undefined);
+  console.log(`[agent] comprobante guardado en revisión (chat con asesor) convo=${convo.conversationId}`);
 }
 
 /**
@@ -1778,7 +1869,9 @@ const RESUME_FOLLOWUPS_WINDOW_MS = 72 * 60 * 60 * 1000;
  * ¿Se repone el seguimiento al devolver el chat al bot? Solo si el cliente escribió hace
  * poco y no tiene ya ningún seguimiento pendiente (tampoco uno manual: no se encima). Puro.
  */
-export function shouldResumeFollowups(input: { lastCustomerMessageAt: Date | null; pendingFollowups: number; now?: Date }): boolean {
+export function shouldResumeFollowups(input: { lastCustomerMessageAt: Date | null; pendingFollowups: number; receiptsInReview?: number; now?: Date }): boolean {
+  // Con un comprobante por aprobar es un comprador en espera: no se le insiste con la venta.
+  if ((input.receiptsInReview ?? 0) > 0) return false;
   if (input.pendingFollowups > 0 || !input.lastCustomerMessageAt) return false;
   const age = (input.now ?? new Date()).getTime() - input.lastCustomerMessageAt.getTime();
   return age >= 0 && age <= RESUME_FOLLOWUPS_WINDOW_MS;
@@ -1794,11 +1887,14 @@ export async function resumeFollowups(companyId: string, conversationId: string)
   try {
     const convo = await prisma.conversation.findFirst({ where: { id: conversationId, companyId }, select: { customerId: true, state: true, botPaused: true } });
     if (!convo || convo.botPaused) return false;
-    const [lastUser, pending] = await Promise.all([
+    const [lastUser, pending, inReview] = await Promise.all([
       prisma.conversationMessage.findFirst({ where: { conversationId, role: "USER" }, orderBy: { createdAt: "desc" }, select: { createdAt: true } }),
       prisma.scheduledMessage.count({ where: { companyId, customerId: convo.customerId, status: "PENDING", type: { in: FOLLOWUP_TYPES } } }),
+      prisma.paymentReceipt.count({
+        where: { companyId, customerId: convo.customerId, status: "EN_REVISION", createdAt: { gte: new Date(Date.now() - RESUME_FOLLOWUPS_WINDOW_MS) } },
+      }),
     ]);
-    if (!shouldResumeFollowups({ lastCustomerMessageAt: lastUser?.createdAt ?? null, pendingFollowups: pending })) return false;
+    if (!shouldResumeFollowups({ lastCustomerMessageAt: lastUser?.createdAt ?? null, pendingFollowups: pending, receiptsInReview: inReview })) return false;
     const config = await buildBotConfig(companyId);
     await scheduleAutoReminders(companyId, convo.customerId, conversationId, ((convo.state as ConversationState | null) ?? {}) as ConversationState, config);
     console.log(`[agent] seguimiento repuesto al reactivar el bot convo=${conversationId}`);

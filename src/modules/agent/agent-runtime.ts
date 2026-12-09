@@ -481,6 +481,164 @@ export function finalReply(text: string | null | undefined): string {
  * los adjuntos y acciones quedan acumulados en ctx.outbox / ctx.reminders.
  */
 export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Promise<string> {
+  const final = await runAgentTurnCore(ctx, history);
+  // Respaldo aparte del turno: nunca cambia lo que se le responde al cliente.
+  await customerPromiseBackup(ctx, history, final).catch((err) =>
+    console.warn("[agent] promesa del cliente: la revisión falló (sin efecto):", err instanceof Error ? err.message : err),
+  );
+  return final;
+}
+
+/** Estados en los que ya no tiene sentido posponer una venta. */
+const NO_PROMISE_STATUSES = new Set(["PAGADO", "ENTREGADO", "ASESOR_HUMANO", "ESPERANDO_VALIDACION"]);
+
+/**
+ * ¿Vale la pena preguntarle a la IA si el CLIENTE prometió pagar o escribir después? El
+ * filtro es por la forma del turno, nunca por frases: el agente solo respondió texto (no
+ * usó herramientas), no quedó nada agendado y el cliente escribió algo que no es una
+ * pregunta. Pasó en prod: «mañana te yapeo» → «quedo atento» y nada programado. Puro.
+ */
+export function customerPromiseCheckApplies(input: {
+  postponeOn: boolean;
+  toolsCalled: string[];
+  postponedThisTurn: boolean;
+  handoffThisTurn: boolean;
+  turnClosed: boolean;
+  activePostpone: boolean;
+  status: string | null | undefined;
+  customerText: string | null | undefined;
+}): boolean {
+  if (!input.postponeOn || input.postponedThisTurn || input.handoffThisTurn || input.turnClosed || input.activePostpone) return false;
+  if (input.toolsCalled.length) return false;
+  if (NO_PROMISE_STATUSES.has(input.status ?? "")) return false;
+  const text = (input.customerText ?? "").trim();
+  // Solo texto escrito por el cliente: las anotaciones de imagen/sticker/archivo van entre corchetes.
+  if (!/[a-zñáéíóú]{2}/i.test(text) || text.startsWith("[")) return false;
+  return !looksLikeQuestion(text);
+}
+
+const PROMISE_TOOL = "registrar_promesa";
+const WEEKDAYS = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
+
+/**
+ * Lee lo que devolvió la consulta de promesa. SOLO vale la llamada a la herramienta: el
+ * texto que el modelo escriba se ignora por completo (jamás llega al cliente). Puro.
+ */
+export function parseCustomerPromise(res: { content?: unknown; toolCalls?: Array<{ function: { name: string; arguments: string } }> }): { fecha?: string; hora?: string } | null {
+  const call = (res.toolCalls ?? []).find((c) => c.function.name === PROMISE_TOOL);
+  if (!call) return null;
+  let args: Record<string, unknown> = {};
+  try {
+    args = JSON.parse(call.function.arguments || "{}");
+  } catch {
+    return null;
+  }
+  if (args.prometio !== true) return null;
+  const fecha = typeof args.fecha === "string" && /^\d{4}-\d{2}-\d{2}$/.test(args.fecha.trim()) ? args.fecha.trim() : undefined;
+  const hora = typeof args.hora === "string" && /^\d{1,2}:\d{2}$/.test(args.hora.trim()) ? args.hora.trim() : undefined;
+  return { ...(fecha ? { fecha } : {}), ...(hora ? { hora } : {}) };
+}
+
+/** Últimos mensajes del chat como texto plano para la consulta de promesa. Puro. */
+export function promiseTranscript(history: ChatMessage[], final: string, max = 6): string {
+  const lines: string[] = [];
+  for (const m of history) {
+    if (m.role !== "user" && m.role !== "assistant") continue;
+    const text = typeof m.content === "string" ? m.content.trim() : "";
+    if (!text) continue;
+    lines.push(`${m.role === "user" ? "Cliente" : "Negocio"}: ${text.slice(0, 400)}`);
+  }
+  const tail = lines.slice(-max);
+  if (final.trim()) tail.push(`Negocio: ${final.trim().slice(0, 400)}`);
+  return tail.join("\n");
+}
+
+/**
+ * Promesa del cliente sin seguimiento: consulta APARTE del turno (no comparte mensajes
+ * ni outbox con él) en la que la IA solo puede marcar si el cliente dijo que paga o
+ * escribe después y cuándo. Si es así, el sistema programa el mensaje de respaldo del
+ * negocio con posponer_seguimiento. No escribe nada al cliente: lo único visible es el
+ * evento en el registro del turno.
+ */
+async function customerPromiseBackup(ctx: TurnContext, history: ChatMessage[], final: string): Promise<void> {
+  const apiKey = ctx.config.openai.apiKey;
+  const customerText = trailingUserText(history);
+  if (
+    !apiKey ||
+    !customerPromiseCheckApplies({
+      postponeOn: postponeAvailable(ctx.config),
+      toolsCalled: ctx.toolsCalled ?? [],
+      postponedThisTurn: !!ctx.postponedThisTurn,
+      handoffThisTurn: !!ctx.handoffThisTurn,
+      turnClosed: !!ctx.turnClosed,
+      activePostpone: !!activePostpone(ctx.state),
+      status: ctx.state.status,
+      customerText,
+    })
+  ) {
+    return;
+  }
+  const tz = tzOf(ctx);
+  const now = zonedParts(new Date(), tz);
+  const today = `${now.year}-${String(now.month).padStart(2, "0")}-${String(now.day).padStart(2, "0")}`;
+  const weekday = WEEKDAYS[new Date(Date.UTC(now.year, now.month - 1, now.day)).getUTCDay()];
+  const res = await chatCompletion({
+    apiKey,
+    model: ctx.config.openai.model,
+    baseUrl: ctx.config.openai.baseUrl,
+    temperature: 0,
+    maxTokens: 200,
+    messages: [
+      {
+        role: "system",
+        content:
+          `Revisas el final de un chat de ventas. Tu única tarea es llamar a la herramienta ${PROMISE_TOOL}; no escribas texto. ` +
+          `Marca prometio:true SOLO si en su ÚLTIMO mensaje el cliente dice que va a pagar, comprar o volver a escribir MÁS ADELANTE (otro día u otra hora), con o sin fecha. ` +
+          `Marca prometio:false si paga ahora, si solo agradece o confirma, si pregunta, si rechaza, o si hay duda. ` +
+          `Hoy es ${weekday} ${today}, ${String(now.hour).padStart(2, "0")}:${String(now.minute).padStart(2, "0")} (hora del negocio). ` +
+          `fecha: el día que dijo, en AAAA-MM-DD; omítela si no dijo cuándo. hora: solo si dijo una hora exacta, en HH:mm.`,
+      },
+      { role: "user", content: promiseTranscript(history, final) },
+    ],
+    tools: [
+      {
+        type: "function",
+        function: {
+          name: PROMISE_TOOL,
+          description: "Registra si el cliente prometió pagar o escribir más adelante.",
+          parameters: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              prometio: { type: "boolean" },
+              fecha: { type: "string", description: "AAAA-MM-DD, solo si el cliente dijo el día" },
+              hora: { type: "string", description: "HH:mm, solo si el cliente dijo una hora exacta" },
+            },
+            required: ["prometio"],
+          },
+        },
+      },
+    ],
+    toolChoice: { type: "function", function: { name: PROMISE_TOOL } },
+  });
+  const promise = parseCustomerPromise(res);
+  if (!promise) return;
+  const smart = normalizeSmartFollowup(ctx.config.agent.followupConfig);
+  const result = await executeTool("posponer_seguimiento", { ...promise, mensaje: smart.postpone.fallbackMessage }, ctx).catch((err) =>
+    JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "tool error" }),
+  );
+  const active = ctx.postponedThisTurn ? activePostpone(ctx.state) : null;
+  if (!active) {
+    console.warn(`[agent] promesa del cliente: no se pudo programar el respaldo convo=${ctx.conversationId}: ${String(result).slice(0, 160)}`);
+    return;
+  }
+  (ctx.toolsCalled ??= []).push("posponer_seguimiento");
+  const when = formatPostponeDate(active.until, tz);
+  (ctx.guardEvents ??= []).push(`promesa del cliente: el sistema programó el mensaje de respaldo para el ${when}`);
+  console.log(`[agent] promesa del cliente (respaldo programado para ${when}) convo=${ctx.conversationId}: ${customerText.slice(0, 120)}`);
+}
+
+async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promise<string> {
   // En modo FLOW buildBotConfig no exige apiKey; el agente IA sí la necesita.
   const apiKey = ctx.config.openai.apiKey;
   if (!apiKey) throw new Error("Falta openaiApiKey para esta empresa");

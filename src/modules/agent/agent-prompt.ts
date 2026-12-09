@@ -766,7 +766,7 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
     // cuándo usarla (y con qué tono) lo deciden las instrucciones del negocio.
     ...(postponeAvailable(config)
       ? [
-          "- POSPONER SEGUIMIENTO (herramienta posponer_seguimiento): cuando el cliente pide que lo contacten más adelante, pospone los recordatorios automáticos hasta ese momento y deja programado el mensaje que tú redactas. Calcula la fecha y la hora con la 'Fecha y hora actual' de arriba; si el cliente no dice cuándo, llámala sin fecha ni hora (se usa la espera configurada). La herramienta devuelve 'programadoPara': confírmale ese momento al cliente. Si más adelante retoma la compra antes de la fecha, llámala con cancelar:true.",
+          "- POSPONER SEGUIMIENTO (herramienta posponer_seguimiento): cuando el cliente pide que lo contacten más adelante, o cuando él mismo dice que pagará o escribirá después («mañana te yapeo», «te hablo el viernes»), pospone los recordatorios automáticos hasta ese momento y deja programado el mensaje que tú redactas. Calcula la fecha y la hora con la 'Fecha y hora actual' de arriba; si el cliente no dice cuándo, llámala sin fecha ni hora (se usa la espera configurada). La herramienta devuelve 'programadoPara': confírmale ese momento al cliente. Si más adelante retoma la compra antes de la fecha, llámala con cancelar:true.",
         ]
       : []),
     unknownHandoff

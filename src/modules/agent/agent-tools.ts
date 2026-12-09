@@ -1305,7 +1305,7 @@ export async function createReviewReceipt(opts: {
   receipt?: { mediaUrl?: string | null; operationNumber?: string | null; securityCode?: string | null } | null;
   key: string;
   meta?: Record<string, unknown>;
-}): Promise<void> {
+}): Promise<boolean> {
   const amount = String(opts.amount ?? 0);
   try {
     await prisma.paymentReceipt.create({
@@ -1328,9 +1328,11 @@ export async function createReviewReceipt(opts: {
         metadata: { conversationId: opts.conversationId, ownerReview: true, ...(opts.meta ?? {}) } as Prisma.InputJsonValue,
       },
     });
+    return true;
   } catch (err) {
     // Duplicado (misma captura) u otro fallo: el aviso al dueño sale igual.
     console.warn("[agent] no se creó el comprobante en revisión:", err instanceof Error ? err.message : err);
+    return false;
   }
 }
 
@@ -1903,7 +1905,7 @@ export interface ApprovePaymentResult {
   order?: { orderCode: string; kind: string; amount: number; total: number; paid: number; balance: number; fullyPaid: boolean };
 }
 
-function parseAmountNumber(text: string | null | undefined): number | undefined {
+export function parseAmountNumber(text: string | null | undefined): number | undefined {
   if (!text) return undefined;
   const n = Number(String(text).replace(/[^0-9.]/g, ""));
   return Number.isFinite(n) && n > 0 ? n : undefined;
@@ -3237,7 +3239,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "posponer_seguimiento",
       description:
-        "Pospone el seguimiento automático de ESTE cliente cuando pide que lo contacten más adelante (\"lo vemos el sábado\", \"escríbeme mañana a las 4\", \"luego te aviso\"). Hasta ese momento NO le salen recordatorios; ese día se le envía `mensaje` y los recordatorios siguen desde ahí. Calcula `fecha` y `hora` a partir de la \"Fecha y hora actual\" del prompt: si dijo día y hora envía ambas; si solo dijo el día envía solo `fecha`; si solo dijo la hora envía solo `hora`; si no dijo cuándo (\"después\", \"luego\") NO envíes ninguna y se usa la espera configurada por el negocio. Devuelve `programadoPara`: confírmale al cliente ese momento en tu respuesta. Si el cliente retoma la compra antes, llama con cancelar:true.",
+        "Pospone el seguimiento automático de ESTE cliente cuando pide que lo contacten más adelante (\"lo vemos el sábado\", \"escríbeme mañana a las 4\", \"luego te aviso\") O cuando ÉL dice que va a pagar o escribir después (\"mañana te yapeo\", \"el viernes te deposito\", \"te hablo más tarde\"): úsala también en ese caso, aunque tú no prometas nada. Hasta ese momento NO le salen recordatorios; ese día se le envía `mensaje` y los recordatorios siguen desde ahí. Calcula `fecha` y `hora` a partir de la \"Fecha y hora actual\" del prompt: si dijo día y hora envía ambas; si solo dijo el día envía solo `fecha`; si solo dijo la hora envía solo `hora`; si no dijo cuándo (\"después\", \"luego\") NO envíes ninguna y se usa la espera configurada por el negocio. Devuelve `programadoPara`: confírmale al cliente ese momento en tu respuesta. Si el cliente retoma la compra antes, llama con cancelar:true.",
       parameters: {
         type: "object",
         additionalProperties: false,
