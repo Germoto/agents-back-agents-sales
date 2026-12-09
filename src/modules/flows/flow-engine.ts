@@ -24,7 +24,7 @@ import {
 import { loadWhatsappSender, sendText, webSender, type WhatsappSender } from "../agent/outbound";
 import { chatLinkLine } from "../../lib/panel-url";
 import { deliver, gapMsFor, sleep, OUTBOX_GAP_MS } from "../agent/delivery";
-import { cancelPendingReminders, scheduleReminder, minutesFromNow } from "../scheduler/scheduler.service";
+import { CANCEL_REASON, cancelPendingReminders, scheduleReminder, minutesFromNow } from "../scheduler/scheduler.service";
 import type { OutboxMessage, TurnContext } from "../agent/agent-tools";
 import {
   type FlowNode,
@@ -1811,7 +1811,7 @@ export async function resumeFlowOnPaymentOutcome(opts: {
     await cancelPendingReminders(convo.companyId, convo.customerId, [
       ScheduledMessageType.FLOW_TIMEOUT,
       ScheduledMessageType.PAYMENT_RECHECK,
-    ]).catch(() => undefined);
+    ], { reason: CANCEL_REASON.flowContinued }).catch(() => undefined);
 
     const io = buildWhatsappFlowIO({
       companyId: convo.companyId,
@@ -2105,7 +2105,7 @@ function buildWhatsappFlowIO(opts: WhatsappIOOpts): FlowIO {
       });
     },
     async cancelTimeouts() {
-      await cancelPendingReminders(opts.companyId, opts.customerId, [ScheduledMessageType.FLOW_TIMEOUT]);
+      await cancelPendingReminders(opts.companyId, opts.customerId, [ScheduledMessageType.FLOW_TIMEOUT], { reason: CANCEL_REASON.customerReplied });
     },
     async scheduleReminderMsg(minutes, body) {
       await scheduleReminder({

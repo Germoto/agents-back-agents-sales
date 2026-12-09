@@ -92,7 +92,7 @@ import {
 } from "../bookings/bookings.service";
 import { getAvailabilityByDay, formatSlotLabel, isSlotAvailable, localDateKey, type AvailabilityDay } from "../bookings/availability.service";
 import { calendarLinksMessage, type CalendarLinks } from "../bookings/calendar.service";
-import { schedulePaymentRecheck, cancelPendingReminders } from "../scheduler/scheduler.service";
+import { schedulePaymentRecheck, CANCEL_REASON, cancelPendingReminders } from "../scheduler/scheduler.service";
 import { claimAvailableCredential, countAvailable, peekAvailableCredential } from "../streaming-inventory/streaming-inventory.service";
 import { createSubscriptionForSale, type RenewalReminderConfig } from "../subscriptions/subscriptions.service";
 import { mailerEnabled } from "../../lib/mailer";
@@ -2014,7 +2014,7 @@ export async function approveExternalPayment(opts: {
       ScheduledMessageType.LEFT_ON_READ,
       ScheduledMessageType.OFFER_COUNTDOWN,
       ScheduledMessageType.POST_SALE,
-    ]);
+    ], { reason: CANCEL_REASON.purchased });
   } catch {
     /* best-effort */
   }
@@ -2166,7 +2166,7 @@ export async function tryApprovePayment(opts: {
         ScheduledMessageType.LEFT_ON_READ,
         ScheduledMessageType.OFFER_COUNTDOWN,
         ScheduledMessageType.POST_SALE,
-      ]);
+      ], { reason: CANCEL_REASON.purchased });
     } catch {
       /* best-effort */
     }
@@ -2325,7 +2325,7 @@ export async function creditOrderPayment(opts: {
       ScheduledMessageType.LEFT_ON_READ,
       ScheduledMessageType.OFFER_COUNTDOWN,
       ScheduledMessageType.POST_SALE,
-    ]);
+    ], { reason: CANCEL_REASON.orderPaid });
   } catch {
     /* best-effort */
   }

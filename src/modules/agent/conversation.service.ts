@@ -11,7 +11,7 @@ import { emitBusinessEvent } from "../outgoing-webhooks/outgoing-webhooks.servic
 import { customerWaGroupsSelect, toCustomerWaGroups } from "../whatsapp-groups/customer-groups";
 import { Prisma, ConversationRole, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
-import { cancelPendingReminders, scheduleReminder } from "../scheduler/scheduler.service";
+import { CANCEL_REASON, cancelPendingReminders, scheduleReminder } from "../scheduler/scheduler.service";
 import { env } from "../../config/env";
 import { AppError } from "../../lib/app-error";
 import { socketService, SOCKET_EVENTS } from "../../lib/socket";
@@ -89,6 +89,8 @@ export interface ConversationState {
   paymentAttempts?: number;
   /** Último dato que validar_pago le pidió al cliente (motivo y hora): si toca repetirlo, se deriva. */
   lastValidationAsk?: { kind: string; at: string } | null;
+  /** `at` del pedido para el que ya se forzó validar_pago (una vez por pedido). */
+  validationAskForcedAt?: string | null;
   /** SIMULACIÓN: productIds del combo capturados al validar pago (el carrito se cierra antes de entregar). */
   pendingDeliveryProductIds?: string[];
   /** Mercado Pago: preference del último link de pago enviado y su monto (para el webhook). */
@@ -257,8 +259,10 @@ export async function setBotPaused(
   // Al reactivar: limpiar la derivación en el MISMO update (panel, comando BOT por
   // WhatsApp y copiloto pasan todos por aquí).
   let stateData: { state: ConversationState } | null = null;
+  let wasPaused = false;
   if (!paused) {
-    const current = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { state: true } });
+    const current = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { state: true, botPaused: true } });
+    wasPaused = current?.botPaused === true;
     const state = ((current?.state as ConversationState | null) ?? {}) as ConversationState;
     if (clearHumanHandoff(state)) stateData = { state };
   }
@@ -293,10 +297,15 @@ export async function setBotPaused(
         ScheduledMessageType.POST_SALE,
         ScheduledMessageType.CUSTOM,
         ScheduledMessageType.FLOW_TIMEOUT,
-      ]);
+      ], { reason: CANCEL_REASON.humanTakeover });
     } catch (err) {
       console.warn("[agent] cancelar recordatorios al pausar falló:", err instanceof Error ? err.message : err);
     }
+  } else if (wasPaused) {
+    // Al devolver el chat al bot se repone el seguimiento que la pausa canceló (si aplica).
+    // Solo si de verdad estaba pausado: «reactivar» un chat activo no reinicia su serie.
+    // Import diferido: agent.service ya importa este módulo.
+    void import("./agent.service").then((m) => m.resumeFollowups(companyId, conversationId)).catch(() => undefined);
   }
 }
 

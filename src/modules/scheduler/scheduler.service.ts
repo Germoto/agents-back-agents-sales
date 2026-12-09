@@ -83,6 +83,24 @@ export async function lastSentSequenceStep(
  * NO se cancela (la cancelación quedaba sin efecto → recordatorios duplicados/spam).
  * Por eso filtramos los manuales en JS y cancelamos por lista de ids.
  */
+/**
+ * Motivos de cancelación automática. Se guardan en `failureReason` para que el panel y el
+ * Copiloto puedan decir POR QUÉ no salió un recordatorio. Que un cliente tenga varias
+ * series canceladas seguidas es normal: cada mensaje suyo cancela la serie pendiente y
+ * cada respuesta del agente programa una nueva (nunca hay dos activas a la vez).
+ */
+export const CANCEL_REASON = {
+  customerReplied: "El cliente respondió",
+  rescheduled: "Se reprogramó tras la respuesta del agente",
+  humanTakeover: "El chat pasó a un asesor",
+  purchased: "El cliente compró",
+  orderPaid: "Se registró el pago del pedido",
+  reset: "Se reinició la conversación",
+  flowContinued: "El flujo continuó",
+  owner: "Cancelado por el dueño",
+  system: "Cancelado por el sistema",
+} as const;
+
 export async function cancelPendingReminders(
   companyId: string,
   customerId: string,
@@ -104,7 +122,8 @@ export async function cancelPendingReminders(
   if (!ids.length) return 0;
   await prisma.scheduledMessage.updateMany({
     where: { id: { in: ids } },
-    data: { status: ScheduledMessageStatus.CANCELLED, ...(opts.reason ? { failureReason: opts.reason } : {}) },
+    // Siempre queda un motivo: una cancelación sin explicación parece un fallo.
+    data: { status: ScheduledMessageStatus.CANCELLED, failureReason: opts.reason || CANCEL_REASON.system },
   });
   return ids.length;
 }

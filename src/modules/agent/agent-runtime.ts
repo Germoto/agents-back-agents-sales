@@ -7,7 +7,7 @@
 import { chatCompletion, type ChatMessage } from "../../lib/openai";
 import { buildSystemPrompt } from "./agent-prompt";
 import { loadExternalNotes } from "./external-notes";
-import { HUMAN_AGENT_TAG, REMINDER_TAG } from "./conversation.service";
+import { HUMAN_AGENT_TAG, REMINDER_TAG, type ConversationState } from "./conversation.service";
 import { buildKnowledgeHint, trailingUserText } from "./faq-match";
 import { toolDefinitionsFor, executeTool, emailDeliveryAvailable, shippingOf, postponeAvailable, reportPaymentForReview, externalOrdersEnabled, agentHttpActionsOf, chatScopeOf, type TurnContext } from "./agent-tools";
 import { currentOrderFor } from "../orders/order-money";
@@ -181,8 +181,82 @@ export function trailingAssistantNote(history: ChatMessage[]): string {
   return (
     "[Sistema: el cliente escribió sus últimos mensajes MIENTRAS respondías, así que tu última respuesta no los tuvo en cuenta. " +
     `Tu último mensaje fue: «${quoted}». NO lo repitas ni lo digas con otras palabras. ` +
-    `Responde solo si el cliente preguntó algo que tus mensajes anteriores no cubren; si ya está cubierto, contesta exactamente ${NO_REPLY_TOKEN} (sin nada más).]`
+    `Si el cliente hizo una PREGUNTA, respóndela siempre en un mensaje corto, aunque creas que tus mensajes anteriores ya lo dicen. ` +
+    `Solo si NO preguntó nada y ya está todo cubierto, contesta exactamente ${NO_REPLY_TOKEN} (sin nada más).]`
   );
+}
+
+const QUESTION_START_RE =
+  /^(que|cual|cuales|cuanto|cuanta|cuantos|cuantas|como|donde|adonde|cuando|quien|quienes|por que|para que|tienes|tienen|tiene|tendras|hay|habra|viene|vienen|trae|traen|incluye|incluyen|puedo|puedes|se puede|sirve|sirven|funciona|funcionan|aceptas|aceptan|envias|envian|haces|hacen|es para|son para)\b/;
+/** Arranques que parecen pregunta y no lo son («que bueno», «cuando cobre te pago»). */
+const NOT_QUESTION_RE =
+  /^(que (bueno|bien|tal|chevere|bacan|pena|lastima|rico|lindo|genial|pase|tengas|te vaya)|como (no|quieras|digas|gustes|tu digas)|cuando (pueda|cobre|tenga|me paguen|llegue|salga|termine)|hay (te|nos|ahi)|tiene razon)\b/;
+
+/**
+ * ¿El texto del cliente es una pregunta? Con signo de interrogación, o empieza con una
+ * palabra de pregunta y trae al menos tres palabras. «ok», «gracias», un emoji o
+ * «mañana te yapeo» no lo son. Puro.
+ */
+export function looksLikeQuestion(text: string | null | undefined): boolean {
+  const t = comparableTextKeepQ((text ?? "").trim());
+  if (!/[a-zñ]{2}/.test(t)) return false;
+  if (/[?¿]/.test(t)) return true;
+  const plain = t.replace(/^(y|pero|oye|disculpa|amigo|bro|hola|buenas)\s+/, "");
+  if (plain.split(" ").length < 3) return false;
+  return QUESTION_START_RE.test(plain) && !NOT_QUESTION_RE.test(plain);
+}
+
+function comparableTextKeepQ(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9ñ?¿\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Pregunta del cliente que quedó sin atender en el turno que corre porque escribió
+ * mientras el bot respondía: se mira la última ráfaga de mensajes suyos. Devuelve el
+ * texto de la pregunta o null. Puro.
+ */
+export function pendingCustomerQuestion(history: ChatMessage[]): string | null {
+  let i = history.length - 1;
+  while (i >= 0 && history[i].role !== "user") i--;
+  let found: string | null = null;
+  for (; i >= 0 && history[i].role === "user"; i--) {
+    const c = history[i].content;
+    if (typeof c === "string" && looksLikeQuestion(c)) found = c.trim();
+  }
+  return found ? found.slice(0, 240) : null;
+}
+
+const questionRetryNote = (question: string) =>
+  `[Sistema: el cliente preguntó «${question}» y todavía no tiene respuesta. Contéstale esa pregunta ahora, en un mensaje corto y con lo que sabes del producto. ` +
+  `No repitas tu mensaje anterior y no contestes ${NO_REPLY_TOKEN}.]`;
+
+const UNANSWERED_QUESTION_EVENT = "pregunta sin respuesta: el cliente preguntó durante la respuesta y el modelo no contestó ni tras el reintento";
+
+/**
+ * El sistema le pidió al cliente un dato para validar su pago (el nombre del titular) y
+ * el cliente acaba de responder con texto: validar no puede depender de que el modelo
+ * se acuerde. `trailingUser` = lo que escribió el cliente después del pedido. Una vez
+ * por pedido (`validationAskForcedAt`). Puro.
+ */
+export function answeredValidationAsk(
+  state: Pick<ConversationState, "lastValidationAsk" | "validationAskForcedAt" | "status">,
+  trailingUser: string,
+  now = Date.now(),
+): boolean {
+  const ask = state.lastValidationAsk;
+  if (!ask?.at || (ask.kind !== "needs_info" && ask.kind !== "confusion")) return false;
+  if (state.validationAskForcedAt === ask.at) return false;
+  const age = now - new Date(ask.at).getTime();
+  if (!(age >= 0 && age <= 30 * 60 * 1000)) return false;
+  const status = state.status ?? "";
+  if (status === "PAGADO" || status === "ENTREGADO" || status === "ASESOR_HUMANO") return false;
+  return /\p{L}{2,}/u.test(trailingUser);
 }
 
 const REPEATED_CLOSING_EVENT = "cierre repetido descartado: el cliente escribió durante la respuesta";
@@ -571,13 +645,23 @@ export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Pr
     await reportPaymentForReview(ctx);
     return "";
   }
-  const forceValidation = shouldForceValidation(ctx);
-  if (forceValidation) {
+  const forceByReceipt = shouldForceValidation(ctx);
+  if (forceByReceipt) {
     ctx.state.receiptAutoHandledAt = ctx.state.lastReceipt?.at ?? new Date().toISOString();
     console.log(
       `[agent] forzando validar_pago (comprobante leído cód=${ctx.state.lastReceipt?.securityCode}) convo=${ctx.conversationId}`,
     );
   }
+  // El sistema pidió el nombre del titular y el cliente respondió: se valida sí o sí
+  // (pasó en prod: dio el nombre, el modelo calló y el pago quedó sin validar).
+  const forceByAsk =
+    !forceByReceipt && !ownerReviewsPayments(ctx.config.payment) && answeredValidationAsk(ctx.state, trailingUserText(history));
+  if (forceByAsk) {
+    ctx.state.validationAskForcedAt = ctx.state.lastValidationAsk?.at ?? null;
+    (ctx.guardEvents ??= []).push("validación forzada: el cliente respondió el dato que se le pidió para validar el pago");
+    console.log(`[agent] forzando validar_pago (dato pedido) convo=${ctx.conversationId}`);
+  }
+  const forceValidation = forceByReceipt || forceByAsk;
 
   // Presentación determinista: lead que llega por un anuncio vinculado a un
   // producto (state.selectedProductId sembrado) y abre el chat por primera vez.
@@ -653,6 +737,16 @@ export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Pr
     console.log(`[agent] historial termina en el bot (cliente escribió durante la respuesta): nota de cierre convo=${ctx.conversationId}`);
   }
 
+  if (forceByAsk) {
+    messages.push({
+      role: "system",
+      content:
+        "El cliente acaba de responder el dato que le pediste para validar su pago. Llama a validar_pago AHORA: en payerName va el nombre del titular TAL COMO lo escribió el cliente en su último mensaje (no lo inventes ni uses el nombre de su perfil).",
+    });
+  }
+  // Pregunta del cliente que llegó mientras el bot respondía: el silencio no se acepta.
+  const pendingQuestion = trailingAssistant ? pendingCustomerQuestion(history) : null;
+  let questionRetried = false;
   let internalNoteRetried = false;
   let toolNameRetried = false;
   let disownRetried = false;
@@ -727,6 +821,15 @@ export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Pr
     // Freno del cierre repetido: en el turno que corre porque el cliente escribió durante
     // la respuesta, un texto igual a uno que el bot ya envió no sale otra vez.
     if (trailingAssistant && final && repeatsRecentBotText(final, history)) {
+      // Repitió el cierre en vez de contestar la pregunta pendiente: un reintento.
+      if (pendingQuestion && !questionRetried && !ctx.outbox.length) {
+        questionRetried = true;
+        (ctx.guardEvents ??= []).push("pregunta pendiente: el modelo repitió su cierre, se le exigió contestar");
+        console.warn(`[agent] pregunta sin respuesta (cierre repetido, reintento) convo=${ctx.conversationId}: ${pendingQuestion.slice(0, 120)}`);
+        messages.push({ role: "assistant", content: final });
+        messages.push({ role: "user", content: questionRetryNote(pendingQuestion) });
+        continue;
+      }
       (ctx.guardEvents ??= []).push(REPEATED_CLOSING_EVENT);
       console.warn(`[agent] cierre repetido descartado (cliente escribió durante la respuesta) convo=${ctx.conversationId}: ${final.slice(0, 160)}`);
       return "";
@@ -869,7 +972,24 @@ export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Pr
     if (internalNoteRetried && !final) return "";
     // Tras la guardia del link, sin nada más que decir, el link enviado es la respuesta.
     if (mpLinkGuardTried && !final && ctx.mpLinkSentThisTurn) return "";
-    if (trailingAssistant && !final) return "";
+    if (trailingAssistant && !final) {
+      // El cliente preguntó algo y el modelo calló: un reintento; si insiste, queda una
+      // nota interna para el dueño (no se inventa una respuesta).
+      if (pendingQuestion && !ctx.outbox.length) {
+        if (!questionRetried) {
+          questionRetried = true;
+          (ctx.guardEvents ??= []).push("pregunta pendiente: el modelo calló, se le exigió contestar");
+          console.warn(`[agent] pregunta sin respuesta (silencio, reintento) convo=${ctx.conversationId}: ${pendingQuestion.slice(0, 120)}`);
+          messages.push({ role: "assistant", content: (res.content ?? "").trim() || NO_REPLY_TOKEN });
+          messages.push({ role: "user", content: questionRetryNote(pendingQuestion) });
+          continue;
+        }
+        (ctx.guardEvents ??= []).push(UNANSWERED_QUESTION_EVENT);
+        (ctx.systemNotes ??= []).push(`❓ El cliente preguntó «${pendingQuestion.slice(0, 160)}» mientras el agente le respondía, y el agente no le contestó. Conviene responderle a mano.`);
+        console.warn(`[agent] pregunta sin respuesta tras el reintento convo=${ctx.conversationId}: ${pendingQuestion.slice(0, 120)}`);
+      }
+      return "";
+    }
     // El modelo eligió el silencio (palabra clave): se respeta, sin el genérico.
     if (silent && !final) {
       console.log(`[agent] turno en silencio por decisión del modelo convo=${ctx.conversationId}`);

@@ -67,6 +67,8 @@ import { resolveCompanyIdByPhone } from "../public-payments/public-payments.serv
 import { getLinkedPhone } from "../whatsapp-config/whatsapp-config.service";
 import {
   scheduleReminder,
+  CANCEL_REASON,
+  FOLLOWUP_TYPES,
   cancelPendingReminders,
   lastSentSequenceStep,
   minutesFromNow,
@@ -619,7 +621,7 @@ export async function handleInbound(inbound: InboundMessage): Promise<void> {
       ScheduledMessageType.OFFER_COUNTDOWN,
       ScheduledMessageType.POST_SALE,
       ScheduledMessageType.CUSTOM,
-    ]);
+    ], { reason: CANCEL_REASON.reset });
     const sender = await loadWhatsappSender(companyId);
     if (sender) {
       try {
@@ -686,7 +688,7 @@ export async function handleInbound(inbound: InboundMessage): Promise<void> {
     ...((config as any).business?.botMode === "FLOW" || (config as any).business?.botMode === "HYBRID"
       ? [ScheduledMessageType.FLOW_TIMEOUT, ScheduledMessageType.CUSTOM]
       : []),
-  ]);
+  ], { reason: CANCEL_REASON.customerReplied });
 
   // Si la conversación está en manos de un humano, el bot no responde; se avisa
   // al dueño (con freno anti-spam) para que no se pierda el mensaje.
@@ -1068,7 +1070,7 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
   await cancelPendingReminders(companyId, customerId, [
     ScheduledMessageType.ABANDONED_CART,
     ScheduledMessageType.LEFT_ON_READ,
-  ]);
+  ], { reason: CANCEL_REASON.rescheduled });
 
   // Recordatorios solicitados por el modelo (clampeados a horario hábil)
   for (const r of ctx.reminders) {
@@ -1767,6 +1769,44 @@ async function getPurchasedProductIds(companyId: string, customerId: string): Pr
     if (r.productId) ids.add(r.productId);
   }
   return [...ids];
+}
+
+/** Ventana en la que todavía tiene sentido reponer el seguimiento al reactivar el bot. */
+const RESUME_FOLLOWUPS_WINDOW_MS = 72 * 60 * 60 * 1000;
+
+/**
+ * ¿Se repone el seguimiento al devolver el chat al bot? Solo si el cliente escribió hace
+ * poco y no tiene ya ningún seguimiento pendiente (tampoco uno manual: no se encima). Puro.
+ */
+export function shouldResumeFollowups(input: { lastCustomerMessageAt: Date | null; pendingFollowups: number; now?: Date }): boolean {
+  if (input.pendingFollowups > 0 || !input.lastCustomerMessageAt) return false;
+  const age = (input.now ?? new Date()).getTime() - input.lastCustomerMessageAt.getTime();
+  return age >= 0 && age <= RESUME_FOLLOWUPS_WINDOW_MS;
+}
+
+/**
+ * Al pasar un chat a un asesor se cancelan sus recordatorios; al devolverlo al bot nadie
+ * los reponía y el cliente quedaba sin ningún seguimiento (pasó en prod). Aquí se vuelve a
+ * programar la serie normal. Los filtros de siempre (compró, pidió no ser contactado,
+ * estado terminal) los aplica scheduleAutoReminders. Nunca lanza.
+ */
+export async function resumeFollowups(companyId: string, conversationId: string): Promise<boolean> {
+  try {
+    const convo = await prisma.conversation.findFirst({ where: { id: conversationId, companyId }, select: { customerId: true, state: true, botPaused: true } });
+    if (!convo || convo.botPaused) return false;
+    const [lastUser, pending] = await Promise.all([
+      prisma.conversationMessage.findFirst({ where: { conversationId, role: "USER" }, orderBy: { createdAt: "desc" }, select: { createdAt: true } }),
+      prisma.scheduledMessage.count({ where: { companyId, customerId: convo.customerId, status: "PENDING", type: { in: FOLLOWUP_TYPES } } }),
+    ]);
+    if (!shouldResumeFollowups({ lastCustomerMessageAt: lastUser?.createdAt ?? null, pendingFollowups: pending })) return false;
+    const config = await buildBotConfig(companyId);
+    await scheduleAutoReminders(companyId, convo.customerId, conversationId, ((convo.state as ConversationState | null) ?? {}) as ConversationState, config);
+    console.log(`[agent] seguimiento repuesto al reactivar el bot convo=${conversationId}`);
+    return true;
+  } catch (err) {
+    console.warn("[agent] no se pudo reponer el seguimiento al reactivar:", err instanceof Error ? err.message : err);
+    return false;
+  }
 }
 
 /**

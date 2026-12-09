@@ -26,7 +26,7 @@ import {
   transcribeConversationMessage,
   listStarredMessages,
 } from "./conversation.service";
-import { cancelPendingReminders } from "../scheduler/scheduler.service";
+import { CANCEL_REASON, cancelPendingReminders } from "../scheduler/scheduler.service";
 import { touchStickerByUrl } from "../stickers/stickers.service";
 
 export const listConversationsController = asyncHandler(async (req: Request, res: Response) => {
@@ -244,6 +244,6 @@ export const resetConversationController = asyncHandler(async (req: Request, res
     ScheduledMessageType.OFFER_COUNTDOWN,
     ScheduledMessageType.POST_SALE,
     ScheduledMessageType.CUSTOM,
-  ]);
+  ], { reason: CANCEL_REASON.reset });
   res.json({ success: true });
 });

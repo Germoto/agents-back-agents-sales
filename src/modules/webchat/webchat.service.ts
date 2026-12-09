@@ -18,7 +18,7 @@ import { normalizePhone, recordMessage, type ConversationState } from "../agent/
 import { scheduleTurn, processInboundReceiptImage } from "../agent/agent.service";
 import { notifyHumanChatMessage } from "../agent/human-chat-alert";
 import { buildBotConfig } from "../bot/bot.service";
-import { cancelPendingReminders } from "../scheduler/scheduler.service";
+import { CANCEL_REASON, cancelPendingReminders } from "../scheduler/scheduler.service";
 import { getEntitlements } from "../billing/entitlements";
 import { gateNewLead } from "../billing/billing.service";
 import { isPlatformSalesCompany } from "../platform-config/platform-config.service";
@@ -270,7 +270,7 @@ export async function postVisitorMessage(session: WebchatJwtPayload, message: st
   await cancelPendingReminders(session.companyId, convo.customerId, [
     ScheduledMessageType.LEFT_ON_READ,
     ScheduledMessageType.ABANDONED_CART,
-  ]).catch(() => undefined);
+  ], { reason: CANCEL_REASON.customerReplied }).catch(() => undefined);
 
   // En atención humana el bot no responde: el mensaje queda en el panel y se
   // avisa al dueño por WhatsApp (con freno anti-spam).
@@ -360,7 +360,7 @@ export async function postVisitorImage(
   await cancelPendingReminders(session.companyId, convo.customerId, [
     ScheduledMessageType.LEFT_ON_READ,
     ScheduledMessageType.ABANDONED_CART,
-  ]).catch(() => undefined);
+  ], { reason: CANCEL_REASON.customerReplied }).catch(() => undefined);
 
   if (!convo.botPaused) {
     scheduleTurn({

@@ -10,7 +10,7 @@ import { AppError } from "../../lib/app-error";
 import {
   listPendingReminders,
   cancelReminderById,
-  cancelPendingReminders,
+  CANCEL_REASON, cancelPendingReminders,
   cancelRemindersByIds,
   updateScheduledReminder,
   FOLLOWUP_TYPES,
@@ -77,6 +77,6 @@ export const cancelClientRemindersController = asyncHandler(async (req: Request,
   const companyId = req.user!.companyId;
   const customerId = String(req.body?.customerId ?? "").trim();
   if (!customerId) throw new AppError("Falta customerId", 400);
-  await cancelPendingReminders(companyId, customerId, FOLLOWUP_TYPES);
+  await cancelPendingReminders(companyId, customerId, FOLLOWUP_TYPES, { reason: CANCEL_REASON.owner });
   res.json({ success: true });
 });

@@ -14,7 +14,7 @@ import { loadWhatsappSender, sendText, webSender } from "../agent/outbound";
 import { assignAndBuildDelivery, autoSaleNotice, muteCustomerToHuman } from "../agent/agent-tools";
 import { flushOutbox, gapMsFor } from "../agent/delivery";
 import { getConversationRuntime, recordMessage, saveState, type ConversationState } from "../agent/conversation.service";
-import { cancelPendingReminders } from "../scheduler/scheduler.service";
+import { CANCEL_REASON, cancelPendingReminders } from "../scheduler/scheduler.service";
 import { markFollowupReset } from "../scheduler/smart-followup";
 import { clearMpLinkState } from "../agent/payment-methods";
 import { confirmOwnerReviewedPayment } from "../orders/order-notify.service";
@@ -121,7 +121,7 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
     ScheduledMessageType.ABANDONED_CART,
     ScheduledMessageType.LEFT_ON_READ,
     ScheduledMessageType.OFFER_COUNTDOWN,
-  ]).catch(() => undefined);
+  ], { reason: CANCEL_REASON.purchased }).catch(() => undefined);
   await recordMessage({
     ...ids,
     role: "SYSTEM",
