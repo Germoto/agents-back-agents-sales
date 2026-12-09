@@ -204,6 +204,8 @@ export async function assignSubscription(companyId: string, planId: string, mont
     include: SUB_INCLUDE,
   });
   invalidateEntitlements(companyId);
+  // Biblioteca: lo importado en prueba sin la entrega se completa al nacer un plan pagado.
+  void import("../product-library/product-library.service").then((m) => m.completePendingDeliveries(companyId)).catch(() => undefined);
   const balances = await walletBalances([companyId]);
   return mapSubscription(sub, balances.get(companyId) ?? 0);
 }
@@ -385,6 +387,8 @@ export async function updateCustomSubscriptionPlan(
     data: customPlanData({ ...input, companyId, months: sub.months }, sub.company.name),
   });
   invalidateEntitlements(companyId);
+  // Biblioteca: lo importado en prueba sin la entrega se completa al nacer un plan pagado.
+  void import("../product-library/product-library.service").then((m) => m.completePendingDeliveries(companyId)).catch(() => undefined);
   const fresh = await prisma.companySubscription.findUnique({
     where: { companyId },
     include: SUB_INCLUDE,

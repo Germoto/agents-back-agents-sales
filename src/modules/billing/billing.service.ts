@@ -232,6 +232,8 @@ export async function redeemVoucher(companyId: string, userId: string, code: str
   });
 
   invalidateEntitlements(companyId);
+  // Biblioteca: lo importado en prueba sin la entrega se completa al nacer un plan pagado.
+  void import("../product-library/product-library.service").then((m) => m.completePendingDeliveries(companyId)).catch(() => undefined);
   return result;
 }
 

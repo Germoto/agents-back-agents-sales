@@ -15,7 +15,7 @@ import fsp from "fs/promises";
 import path from "path";
 import crypto from "crypto";
 import { z } from "zod";
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
 import { env } from "../../config/env";
@@ -26,7 +26,7 @@ import { createProduct } from "../products/products.service";
 import { buildImportCandidate, safeExtension, uniqueSlug, uploadsRoot, urlToStoragePath, walkStrings, type ImportUrlMap } from "../products/product-transfer.service";
 import { copyResourcesToCompany } from "./product-library-resources";
 import { accessView, commerceContext, ensureUnlocked, salesByLibraryProduct } from "./product-library-commerce";
-import { HEAVY_PRODUCT_BYTES, LIBRARY_VERTICAL, NEXT_STEPS, PERSONAL_DATA_NOTICE, VISIBILITY_MODES, asLeaks, asManifest, asSummary, createInstallGate, findSourceLeaks, isVisibleTo, stripSourceIdentity, summarizeProduct, type LibraryManifest, type LibraryMediaEntry, type SourceLeak } from "./product-library.core";
+import { HEAVY_PRODUCT_BYTES, LIBRARY_VERTICAL, NEXT_STEPS, NEXT_STEPS_PARTIAL, PARTIAL_NOTICE, PERSONAL_DATA_NOTICE, asDeliveryTemplate, findLooseDownloadLinks, heldFileNames, mergeDelivery, splitDelivery, VISIBILITY_MODES, asLeaks, asManifest, asSummary, createInstallGate, findSourceLeaks, isVisibleTo, stripSourceIdentity, summarizeProduct, type LibraryManifest, type LibraryMediaEntry, type SourceLeak } from "./product-library.core";
 
 const LIB_SUBDIR = ["platform", "product-library"] as const;
 const baseUrl = () => env.PUBLIC_BASE_URL.replace(/\/$/, "");
@@ -52,7 +52,7 @@ export async function linkOrCopy(src: string, dest: string): Promise<"link" | "c
 
 interface Snapshot {
   manifest: LibraryManifest;
-  summary: ReturnType<typeof summarizeProduct> & { datosDelOrigen: SourceLeak[] };
+  summary: ReturnType<typeof summarizeProduct> & { datosDelOrigen: SourceLeak[]; enlacesFuera: string[] };
   mediaBytes: number;
   name: string;
   shortDescription: string;
@@ -126,7 +126,7 @@ async function takeSnapshot(libraryId: string, companyId: string, productId: str
 
   return {
     manifest: { product: rewritten, media },
-    summary: { ...summarizeProduct(rewritten, { privadosOmitidos: privados, multimediaFaltante: missing }), datosDelOrigen },
+    summary: { ...summarizeProduct(rewritten, { privadosOmitidos: privados, multimediaFaltante: missing }), datosDelOrigen, enlacesFuera: findLooseDownloadLinks(rewritten) },
     mediaBytes,
     name: row.name,
     shortDescription: row.shortDescription,
@@ -170,13 +170,16 @@ const adminSelect = {
   offerEndsAt: true,
   includedPlanIds: true,
   showInLanding: true,
+  trialPricePen: true,
+  heldFiles: true,
+  manifest: true,
 } satisfies Prisma.LibraryProductSelect;
 
 export async function listLibraryAdmin() {
   const rows = await prisma.libraryProduct.findMany({ select: adminSelect, orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }] });
   const sales = await salesByLibraryProduct(rows.map((r) => r.id));
   const [installs, companies, sources] = await Promise.all([
-    prisma.installedLibraryProduct.findMany({ where: { libraryProductId: { in: rows.map((r) => r.id) } }, select: { libraryProductId: true, companyId: true } }),
+    prisma.installedLibraryProduct.findMany({ where: { libraryProductId: { in: rows.map((r) => r.id) } }, select: { libraryProductId: true, companyId: true, deliveryPending: true } }),
     prisma.company.findMany({ where: { id: { in: rows.flatMap((r) => (r.sourceCompanyId ? [r.sourceCompanyId] : [])) } }, select: { id: true, name: true } }),
     prisma.product.findMany({ where: { id: { in: rows.flatMap((r) => (r.sourceProductId ? [r.sourceProductId] : [])) } }, select: { id: true, updatedAt: true } }),
   ]);
@@ -188,10 +191,19 @@ export async function listLibraryAdmin() {
   }
   const companyName = new Map(companies.map((c) => [c.id, c.name]));
   const sourceUpdated = new Map(sources.map((p) => [p.id, p.updatedAt]));
-  return rows.map(({ companies: visibilityRows, ...r }) => {
+  return rows.map(({ companies: visibilityRows, manifest, heldFiles, ...r }) => {
     const updated = r.sourceProductId ? sourceUpdated.get(r.sourceProductId) : undefined;
+    const product = asManifest(manifest).product;
+    const held = new Set(heldFileNames(product, heldFiles));
+    const summaryRaw = (r.summary && typeof r.summary === "object" ? r.summary : {}) as Record<string, unknown>;
     return {
       ...r,
+      trialPricePen: r.trialPricePen === null ? null : Number(r.trialPricePen),
+      // Archivos de la copia y cuáles NO se entregan a una cuenta en prueba.
+      archivos: (Array.isArray(product.files) ? (product.files as Array<Record<string, unknown>>) : []).map((f) => ({ nombre: String(f.originalName ?? ""), tipo: String(f.type ?? ""), size: Number(f.size) || 0, retenido: held.has(String(f.originalName ?? "")) })),
+      retencionManual: Array.isArray(heldFiles),
+      enlacesFuera: Array.isArray(summaryRaw.enlacesFuera) ? (summaryRaw.enlacesFuera as unknown[]).filter((c): c is string => typeof c === "string") : [],
+      sinEntrega: installs.filter((i) => i.libraryProductId === r.id && i.deliveryPending).length,
       summary: asSummary(r.summary),
       datosDelOrigen: asLeaks(r.summary),
       pricePen: r.pricePen === null ? null : Number(r.pricePen),
@@ -411,7 +423,7 @@ export async function listLibraryForCompany(companyId: string) {
   const company = await assertLibraryAccess(companyId);
   const all = await prisma.libraryProduct.findMany({
     where: { published: true },
-    select: { id: true, slug: true, name: true, description: true, category: true, coverUrl: true, suggestedPrice: true, currency: true, version: true, summary: true, visibility: true, sourceCompanyId: true, access: true, pricePen: true, offerPricePen: true, offerEndsAt: true, includedPlanIds: true, companies: { select: { companyId: true } }, _count: { select: { resources: true } } },
+    select: { id: true, slug: true, name: true, description: true, category: true, coverUrl: true, suggestedPrice: true, currency: true, version: true, summary: true, visibility: true, sourceCompanyId: true, access: true, pricePen: true, offerPricePen: true, offerEndsAt: true, includedPlanIds: true, trialPricePen: true, companies: { select: { companyId: true } }, _count: { select: { resources: true } } },
     orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
   });
   const rows = all
@@ -423,11 +435,11 @@ export async function listLibraryForCompany(companyId: string) {
   const productByLib = new Map<string, string>();
   for (const i of installs) if (i.libraryProductId && i.productId && alive.has(i.productId)) productByLib.set(i.libraryProductId, i.productId);
   const commerce = await commerceContext(companyId);
-  return rows.map(({ _count, summary, access, pricePen, offerPricePen, offerEndsAt, includedPlanIds, ...r }) => ({
+  return rows.map(({ _count, summary, access, pricePen, offerPricePen, offerEndsAt, includedPlanIds, trialPricePen, ...r }) => ({
     ...r,
     summary: asSummary(summary),
     // Gratis, comprado, incluido en su plan o de pago (con el precio vigente en soles).
-    acceso: accessView({ id: r.id, name: r.name, access, pricePen, offerPricePen, offerEndsAt, includedPlanIds }, commerce),
+    acceso: accessView({ id: r.id, name: r.name, access, pricePen, offerPricePen, offerEndsAt, includedPlanIds, trialPricePen }, commerce),
     saldoPen: commerce.balancePen,
     recursosExtra: _count.resources,
     // Ya lo agregó y el producto sigue en su catálogo.
@@ -440,7 +452,7 @@ export async function listLibraryForCompany(companyId: string) {
  * Agrega un producto de la biblioteca al catálogo del negocio. Nace APAGADO.
  * Una importación a la vez por negocio; si algo falla no queda nada a medias.
  */
-export async function installLibraryProduct(companyId: string, libraryId: string, installedBy: string, pay: { cupon?: string | null; expectedPrice?: number | null } = {}) {
+export async function installLibraryProduct(companyId: string, libraryId: string, installedBy: string, pay: { cupon?: string | null; expectedPrice?: number | null; completo?: boolean } = {}) {
   const company = await assertLibraryAccess(companyId);
   return gate.run(
     companyId,
@@ -455,6 +467,15 @@ export async function installLibraryProduct(companyId: string, libraryId: string
       // fallara después, el desbloqueo se conserva y se reintenta sin pagar de nuevo.
       const unlock = await ensureUnlocked(companyId, installedBy, lib, pay);
       const manifest = asManifest(lib.manifest);
+      // Cuenta en prueba: llega todo menos la entrega, con una plantilla en su lugar.
+      const partial = unlock.entrega === "sin_entrega" ? splitDelivery(manifest.product, heldFileNames(manifest.product, lib.heldFiles), lib.name) : null;
+      const sourceProduct = partial ? partial.product : manifest.product;
+      // Solo viaja la multimedia que el producto resultante usa (la de la entrega retenida no).
+      const needed = new Set<string>();
+      walkStrings(sourceProduct, (v) => {
+        if (manifest.media[v]) needed.add(v);
+        return undefined;
+      });
 
       const destDir = path.join(uploadsRoot(), "products", companyId);
       await fsp.mkdir(destDir, { recursive: true });
@@ -465,6 +486,7 @@ export async function installLibraryProduct(companyId: string, libraryId: string
       try {
         // Multimedia: de uno en uno, enlace duro (o copia) con nombre nuevo del servidor.
         for (const [url, entry] of Object.entries(manifest.media)) {
+          if (!needed.has(url)) continue;
           const newName = `${crypto.randomUUID()}${safeExtension(entry.file)}`;
           const destAbs = path.join(destDir, newName);
           try {
@@ -478,7 +500,7 @@ export async function installLibraryProduct(companyId: string, libraryId: string
           urlMap.set(url, { newUrl: `${baseUrl()}/uploads/${newStoragePath}`, newStoragePath });
         }
 
-        const rewritten = walkStrings(manifest.product, (s) => {
+        const rewritten = walkStrings(sourceProduct, (s) => {
           const mapped = urlMap.get(s);
           if (mapped) return mapped.newUrl;
           if (manifest.media[s]) return "";
@@ -509,7 +531,10 @@ export async function installLibraryProduct(companyId: string, libraryId: string
         throw new AppError("No se pudo agregar el producto. Inténtalo de nuevo.", 500);
       }
 
-      await prisma.installedLibraryProduct.create({ data: { companyId, libraryProductId: lib.id, productId, name: lib.name, version: lib.version, installedBy } });
+      const install = await prisma.installedLibraryProduct.create({
+        data: { companyId, libraryProductId: lib.id, productId, name: lib.name, version: lib.version, installedBy, deliveryPending: Boolean(partial), ...(partial ? { deliveryTemplate: partial.template as unknown as Prisma.InputJsonValue } : {}) },
+        select: { id: true },
+      });
       // Recursos extra → kit de marketing del negocio. Si falla, el producto ya quedó bien: solo se avisa.
       let recursosExtra = 0;
       try {
@@ -530,8 +555,202 @@ export async function installLibraryProduct(companyId: string, libraryId: string
         saldoPen: unlock.saldoPen,
         via: unlock.via,
         aviso: PERSONAL_DATA_NOTICE,
-        siguientes: NEXT_STEPS,
+        siguientes: partial ? NEXT_STEPS_PARTIAL : NEXT_STEPS,
+        // Sin la entrega: el negocio debe saberlo (y cómo se completa).
+        entrega: unlock.entrega,
+        instalacionId: install.id,
+        avisoEntrega: partial ? PARTIAL_NOTICE : null,
+        precioCompletar: partial && Number(lib.trialPricePen) > 0 ? Number(lib.trialPricePen) : null,
       };
     },
   );
+}
+
+// ---------------------------------------------------------------------------
+// Entrega pendiente (productos importados en prueba)
+// ---------------------------------------------------------------------------
+
+/** Productos del negocio que llegaron sin la entrega y aún no se completan. */
+export async function listPendingDeliveries(companyId: string) {
+  if (!(await hasLibraryAccess(companyId))) return [];
+  const rows = await prisma.installedLibraryProduct.findMany({
+    where: { companyId, deliveryPending: true, productId: { not: null } },
+    select: { id: true, productId: true, name: true, libraryProductId: true, libraryProduct: { select: { trialPricePen: true } } },
+  });
+  if (!rows.length) return [];
+  const alive = new Set((await prisma.product.findMany({ where: { companyId, id: { in: rows.map((r) => r.productId!) } }, select: { id: true } })).map((p) => p.id));
+  const commerce = await commerceContext(companyId);
+  return rows
+    .filter((r) => alive.has(r.productId!))
+    .map((r) => {
+      const price = r.libraryProduct && Number(r.libraryProduct.trialPricePen) > 0 ? Number(r.libraryProduct.trialPricePen) : null;
+      return {
+        instalacionId: r.id,
+        productId: r.productId!,
+        name: r.name,
+        // Ya tiene plan (o lo compró): se completa sin pagar.
+        gratis: commerce.paidPlan || (r.libraryProductId ? commerce.owned.has(r.libraryProductId) : false),
+        precioCompletar: price,
+        disponible: Boolean(r.libraryProductId),
+        saldoPen: commerce.balancePen,
+      };
+    });
+}
+
+const fileType = (v: unknown) => (["IMAGE", "PDF", "VIDEO", "AUDIO", "OTHER"].includes(String(v)) ? (String(v) as "IMAGE" | "PDF" | "VIDEO" | "AUDIO" | "OTHER") : "OTHER");
+
+/**
+ * Completa la entrega de un producto importado en prueba. `auto` = sin cobrar: solo actúa
+ * si el negocio ya tiene derecho (plan pagado o comprado) y devuelve null si aún no.
+ * Respeta lo que el negocio escribió: rellena solo lo vacío o lo que sigue como plantilla.
+ */
+export async function completeDelivery(companyId: string, installId: string, userId: string, pay: { cupon?: string | null; expectedPrice?: number | null } = {}, opts: { auto?: boolean } = {}) {
+  await assertLibraryAccess(companyId);
+  return gate.run(
+    companyId,
+    () => new AppError("Ya hay una importación en curso. Espera a que termine.", 409),
+    async () => {
+      const inst = await prisma.installedLibraryProduct.findFirst({ where: { id: installId, companyId, deliveryPending: true } });
+      if (!inst?.productId) throw new AppError("Ese producto ya tiene su entrega completa", 404);
+      const product = await prisma.product.findFirst({ where: { id: inst.productId, companyId }, include: { digitalDelivery: true, files: true } });
+      if (!product) {
+        await prisma.installedLibraryProduct.update({ where: { id: inst.id }, data: { deliveryPending: false } });
+        throw new AppError("Ese producto ya no está en tu catálogo", 404);
+      }
+      const lib = inst.libraryProductId ? await prisma.libraryProduct.findUnique({ where: { id: inst.libraryProductId } }) : null;
+      if (!lib) throw new AppError("Este producto ya no está en la biblioteca, así que su entrega no se puede completar. Escribe la tuya en la pestaña Entrega.", 409, { code: "LIBRARY_GONE" });
+
+      const unlock = await ensureUnlocked(companyId, userId, lib, { ...pay, completo: !opts.auto });
+      if (unlock.entrega !== "completa") return null;
+
+      const manifest = asManifest(lib.manifest);
+      const held = heldFileNames(manifest.product, lib.heldFiles);
+      const heldSet = new Set(held);
+      const realPart = {
+        digitalDelivery: manifest.product.digitalDelivery ?? null,
+        files: (Array.isArray(manifest.product.files) ? (manifest.product.files as Array<Record<string, unknown>>) : []).filter((f) => heldSet.has(String(f.originalName ?? ""))),
+      };
+      const needed = new Set<string>();
+      walkStrings(realPart, (v) => {
+        if (manifest.media[v]) needed.add(v);
+        return undefined;
+      });
+
+      const destDir = path.join(uploadsRoot(), "products", companyId);
+      await fsp.mkdir(destDir, { recursive: true });
+      const urlMap: ImportUrlMap = new Map();
+      const created = new Map<string, string>();
+      let faltantes = 0;
+      try {
+        for (const url of needed) {
+          const entry = manifest.media[url];
+          const newName = `${crypto.randomUUID()}${safeExtension(entry.file)}`;
+          const destAbs = path.join(destDir, newName);
+          try {
+            await linkOrCopy(path.join(libDir(lib.id), entry.file), destAbs);
+          } catch {
+            faltantes++;
+            continue;
+          }
+          const newStoragePath = `products/${companyId}/${newName}`;
+          const newUrl = `${baseUrl()}/uploads/${newStoragePath}`;
+          created.set(newUrl, destAbs);
+          urlMap.set(url, { newUrl, newStoragePath });
+        }
+        const real = walkStrings(realPart, (v) => {
+          const mapped = urlMap.get(v);
+          if (mapped) return mapped.newUrl;
+          if (manifest.media[v]) return "";
+          return undefined;
+        }) as { digitalDelivery: unknown; files: Array<Record<string, unknown>> };
+        // Un archivo cuya copia falló no se agrega (quedaría sin URL).
+        real.files = real.files.filter((f) => typeof f.url === "string" && created.has(f.url));
+
+        const merge = mergeDelivery({ digitalDelivery: product.digitalDelivery, files: product.files }, asDeliveryTemplate(inst.deliveryTemplate), real, held);
+        const storageByUrl = new Map([...urlMap.values()].map((m) => [m.newUrl, m.newStoragePath]));
+        const lastOrder = product.files.reduce((m, f) => Math.max(m, f.sortOrder), -1);
+        await prisma.$transaction(async (tx) => {
+          if (product.digitalDelivery && Object.keys(merge.delivery).length) {
+            await tx.digitalDelivery.update({ where: { productId: product.id }, data: merge.delivery as Prisma.DigitalDeliveryUncheckedUpdateInput });
+          }
+          for (const [i, f] of merge.files.entries()) {
+            await tx.productFile.create({
+              data: {
+                productId: product.id,
+                type: fileType(f.type),
+                url: String(f.url),
+                storagePath: storageByUrl.get(String(f.url)) ?? "",
+                originalName: String(f.originalName ?? ""),
+                extension: String(f.extension ?? ""),
+                mimeType: String(f.mimeType ?? ""),
+                size: Number(f.size) || 0,
+                description: String(f.description ?? ""),
+                sortOrder: lastOrder + 1 + i,
+                showInPresentation: f.showInPresentation !== false,
+                sendByEmail: f.sendByEmail === true,
+              },
+            });
+          }
+          await tx.installedLibraryProduct.update({ where: { id: inst.id }, data: { deliveryPending: false } });
+        });
+
+        // Lo copiado que al final no se usó (el negocio ya tenía su propia entrega) se borra.
+        const used = new Set<string>();
+        walkStrings({ d: merge.delivery, f: merge.files }, (v) => {
+          if (created.has(v)) used.add(v);
+          return undefined;
+        });
+        for (const [url, abs] of created) if (!used.has(url)) await fsp.unlink(abs).catch(() => undefined);
+
+        return {
+          productId: product.id,
+          name: product.name,
+          enlace: merge.enlace,
+          mensajes: merge.mensajes,
+          archivos: merge.files.length,
+          respetados: merge.respetados,
+          avisos: faltantes ? ["Un archivo de la entrega no se pudo traer."] : [],
+          cobradoPen: unlock.cobradoPen,
+          saldoPen: unlock.saldoPen,
+          via: unlock.via,
+        };
+      } catch (err) {
+        for (const abs of created.values()) await fsp.unlink(abs).catch(() => undefined);
+        if (err instanceof AppError) throw err;
+        console.error(`[product-library] no se pudo completar la entrega de «${inst.name}» en ${companyId}:`, err instanceof Error ? err.message : err);
+        throw new AppError(unlock.cobradoPen > 0 ? "Tu compra quedó registrada, pero no se pudo completar la entrega. Vuelve a intentarlo: no se te cobrará de nuevo." : "No se pudo completar la entrega. Inténtalo de nuevo.", 500);
+      }
+    },
+  );
+}
+
+/**
+ * Completa, sin cobrar, todo lo pendiente a lo que el negocio ya tiene derecho. Se llama
+ * cuando nace un plan pagado y al abrir Productos. Nunca lanza.
+ */
+export async function completePendingDeliveries(companyId: string): Promise<number> {
+  let done = 0;
+  try {
+    const pending = (await listPendingDeliveries(companyId)).filter((p) => p.gratis && p.disponible);
+    for (const p of pending) {
+      const r = await completeDelivery(companyId, p.instalacionId, "sistema", {}, { auto: true }).catch((err) => {
+        console.error(`[product-library] entrega pendiente de «${p.name}» en ${companyId}:`, err instanceof Error ? err.message : err);
+        return null;
+      });
+      if (r) done++;
+    }
+  } catch (err) {
+    console.error(`[product-library] revisión de entregas pendientes en ${companyId}:`, err instanceof Error ? err.message : err);
+  }
+  return done;
+}
+
+export const heldFilesSchema = z.object({ archivos: z.array(z.string().max(300)).max(500).nullable() });
+
+/** Qué archivos cuentan como «de entrega» (null = volver a la regla automática). */
+export async function setLibraryHeldFiles(id: string, input: z.infer<typeof heldFilesSchema>) {
+  const current = await prisma.libraryProduct.findUnique({ where: { id }, select: { id: true } });
+  if (!current) throw new AppError("Ese producto ya no está en la biblioteca", 404);
+  await prisma.libraryProduct.update({ where: { id }, data: { heldFiles: input.archivos === null ? Prisma.DbNull : input.archivos } });
+  return { success: true };
 }

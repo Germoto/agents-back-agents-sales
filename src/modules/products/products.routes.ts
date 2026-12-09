@@ -14,7 +14,7 @@ import {
   importZipMiddleware,
 } from "./product-transfer.controller";
 import { confirmImportBodySchema } from "./product-transfer.schemas";
-import { installLibraryProduct, listLibraryForCompany } from "../product-library/product-library.service";
+import { completeDelivery, completePendingDeliveries, installLibraryProduct, listLibraryForCompany, listPendingDeliveries } from "../product-library/product-library.service";
 import { deleteMarketingResource, listMarketingKit } from "../product-library/product-library-resources";
 
 const router = Router();
@@ -36,9 +36,26 @@ router.get(
 );
 router.post(
   "/library/:id/install",
+  validate({ params: z.object({ id: z.string().uuid() }), body: z.object({ cupon: z.string().trim().max(60).optional(), precioAceptado: z.number().min(0).max(100000).optional(), completo: z.boolean().optional() }) }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.status(201).json({ success: true, data: await installLibraryProduct(req.user!.companyId, String(req.params.id), req.user!.id, { cupon: req.body?.cupon, expectedPrice: req.body?.precioAceptado, completo: req.body?.completo === true }) });
+  }),
+);
+// Productos importados en prueba sin la entrega. Al consultarlos se completan solos los
+// que ya tienen derecho (plan pagado), por si el enganche del pago no corrió.
+router.get(
+  "/library/pending",
+  asyncHandler(async (req: Request, res: Response) => {
+    const companyId = req.user!.companyId;
+    const completados = await completePendingDeliveries(companyId);
+    res.json({ success: true, data: { completados, pendientes: await listPendingDeliveries(companyId) } });
+  }),
+);
+router.post(
+  "/library/installed/:id/complete",
   validate({ params: z.object({ id: z.string().uuid() }), body: z.object({ cupon: z.string().trim().max(60).optional(), precioAceptado: z.number().min(0).max(100000).optional() }) }),
   asyncHandler(async (req: Request, res: Response) => {
-    res.status(201).json({ success: true, data: await installLibraryProduct(req.user!.companyId, String(req.params.id), req.user!.id, { cupon: req.body?.cupon, expectedPrice: req.body?.precioAceptado }) });
+    res.json({ success: true, data: await completeDelivery(req.user!.companyId, String(req.params.id), req.user!.id, { cupon: req.body?.cupon, expectedPrice: req.body?.precioAceptado }) });
   }),
 );
 // Kit de marketing: recursos extra recibidos con los productos de la biblioteca.

@@ -301,3 +301,175 @@ export function accessKind(lib: PriceFields & { includedPlanIds: string[] }, ctx
   if (ctx.planId && lib.includedPlanIds.includes(ctx.planId)) return "incluido";
   return "pago";
 }
+
+// ---------------------------------------------------------------------------
+// Entrega retenida en cuentas de prueba
+// ---------------------------------------------------------------------------
+
+/** completa = llega todo; sin_entrega = llega con plantilla y se completa después. */
+export type DeliveryMode = "completa" | "sin_entrega";
+
+/**
+ * Un producto GRATUITO llega sin la entrega a una cuenta en prueba. Con plan pagado, ya
+ * comprado o incluido en su plan llega completo. Los de pago no cambian: se paga primero.
+ */
+export function deliveryMode(tipo: AccessKind, paidPlan: boolean): DeliveryMode {
+  return tipo === "gratis" && !paidPlan ? "sin_entrega" : "completa";
+}
+
+type Rec = Record<string, unknown>;
+const rec = (v: unknown): Rec => (v && typeof v === "object" && !Array.isArray(v) ? (v as Rec) : {});
+const str = (v: unknown): string => (typeof v === "string" ? v : "");
+const list = (v: unknown): Rec[] => (Array.isArray(v) ? v.map(rec) : []);
+
+/** Archivos que parecen «de entrega»: los que van en el correo y los documentos (PDF, zip…). */
+export function guessHeldFiles(files: unknown): string[] {
+  return [...new Set(list(files).filter((f) => f.sendByEmail === true || f.type === "PDF" || f.type === "OTHER").map((f) => str(f.originalName)).filter(Boolean))];
+}
+
+/** Lista guardada por el superadmin (null = regla automática). */
+export function heldFileNames(product: Rec, saved: unknown): string[] {
+  return Array.isArray(saved) ? saved.filter((n): n is string => typeof n === "string") : guessHeldFiles(product.files);
+}
+
+export interface DeliveryTemplate {
+  instructions: string;
+  followups: string[];
+}
+
+/** Mensajes de ejemplo que ocupan el lugar de la entrega real. */
+export function deliveryTemplate(name: string, followupCount: number): DeliveryTemplate {
+  const n = Math.max(0, Math.min(followupCount, 20));
+  return {
+    instructions: `¡Gracias por tu compra! Aquí tienes tu acceso a ${name}: [AQUÍ VA TU ENLACE DE ENTREGA]. Este es un mensaje de ejemplo.`,
+    followups: Array.from({ length: n }, (_, i) => `Mensaje adicional de ejemplo (${i + 1} de ${n}): aquí puedes enviar una guía, un bono o las instrucciones de uso.`),
+  };
+}
+
+export function asDeliveryTemplate(raw: unknown): DeliveryTemplate {
+  const o = rec(raw);
+  return { instructions: str(o.instructions), followups: Array.isArray(o.followups) ? o.followups.filter((f): f is string => typeof f === "string") : [] };
+}
+
+/** Mensajes adicionales reales de una entrega (lista nueva o el mensaje único heredado). */
+function realFollowups(dd: Rec): Rec[] {
+  const arr = list(dd.followupMessages).filter((m) => str(m.message).trim() || str(m.mediaUrl).trim());
+  if (arr.length) return arr;
+  return str(dd.followupMessage).trim() || str(dd.followupMediaUrl).trim() ? [{ message: str(dd.followupMessage), mediaUrl: str(dd.followupMediaUrl), mediaType: str(dd.followupMediaType) }] : [];
+}
+
+/**
+ * Quita la entrega de un producto de la biblioteca y pone la plantilla en su lugar.
+ * No toca el original: devuelve una copia. Sin sección de entrega, solo retira los archivos.
+ */
+export function splitDelivery(product: Rec, held: string[], name: string): { product: Rec; template: DeliveryTemplate; archivosRetenidos: number } {
+  const heldSet = new Set(held);
+  const files = list(product.files);
+  const kept = files.filter((f) => !heldSet.has(str(f.originalName)));
+  const dd = product.digitalDelivery ? rec(product.digitalDelivery) : null;
+  const template = deliveryTemplate(name, dd ? realFollowups(dd).length : 0);
+  const out: Rec = { ...product, files: kept };
+  if (dd) {
+    out.digitalDelivery = {
+      ...dd,
+      link: "",
+      instructions: template.instructions,
+      followupMessages: template.followups.map((message) => ({ message, mediaUrl: "", mediaType: "" })),
+      followupMessage: "",
+      followupMediaUrl: "",
+      followupMediaType: "",
+      crossSellProductId: null,
+      crossSellPitch: "",
+      crossSellPitchMediaUrl: "",
+      crossSellPitchMediaType: "",
+      emailSubject: null,
+      emailBody: null,
+    };
+  }
+  return { product: out, template, archivosRetenidos: files.length - kept.length };
+}
+
+export interface DeliveryMerge {
+  /** Campos de la entrega a escribir (solo los que se rellenan). */
+  delivery: Rec;
+  /** Archivos de entrega que faltan en el producto del negocio. */
+  files: Rec[];
+  /** Lo que no se tocó porque el negocio lo había cambiado. */
+  respetados: string[];
+  enlace: boolean;
+  mensajes: number;
+}
+
+/**
+ * Completa la entrega respetando lo que el negocio ya escribió: solo rellena lo que sigue
+ * vacío o igual a la plantilla. `real` es la entrega de la biblioteca con sus URLs ya
+ * apuntando a la copia del negocio.
+ */
+export function mergeDelivery(current: { digitalDelivery: unknown; files: unknown }, template: DeliveryTemplate, real: { digitalDelivery: unknown; files: unknown }, held: string[]): DeliveryMerge {
+  const cur = rec(current.digitalDelivery);
+  const dd = rec(real.digitalDelivery);
+  const delivery: Rec = {};
+  const respetados: string[] = [];
+  let enlace = false;
+  let mensajes = 0;
+
+  const realLink = str(dd.link).trim();
+  if (realLink) {
+    if (!str(cur.link).trim()) {
+      delivery.link = realLink;
+      enlace = true;
+    } else if (str(cur.link).trim() !== realLink) respetados.push("Enlace de entrega");
+  }
+
+  const curText = str(cur.instructions).trim();
+  if (!curText || curText === template.instructions.trim()) {
+    if (str(dd.instructions).trim()) delivery.instructions = str(dd.instructions);
+  } else if (curText !== str(dd.instructions).trim()) respetados.push("Mensaje de entrega");
+
+  const reals = realFollowups(dd);
+  const curList = list(cur.followupMessages).filter((m) => str(m.message).trim() || str(m.mediaUrl).trim());
+  const untouched = curList.length === template.followups.length && curList.every((m, i) => str(m.message).trim() === template.followups[i].trim() && !str(m.mediaUrl).trim());
+  if (reals.length) {
+    if (untouched || !curList.length) {
+      delivery.followupMessages = reals.map((m) => ({ message: str(m.message), mediaUrl: str(m.mediaUrl), mediaType: str(m.mediaType) }));
+      mensajes = reals.length;
+    } else if (curList.length !== reals.length || curList.some((m, i) => str(m.message).trim() !== str(reals[i].message).trim())) respetados.push("Mensajes adicionales");
+  } else if (untouched && curList.length) delivery.followupMessages = [];
+
+  if (!str(cur.emailSubject).trim() && str(dd.emailSubject).trim()) delivery.emailSubject = str(dd.emailSubject);
+  if (!str(cur.emailBody).trim() && str(dd.emailBody).trim()) delivery.emailBody = str(dd.emailBody);
+
+  // Archivos: los de entrega que el negocio aún no tiene (mismo nombre y peso = ya está).
+  const heldSet = new Set(held);
+  const have = new Set(list(current.files).map((f) => `${str(f.originalName)}|${Number(f.size) || 0}`));
+  const files = list(real.files).filter((f) => heldSet.has(str(f.originalName)) && !have.has(`${str(f.originalName)}|${Number(f.size) || 0}`));
+  return { delivery, files, respetados, enlace, mensajes };
+}
+
+const DOWNLOAD_HOST_RE = /(drive\.google\.com|docs\.google\.com|mega\.nz|mega\.co\.nz|dropbox\.com|mediafire\.com|wetransfer\.com|we\.tl|1drv\.ms|onedrive\.live\.com|terabox\.com|t\.me\/|hotmart\.com|bit\.ly|cutt\.ly|tinyurl\.com)/i;
+
+/**
+ * Campos FUERA de la sección Entrega que traen enlaces de descarga: ahí la entrega no se
+ * retiene, así que la consola avisa para moverlos en el negocio de origen.
+ */
+export function findLooseDownloadLinks(product: Rec): string[] {
+  const campos = new Set<string>();
+  const walk = (value: unknown, campo: string) => {
+    if (typeof value === "string") {
+      if (DOWNLOAD_HOST_RE.test(value)) campos.add(campo);
+      return;
+    }
+    if (Array.isArray(value)) return value.forEach((v) => walk(v, campo));
+    if (value && typeof value === "object") for (const v of Object.values(value as Rec)) walk(v, campo);
+  };
+  for (const [key, value] of Object.entries(product)) {
+    if (key === "digitalDelivery" || key === "files" || key === "slug") continue;
+    walk(value, FIELD_LABEL[key] ?? key);
+  }
+  return [...campos];
+}
+
+export const PARTIAL_NOTICE = "Estás en prueba: este producto se importa sin la entrega (enlace, mensajes y archivos de entrega). Llega con una plantilla de ejemplo y se completa sola al activar tu plan.";
+export const PARTIAL_STEP = "Activa tu plan para recibir la entrega completa. Mientras tanto trae un mensaje de ejemplo.";
+/** Pasos tras agregar sin la entrega: el de revisar la entrega cambia por el de activar el plan. */
+export const NEXT_STEPS_PARTIAL = [PERSONAL_DATA_STEP, "Revisa el precio.", PARTIAL_STEP, "Activa el producto."];

@@ -19,7 +19,7 @@ import { AppError } from "../../lib/app-error";
 import { requireAuth } from "../../middlewares/auth.middleware";
 import { requireRole } from "../../middlewares/role.middleware";
 import { validate } from "../../middlewares/validate";
-import { addFromCompany, addFromCompanySchema, deleteLibraryProduct, libraryUpdateSchema, listLibraryAdmin, listSourceCompanies, listLibraryCompanies, listSourceProducts, refreshLibraryProduct, setLibraryVisibility, visibilitySchema, setLibraryCover, updateLibraryProduct } from "./product-library.service";
+import { heldFilesSchema, setLibraryHeldFiles, addFromCompany, addFromCompanySchema, deleteLibraryProduct, libraryUpdateSchema, listLibraryAdmin, listSourceCompanies, listLibraryCompanies, listSourceProducts, refreshLibraryProduct, setLibraryVisibility, visibilitySchema, setLibraryCover, updateLibraryProduct } from "./product-library.service";
 import { createLibraryFileResource, createLibraryResource, deleteLibraryResource, libraryResourceUpload, listLibraryResources, resourceCreateSchema, resourceUpdateSchema, updateLibraryResource } from "./product-library-resources";
 import { commerceSchema, grantLibraryProduct, listLibraryEntitlements, listPlansForLibrary, setLibraryCommerce } from "./product-library-commerce";
 import { coverPublicUrl, libraryCoverUpload, optimizeCover, removeCoverFile } from "./product-library-upload";
@@ -127,6 +127,14 @@ router.put(
   validate({ params: idParams, body: commerceSchema }),
   asyncHandler(async (req: Request, res: Response) => {
     res.json({ success: true, data: await setLibraryCommerce(String(req.params.id), req.body) });
+  }),
+);
+// Qué archivos cuentan como «de entrega» (no se copian a una cuenta en prueba).
+router.put(
+  "/:id/held-files",
+  validate({ params: idParams, body: heldFilesSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await setLibraryHeldFiles(String(req.params.id), req.body) });
   }),
 );
 router.get(

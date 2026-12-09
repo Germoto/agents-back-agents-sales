@@ -2833,6 +2833,12 @@ model LibraryProduct {
   // El negocio de origen nunca lo ve.
   visibility      String                    @default("ALL")
   showInLanding   Boolean                   @default(false)
+  // Lo que paga una cuenta EN PRUEBA para recibir la entrega completa de un producto
+  // gratuito. Vacío = solo se completa al tener un plan pagado.
+  trialPricePen   Decimal?                  @db.Decimal(10, 2)
+  // Nombres de los archivos que cuentan como «de entrega» (no se copian en prueba).
+  // null = lo decide la regla automática.
+  heldFiles       Json?
   resources       LibraryResource[]
   installs        InstalledLibraryProduct[]
   companies       LibraryProductCompany[]
@@ -2869,6 +2875,10 @@ model InstalledLibraryProduct {
   name             String
   version          Int
   installedBy      String
+  // Importado en prueba sin la entrega: falta completarla (plan pagado o créditos).
+  deliveryPending  Boolean         @default(false)
+  // La plantilla que se puso en su lugar, para saber qué no cambió el negocio.
+  deliveryTemplate Json?
   createdAt        DateTime        @default(now())
   company          Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
   libraryProduct   LibraryProduct? @relation(fields: [libraryProductId], references: [id], onDelete: SetNull)

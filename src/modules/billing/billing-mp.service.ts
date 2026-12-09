@@ -196,6 +196,8 @@ async function applyPurchase(purchase: {
     });
   }
   invalidateEntitlements(purchase.companyId);
+  // Biblioteca: lo importado en prueba sin la entrega se completa al nacer un plan pagado.
+  void import("../product-library/product-library.service").then((m) => m.completePendingDeliveries(purchase.companyId)).catch(() => undefined);
 }
 
 export async function processPlatformMpWebhook(

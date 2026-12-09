@@ -11,7 +11,7 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
 import { invalidateEntitlements } from "../billing/entitlements";
-import { LIBRARY_VERTICAL, accessKind, currentPrice, type AccessKind } from "./product-library.core";
+import { LIBRARY_VERTICAL, accessKind, currentPrice, deliveryMode, type AccessKind, type DeliveryMode } from "./product-library.core";
 
 type Tx = Prisma.TransactionClient;
 
@@ -25,6 +25,8 @@ export const commerceSchema = z
     offerEndsAt: z.coerce.date().nullable().optional(),
     includedPlanIds: z.array(z.string().uuid()).max(50).default([]),
     showInLanding: z.boolean().optional(),
+    // Lo que paga una cuenta en prueba para recibir la entrega completa de un producto gratuito.
+    trialPricePen: priceField.nullable().optional(),
   })
   .superRefine((v, ctx) => {
     if (v.access === "PAID" && !(v.pricePen && v.pricePen > 0)) ctx.addIssue({ code: "custom", path: ["pricePen"], message: "Pon el precio en soles" });
@@ -45,6 +47,8 @@ export async function setLibraryCommerce(id: string, input: z.infer<typeof comme
       offerEndsAt: paid && input.offerPricePen ? input.offerEndsAt ?? null : null,
       includedPlanIds: plans,
       ...(input.showInLanding !== undefined ? { showInLanding: input.showInLanding } : {}),
+      // Solo aplica a los gratuitos: los de pago ya se cobran con su precio.
+      ...(input.trialPricePen !== undefined || paid ? { trialPricePen: !paid && input.trialPricePen ? input.trialPricePen : null } : {}),
     },
   });
   return { success: true };
@@ -96,19 +100,26 @@ export interface CompanyCommerceContext {
   planId: string | null;
   balancePen: number;
   owned: Set<string>;
+  /** Tiene (o tuvo) un plan real: todo menos la prueba gratis. Los clientes sin suscripción también. */
+  paidPlan: boolean;
 }
 
 export async function commerceContext(companyId: string): Promise<CompanyCommerceContext> {
   const [sub, wallet, ents] = await Promise.all([
-    prisma.companySubscription.findUnique({ where: { companyId }, select: { planId: true, expiresAt: true, canceledAt: true } }),
+    prisma.companySubscription.findUnique({ where: { companyId }, select: { planId: true, expiresAt: true, canceledAt: true, source: true } }),
     prisma.companyWallet.findUnique({ where: { companyId }, select: { balancePen: true } }),
     prisma.libraryEntitlement.findMany({ where: { companyId, libraryProductId: { not: null } }, select: { libraryProductId: true } }),
   ]);
   const planLive = Boolean(sub && !sub.canceledAt && sub.expiresAt.getTime() > Date.now());
-  return { planId: planLive ? sub!.planId : null, balancePen: wallet ? Number(wallet.balancePen) : 0, owned: new Set(ents.map((e) => e.libraryProductId!)) };
+  return { planId: planLive ? sub!.planId : null, balancePen: wallet ? Number(wallet.balancePen) : 0, owned: new Set(ents.map((e) => e.libraryProductId!)), paidPlan: !sub || sub.source !== "TRIAL" };
 }
 
-type CommerceLib = { id: string; name: string; access: string; pricePen: unknown; offerPricePen: unknown; offerEndsAt: Date | null; includedPlanIds: string[] };
+type CommerceLib = { id: string; name: string; access: string; pricePen: unknown; offerPricePen: unknown; offerEndsAt: Date | null; includedPlanIds: string[]; trialPricePen?: unknown };
+
+const trialPriceOf = (lib: CommerceLib): number => {
+  const n = Number(lib.trialPricePen);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0;
+};
 
 export interface AccessView {
   tipo: AccessKind;
@@ -117,11 +128,17 @@ export interface AccessView {
   /** Precio normal cuando hay oferta. */
   precioRegular: number | null;
   ofertaHasta: Date | null;
+  /** Cómo llegaría hoy: completo, o sin la entrega (cuenta en prueba). */
+  entrega: DeliveryMode;
+  /** Lo que cuesta recibirlo completo estando en prueba (null = solo con plan). */
+  precioCompletar: number | null;
 }
 
 export function accessView(lib: CommerceLib, ctx: CompanyCommerceContext): AccessView {
   const p = currentPrice(lib);
-  return { tipo: accessKind(lib, { owned: ctx.owned.has(lib.id), planId: ctx.planId }), precio: p.price, precioRegular: p.regular, ofertaHasta: p.offerEndsAt };
+  const tipo = accessKind(lib, { owned: ctx.owned.has(lib.id), planId: ctx.planId });
+  const entrega = deliveryMode(tipo, ctx.paidPlan);
+  return { tipo, precio: p.price, precioRegular: p.regular, ofertaHasta: p.offerEndsAt, entrega, precioCompletar: entrega === "sin_entrega" && trialPriceOf(lib) > 0 ? trialPriceOf(lib) : null };
 }
 
 async function createEntitlement(tx: Tx, data: { companyId: string; libraryProductId: string; productName: string; via: string; pricePaidPen?: number; voucherId?: string }) {
@@ -132,19 +149,26 @@ async function createEntitlement(tx: Tx, data: { companyId: string; libraryProdu
  * Deja el producto desbloqueado para el negocio antes de agregarlo. Si ya lo tiene, es
  * gratis o viene con su plan, no cobra. Si es de pago: canjea el cupón o descuenta créditos.
  * `expectedPrice` (opcional) protege de cobrar un precio distinto al que el dueño aceptó.
+ * `completo`: una cuenta en prueba pide la entrega completa de un producto gratuito, que
+ * se paga con el precio de prueba (créditos) o con un cupón del producto.
+ * Devuelve además `entrega`: si lo que llega es completo o sin la entrega.
  */
-export async function ensureUnlocked(companyId: string, userId: string, lib: CommerceLib, opts: { cupon?: string | null; expectedPrice?: number | null } = {}): Promise<{ via: AccessKind | "cupon"; cobradoPen: number; saldoPen: number | null }> {
+export async function ensureUnlocked(companyId: string, userId: string, lib: CommerceLib, opts: { cupon?: string | null; expectedPrice?: number | null; completo?: boolean } = {}): Promise<{ via: AccessKind | "cupon"; cobradoPen: number; saldoPen: number | null; entrega: DeliveryMode }> {
   const ctx = await commerceContext(companyId);
   const view = accessView(lib, ctx);
-  if (view.tipo === "gratis" || view.tipo === "comprado") return { via: view.tipo, cobradoPen: 0, saldoPen: null };
+  const code = (opts.cupon ?? "").trim().toUpperCase();
+  const payFull = view.entrega === "sin_entrega" && (opts.completo === true || Boolean(code));
+  if (!payFull && (view.tipo === "gratis" || view.tipo === "comprado")) return { via: view.tipo, cobradoPen: 0, saldoPen: null, entrega: view.entrega };
 
   if (view.tipo === "incluido") {
     // Queda desbloqueado aunque después cambie de plan.
     await prisma.libraryEntitlement.create({ data: { companyId, libraryProductId: lib.id, productName: lib.name, via: "PLAN" } }).catch(() => undefined);
-    return { via: "incluido", cobradoPen: 0, saldoPen: null };
+    return { via: "incluido", cobradoPen: 0, saldoPen: null, entrega: "completa" };
+  }
+  if (payFull && !code && !view.precioCompletar) {
+    throw new AppError("La entrega completa de este producto llega al activar tu plan.", 409, { code: "PLAN_REQUIRED" });
   }
 
-  const code = (opts.cupon ?? "").trim().toUpperCase();
   if (code) {
     await prisma.$transaction(async (tx) => {
       // Mismo mensaje para «no existe», «ya usado» y «es de otro producto»: no revelar códigos.
@@ -156,10 +180,10 @@ export async function ensureUnlocked(companyId: string, userId: string, lib: Com
       const voucher = await tx.voucher.findUnique({ where: { code }, select: { id: true } });
       await createEntitlement(tx, { companyId, libraryProductId: lib.id, productName: lib.name, via: "VOUCHER", voucherId: voucher?.id });
     });
-    return { via: "cupon", cobradoPen: 0, saldoPen: null };
+    return { via: "cupon", cobradoPen: 0, saldoPen: null, entrega: "completa" };
   }
 
-  const price = view.precio;
+  const price = payFull ? view.precioCompletar ?? 0 : view.precio;
   if (opts.expectedPrice != null && Math.abs(opts.expectedPrice - price) > 0.001) {
     throw new AppError(`El precio de «${lib.name}» es S/ ${price.toFixed(2)}. Confírmalo para comprarlo.`, 409, { code: "PRICE_CHANGED", precioPen: price });
   }
@@ -178,10 +202,10 @@ export async function ensureUnlocked(companyId: string, userId: string, lib: Com
       });
       return wallet ? Number(wallet.balancePen) : 0;
     });
-    return { via: "pago", cobradoPen: price, saldoPen: saldo };
+    return { via: "pago", cobradoPen: price, saldoPen: saldo, entrega: "completa" };
   } catch (err) {
     // Ya estaba desbloqueado (otra pestaña o doble clic): no se cobró de nuevo.
-    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") return { via: "comprado", cobradoPen: 0, saldoPen: null };
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") return { via: "comprado", cobradoPen: 0, saldoPen: null, entrega: "completa" };
     throw err;
   } finally {
     invalidateEntitlements(companyId);
