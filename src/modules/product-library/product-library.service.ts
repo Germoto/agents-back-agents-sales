@@ -25,6 +25,7 @@ import { productBodySchema } from "../products/products.schemas";
 import { createProduct } from "../products/products.service";
 import { buildImportCandidate, safeExtension, uniqueSlug, uploadsRoot, urlToStoragePath, walkStrings, type ImportUrlMap } from "../products/product-transfer.service";
 import { copyResourcesToCompany } from "./product-library-resources";
+import { accessView, commerceContext, ensureUnlocked, salesByLibraryProduct } from "./product-library-commerce";
 import { HEAVY_PRODUCT_BYTES, LIBRARY_VERTICAL, NEXT_STEPS, PERSONAL_DATA_NOTICE, VISIBILITY_MODES, asLeaks, asManifest, asSummary, createInstallGate, findSourceLeaks, isVisibleTo, stripSourceIdentity, summarizeProduct, type LibraryManifest, type LibraryMediaEntry, type SourceLeak } from "./product-library.core";
 
 const LIB_SUBDIR = ["platform", "product-library"] as const;
@@ -163,10 +164,17 @@ const adminSelect = {
   updatedAt: true,
   visibility: true,
   companies: { select: { companyId: true } },
+  access: true,
+  pricePen: true,
+  offerPricePen: true,
+  offerEndsAt: true,
+  includedPlanIds: true,
+  showInLanding: true,
 } satisfies Prisma.LibraryProductSelect;
 
 export async function listLibraryAdmin() {
   const rows = await prisma.libraryProduct.findMany({ select: adminSelect, orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }] });
+  const sales = await salesByLibraryProduct(rows.map((r) => r.id));
   const [installs, companies, sources] = await Promise.all([
     prisma.installedLibraryProduct.findMany({ where: { libraryProductId: { in: rows.map((r) => r.id) } }, select: { libraryProductId: true, companyId: true } }),
     prisma.company.findMany({ where: { id: { in: rows.flatMap((r) => (r.sourceCompanyId ? [r.sourceCompanyId] : [])) } }, select: { id: true, name: true } }),
@@ -186,6 +194,10 @@ export async function listLibraryAdmin() {
       ...r,
       summary: asSummary(r.summary),
       datosDelOrigen: asLeaks(r.summary),
+      pricePen: r.pricePen === null ? null : Number(r.pricePen),
+      offerPricePen: r.offerPricePen === null ? null : Number(r.offerPricePen),
+      desbloqueos: sales.get(r.id)?.desbloqueos ?? 0,
+      ingresosPen: sales.get(r.id)?.ingresosPen ?? 0,
       visibilityCompanyIds: visibilityRows.map((c) => c.companyId),
       negocios: companiesByLib.get(r.id)?.size ?? 0,
       origen: r.sourceCompanyId ? companyName.get(r.sourceCompanyId) ?? null : null,
@@ -399,7 +411,7 @@ export async function listLibraryForCompany(companyId: string) {
   const company = await assertLibraryAccess(companyId);
   const all = await prisma.libraryProduct.findMany({
     where: { published: true },
-    select: { id: true, slug: true, name: true, description: true, category: true, coverUrl: true, suggestedPrice: true, currency: true, version: true, summary: true, visibility: true, sourceCompanyId: true, companies: { select: { companyId: true } }, _count: { select: { resources: true } } },
+    select: { id: true, slug: true, name: true, description: true, category: true, coverUrl: true, suggestedPrice: true, currency: true, version: true, summary: true, visibility: true, sourceCompanyId: true, access: true, pricePen: true, offerPricePen: true, offerEndsAt: true, includedPlanIds: true, companies: { select: { companyId: true } }, _count: { select: { resources: true } } },
     orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
   });
   const rows = all
@@ -410,9 +422,13 @@ export async function listLibraryForCompany(companyId: string) {
   const alive = new Set((await prisma.product.findMany({ where: { companyId, id: { in: installs.map((i) => i.productId!) } }, select: { id: true } })).map((p) => p.id));
   const productByLib = new Map<string, string>();
   for (const i of installs) if (i.libraryProductId && i.productId && alive.has(i.productId)) productByLib.set(i.libraryProductId, i.productId);
-  return rows.map(({ _count, summary, ...r }) => ({
+  const commerce = await commerceContext(companyId);
+  return rows.map(({ _count, summary, access, pricePen, offerPricePen, offerEndsAt, includedPlanIds, ...r }) => ({
     ...r,
     summary: asSummary(summary),
+    // Gratis, comprado, incluido en su plan o de pago (con el precio vigente en soles).
+    acceso: accessView({ id: r.id, name: r.name, access, pricePen, offerPricePen, offerEndsAt, includedPlanIds }, commerce),
+    saldoPen: commerce.balancePen,
     recursosExtra: _count.resources,
     // Ya lo agregó y el producto sigue en su catálogo.
     productoId: productByLib.get(r.id) ?? null,
@@ -424,7 +440,7 @@ export async function listLibraryForCompany(companyId: string) {
  * Agrega un producto de la biblioteca al catálogo del negocio. Nace APAGADO.
  * Una importación a la vez por negocio; si algo falla no queda nada a medias.
  */
-export async function installLibraryProduct(companyId: string, libraryId: string, installedBy: string) {
+export async function installLibraryProduct(companyId: string, libraryId: string, installedBy: string, pay: { cupon?: string | null; expectedPrice?: number | null } = {}) {
   const company = await assertLibraryAccess(companyId);
   return gate.run(
     companyId,
@@ -435,6 +451,9 @@ export async function installLibraryProduct(companyId: string, libraryId: string
       if (!lib || !isVisibleTo({ visibility: lib.visibility, sourceCompanyId: lib.sourceCompanyId, companyIds: lib.companies.map((c) => c.companyId) }, companyId)) {
         throw new AppError("Ese producto ya no está disponible en la biblioteca", 404);
       }
+      // De pago: primero queda desbloqueado (créditos, cupón o plan). Si la importación
+      // fallara después, el desbloqueo se conserva y se reintenta sin pagar de nuevo.
+      const unlock = await ensureUnlocked(companyId, installedBy, lib, pay);
       const manifest = asManifest(lib.manifest);
 
       const destDir = path.join(uploadsRoot(), "products", companyId);
@@ -482,6 +501,10 @@ export async function installLibraryProduct(companyId: string, libraryId: string
         // Nada a medias: lo que se alcanzó a crear en disco se borra.
         for (const abs of created) await fsp.unlink(abs).catch(() => undefined);
         if (err instanceof AppError) throw err;
+        if (unlock.cobradoPen > 0) {
+          console.error(`[product-library] «${lib.name}» quedó pagado pero no se agregó al negocio ${companyId}:`, err instanceof Error ? err.message : err);
+          throw new AppError("Tu compra quedó registrada, pero no se pudo agregar el producto. Vuelve a intentarlo: no se te cobrará de nuevo.", 500);
+        }
         console.error(`[product-library] no se pudo agregar «${lib.name}» al negocio ${companyId}:`, err instanceof Error ? err.message : err);
         throw new AppError("No se pudo agregar el producto. Inténtalo de nuevo.", 500);
       }
@@ -503,6 +526,9 @@ export async function installLibraryProduct(companyId: string, libraryId: string
         activo: false,
         recursosExtra,
         avisos: warnings,
+        cobradoPen: unlock.cobradoPen,
+        saldoPen: unlock.saldoPen,
+        via: unlock.via,
         aviso: PERSONAL_DATA_NOTICE,
         siguientes: NEXT_STEPS,
       };

@@ -140,11 +140,17 @@ export async function redeemVoucher(companyId: string, userId: string, code: str
 
   const result = await prisma.$transaction(async (tx) => {
     // Mismo mensaje para "no existe" y "ya usado": no revelar qué códigos existen.
+    // Los cupones de un producto de la biblioteca no se canjean aquí (ver más abajo).
     const claimed = await tx.voucher.updateMany({
-      where: { code: normalized, redeemedAt: null },
+      where: { code: normalized, redeemedAt: null, type: { in: ["PLAN", "CREDIT"] } },
       data: { redeemedAt: new Date(), redeemedByCompanyId: companyId, redeemedByUserId: userId },
     });
     if (claimed.count === 0) {
+      // Cupón de producto sin usar: se le dice dónde canjearlo (no revela nada de un código usado).
+      const library = await tx.voucher.findFirst({ where: { code: normalized, redeemedAt: null, type: "LIBRARY" }, select: { id: true } });
+      if (library) {
+        throw new AppError("Este cupón es de un producto de la biblioteca. Canjéalo en Productos → Biblioteca de productos.", 409, { code: "VOUCHER_LIBRARY" });
+      }
       throw new AppError("Este vale ya fue utilizado o no existe", 409, { code: "VOUCHER_INVALID" });
     }
     const voucher = await tx.voucher.findUnique({ where: { code: normalized }, include: { plan: true } });

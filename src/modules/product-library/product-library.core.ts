@@ -257,3 +257,47 @@ export function asLeaks(rawSummary: unknown): SourceLeak[] {
     return [{ dato: e.dato, campos: (e.campos as unknown[]).filter((c): c is string => typeof c === "string") }];
   });
 }
+
+// ---------------------------------------------------------------------------
+// Capa comercial (precios en soles: los créditos de la plataforma son en S/)
+// ---------------------------------------------------------------------------
+
+export interface PriceFields {
+  access: string;
+  pricePen: unknown;
+  offerPricePen: unknown;
+  offerEndsAt: Date | null;
+}
+
+const money = (v: unknown): number => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0;
+};
+
+/**
+ * Precio vigente de un producto. Gratis si `access` no es PAID o no tiene precio.
+ * La oferta vale si es menor al precio y no venció (sin fecha de fin = sin vencimiento).
+ */
+export function currentPrice(lib: PriceFields, now = new Date()): { price: number; regular: number | null; offerEndsAt: Date | null } {
+  const base = lib.access === "PAID" ? money(lib.pricePen) : 0;
+  if (!base) return { price: 0, regular: null, offerEndsAt: null };
+  const offer = money(lib.offerPricePen);
+  const live = offer > 0 && offer < base && (!lib.offerEndsAt || lib.offerEndsAt.getTime() > now.getTime());
+  return live ? { price: offer, regular: base, offerEndsAt: lib.offerEndsAt } : { price: base, regular: null, offerEndsAt: null };
+}
+
+/** Cómo accede un negocio a un producto. */
+export type AccessKind = "gratis" | "comprado" | "incluido" | "pago";
+
+/**
+ * - gratis: no cuesta.
+ * - comprado: ya lo desbloqueó (compra, cupón o regalo): no vuelve a pagar.
+ * - incluido: viene con su plan vigente.
+ * - pago: hay que comprarlo con créditos o canjear un cupón.
+ */
+export function accessKind(lib: PriceFields & { includedPlanIds: string[] }, ctx: { owned: boolean; planId: string | null }, now = new Date()): AccessKind {
+  if (ctx.owned) return "comprado";
+  if (!currentPrice(lib, now).price) return "gratis";
+  if (ctx.planId && lib.includedPlanIds.includes(ctx.planId)) return "incluido";
+  return "pago";
+}

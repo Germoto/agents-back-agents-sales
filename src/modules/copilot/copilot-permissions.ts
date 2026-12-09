@@ -36,6 +36,8 @@ const ALWAYS_ASK = new Set([
   "eliminar_respuesta_rapida", "eliminar_pedido_tienda", "eliminar_cliente", "eliminar_campana",
   "iniciar_campana", "reanudar_campana", "cancelar_campana", "reiniciar_conversacion", "iniciar_conversacion",
   "sacar_de_grupo", "enviar_mensaje_grupo", "cancelar_recordatorios", "eliminar_webhook", "revocar_clave_api_entrante", "desinstalar_integracion",
+  // Puede gastar créditos del negocio: pregunta siempre.
+  "agregar_producto_biblioteca",
 ]);
 
 /** Herramientas con freno propio (`confirmar`): al ejecutarse desde la tarjeta ya van confirmadas. */

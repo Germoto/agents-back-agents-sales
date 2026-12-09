@@ -21,6 +21,7 @@ import { requireRole } from "../../middlewares/role.middleware";
 import { validate } from "../../middlewares/validate";
 import { addFromCompany, addFromCompanySchema, deleteLibraryProduct, libraryUpdateSchema, listLibraryAdmin, listSourceCompanies, listLibraryCompanies, listSourceProducts, refreshLibraryProduct, setLibraryVisibility, visibilitySchema, setLibraryCover, updateLibraryProduct } from "./product-library.service";
 import { createLibraryFileResource, createLibraryResource, deleteLibraryResource, libraryResourceUpload, listLibraryResources, resourceCreateSchema, resourceUpdateSchema, updateLibraryResource } from "./product-library-resources";
+import { commerceSchema, grantLibraryProduct, listLibraryEntitlements, listPlansForLibrary, setLibraryCommerce } from "./product-library-commerce";
 import { coverPublicUrl, libraryCoverUpload, optimizeCover, removeCoverFile } from "./product-library-upload";
 
 const idParams = z.object({ id: z.string().uuid() });
@@ -52,6 +53,12 @@ router.get(
   "/companies",
   asyncHandler(async (_req: Request, res: Response) => {
     res.json({ success: true, data: await listLibraryCompanies() });
+  }),
+);
+router.get(
+  "/plans",
+  asyncHandler(async (_req: Request, res: Response) => {
+    res.json({ success: true, data: await listPlansForLibrary() });
   }),
 );
 router.post(
@@ -113,6 +120,27 @@ router.put(
   validate({ params: idParams, body: visibilitySchema }),
   asyncHandler(async (req: Request, res: Response) => {
     res.json({ success: true, data: await setLibraryVisibility(String(req.params.id), req.body) });
+  }),
+);
+router.put(
+  "/:id/commerce",
+  validate({ params: idParams, body: commerceSchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await setLibraryCommerce(String(req.params.id), req.body) });
+  }),
+);
+router.get(
+  "/:id/entitlements",
+  validate({ params: idParams }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await listLibraryEntitlements(String(req.params.id)) });
+  }),
+);
+router.post(
+  "/:id/grant",
+  validate({ params: idParams, body: z.object({ companyId: z.string().uuid() }) }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.status(201).json({ success: true, data: await grantLibraryProduct(String(req.params.id), req.body.companyId) });
   }),
 );
 router.post(

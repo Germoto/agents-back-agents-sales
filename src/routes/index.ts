@@ -44,6 +44,7 @@ import webhookEndpointsRoutes from "../modules/webhook-endpoints/webhook-endpoin
 import webhooksRoutes from "../modules/webhooks/webhooks.routes";
 import platformConfigPublicRoutes from "../modules/platform-config/platform-config.routes";
 import integrationShowcasePublicRoutes from "../modules/integration-catalog/integration-showcase.public.routes";
+import productLibraryPublicRoutes from "../modules/product-library/product-library.public.routes";
 import billingRoutes from "../modules/billing/billing.routes";
 import trainingRoutes from "../modules/training/training.routes";
 import registrationRoutes from "../modules/registration/registration.routes";
@@ -170,6 +171,8 @@ router.use("/public/secure-link", secureLinksPublicRoutes);
 router.use("/public/landing", platformConfigPublicRoutes);
 // Vitrina pública de integraciones (logos de la landing): sin auth y sin billingGuard.
 router.use("/public/integrations", integrationShowcasePublicRoutes);
+// Vitrina pública de la biblioteca de productos (landing). Sin auth ni billingGuard.
+router.use("/public/product-library", productLibraryPublicRoutes);
 // Billing del tenant (Mi plan, canje de vales, créditos). Debe funcionar
 // también con la suscripción vencida: NUNCA montarle billingGuard.
 router.use("/billing", billingRoutes);

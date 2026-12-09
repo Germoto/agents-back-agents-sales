@@ -123,7 +123,9 @@ export const voucherBatchSchema = z
   .object({
     name: z.string().trim().min(2).max(40),
     count: z.coerce.number().int().min(1).max(500).default(1),
-    type: z.enum(["PLAN", "CREDIT"]).default("PLAN"),
+    type: z.enum(["PLAN", "CREDIT", "LIBRARY"]).default("PLAN"),
+    // type=LIBRARY: el producto de la biblioteca que desbloquea el cupón.
+    libraryProductId: z.string().uuid().optional(),
     planId: z.string().uuid().optional(),
     months: z.coerce.number().int().min(1).max(36).optional(),
     creditAmountPen: z.coerce.number().min(0.01).transform(round2).optional(),
@@ -132,6 +134,8 @@ export const voucherBatchSchema = z
     if (val.type === "PLAN") {
       if (!val.planId) ctx.addIssue({ code: "custom", path: ["planId"], message: "Elige el paquete del vale" });
       if (!val.months) ctx.addIssue({ code: "custom", path: ["months"], message: "Indica los meses del vale" });
+    } else if (val.type === "LIBRARY") {
+      if (!val.libraryProductId) ctx.addIssue({ code: "custom", path: ["libraryProductId"], message: "Elige el producto de la biblioteca" });
     } else if (!val.creditAmountPen) {
       ctx.addIssue({ code: "custom", path: ["creditAmountPen"], message: "Indica el monto en S/ del vale" });
     }

@@ -591,6 +591,7 @@ export type VoucherBatchInput = {
   planId?: string;
   months?: number;
   creditAmountPen?: number;
+  libraryProductId?: string;
 };
 
 const VOUCHER_INCLUDE = {
@@ -598,8 +599,10 @@ const VOUCHER_INCLUDE = {
   redeemedByCompany: { select: { name: true, slug: true } },
 } as const;
 
-function mapVoucher(v: Prisma.VoucherGetPayload<{ include: typeof VOUCHER_INCLUDE }>) {
+function mapVoucher(v: Prisma.VoucherGetPayload<{ include: typeof VOUCHER_INCLUDE }>, libraryNames?: Map<string, string>) {
   return {
+    libraryProductId: v.libraryProductId,
+    libraryProductName: v.libraryProductId ? libraryNames?.get(v.libraryProductId) ?? "Producto eliminado" : null,
     id: v.id,
     code: v.code,
     name: v.name,
@@ -616,6 +619,13 @@ function mapVoucher(v: Prisma.VoucherGetPayload<{ include: typeof VOUCHER_INCLUD
   };
 }
 
+/** Nombres de los productos de la biblioteca de una lista de vales (el vale no tiene FK). */
+async function libraryNamesOf(vouchers: { libraryProductId: string | null }[]): Promise<Map<string, string>> {
+  const ids = [...new Set(vouchers.flatMap((v) => (v.libraryProductId ? [v.libraryProductId] : [])))];
+  if (!ids.length) return new Map();
+  return new Map((await prisma.libraryProduct.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } })).map((l) => [l.id, l.name]));
+}
+
 export async function listVouchers(status?: "available" | "redeemed") {
   const vouchers = await prisma.voucher.findMany({
     where:
@@ -628,7 +638,8 @@ export async function listVouchers(status?: "available" | "redeemed") {
     orderBy: { createdAt: "desc" },
     take: 500,
   });
-  return vouchers.map(mapVoucher);
+  const libraryNames = await libraryNamesOf(vouchers);
+  return vouchers.map((v) => mapVoucher(v, libraryNames));
 }
 
 export async function createVoucherBatch(input: VoucherBatchInput) {
@@ -638,6 +649,10 @@ export async function createVoucherBatch(input: VoucherBatchInput) {
     }
     const plan = await prisma.platformPlan.findUnique({ where: { id: input.planId } });
     if (!plan) throw new AppError("Paquete no encontrado", 404);
+  } else if (input.type === "LIBRARY") {
+    if (!input.libraryProductId) throw new AppError("Un cupón de producto requiere el producto de la biblioteca", 422);
+    const lib = await prisma.libraryProduct.findUnique({ where: { id: input.libraryProductId }, select: { id: true } });
+    if (!lib) throw new AppError("Ese producto ya no está en la biblioteca", 404);
   } else if (!input.creditAmountPen || input.creditAmountPen <= 0) {
     throw new AppError("Un vale de créditos requiere un monto en S/ mayor a 0", 422);
   }
@@ -647,6 +662,7 @@ export async function createVoucherBatch(input: VoucherBatchInput) {
     planId: input.type === "PLAN" ? input.planId! : null,
     months: input.type === "PLAN" ? input.months! : null,
     creditAmountPen: input.type === "CREDIT" ? input.creditAmountPen! : null,
+    libraryProductId: input.type === "LIBRARY" ? input.libraryProductId! : null,
   };
 
   // Inserta fila por fila con reintento ante colisión de código (P2002).
@@ -685,7 +701,8 @@ export async function createVoucherBatch(input: VoucherBatchInput) {
     include: VOUCHER_INCLUDE,
     orderBy: { name: "asc" },
   });
-  return vouchers.map(mapVoucher);
+  const libraryNames = await libraryNamesOf(vouchers);
+  return vouchers.map((v) => mapVoucher(v, libraryNames));
 }
 
 export async function deleteVoucher(id: string) {

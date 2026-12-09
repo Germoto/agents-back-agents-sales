@@ -36,9 +36,9 @@ router.get(
 );
 router.post(
   "/library/:id/install",
-  validate({ params: z.object({ id: z.string().uuid() }) }),
+  validate({ params: z.object({ id: z.string().uuid() }), body: z.object({ cupon: z.string().trim().max(60).optional(), precioAceptado: z.number().min(0).max(100000).optional() }) }),
   asyncHandler(async (req: Request, res: Response) => {
-    res.status(201).json({ success: true, data: await installLibraryProduct(req.user!.companyId, String(req.params.id), req.user!.id) });
+    res.status(201).json({ success: true, data: await installLibraryProduct(req.user!.companyId, String(req.params.id), req.user!.id, { cupon: req.body?.cupon, expectedPrice: req.body?.precioAceptado }) });
   }),
 );
 // Kit de marketing: recursos extra recibidos con los productos de la biblioteca.
