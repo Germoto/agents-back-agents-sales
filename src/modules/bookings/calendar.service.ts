@@ -14,7 +14,7 @@ import crypto from "crypto";
 import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
 import { env } from "../../config/env";
-import { mailerEnabled, sendMail } from "../../lib/mailer";
+import { mailerEnabled, mailerInfo, sendMail } from "../../lib/mailer";
 import { isValidEmail } from "../../lib/email";
 import { formatSlotLabel } from "./availability.service";
 
@@ -186,7 +186,8 @@ function bookingEvent(b: CalendarBooking, company: CalendarCompany, opts: { sequ
 }
 
 function mailFrom(): string {
-  const raw = env.MAIL_FROM || env.SMTP_USER || "citas@flowapp.pe";
+  // La misma dirección con la que sale el correo (única para toda la plataforma).
+  const raw = mailerInfo().remitente || "citas@flowapp.pe";
   const m = raw.match(/<([^>]+)>/);
   return (m ? m[1] : raw).trim();
 }

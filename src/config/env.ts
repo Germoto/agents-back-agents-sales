@@ -74,19 +74,24 @@ const envSchema = z.object({
   // Kill-switch del enforcement de billing: "0" => todas las empresas operan
   // como LEGACY (sin límites ni bloqueos) sin importar su suscripción.
   BILLING_ENFORCEMENT: z.string().default("1"),
-  // --- Reportes automáticos: email vía SMTP genérico ---
+  // --- Correo saliente de toda la plataforma (un solo transporte: lib/mailer.ts) ---
   // Sin SMTP_HOST el canal email queda deshabilitado (los reportes por WhatsApp
-  // siguen funcionando). Sirve cualquier SMTP: Gmail app-password, cPanel, Zoho...
+  // siguen funcionando). Sirve cualquier SMTP con usuario y contraseña.
   SMTP_HOST: z.string().optional().default(""),
   SMTP_PORT: z.coerce.number().int().positive().default(587),
-  // "1" = TLS implícito (puerto 465); "0" = STARTTLS (587).
+  // "1" = TLS implícito; "0" = STARTTLS (587). El puerto 465 usa TLS implícito siempre.
   SMTP_SECURE: z.string().default("0"),
   SMTP_USER: z.string().optional().default(""),
   // Email de avisos al dueño de la plataforma (fallback de PlatformConfig.alertEmail).
   PLATFORM_ALERT_EMAIL: z.string().optional(),
   SMTP_PASS: z.string().optional().default(""),
-  // Remitente, ej. 'Reportes <no-reply@tudominio.com>'. Default: SMTP_USER.
+  // Remitente, ej. 'FlowApp <no-reply@tudominio.com>'. Solo aporta el NOMBRE visible:
+  // la dirección es siempre SMTP_USER (un From distinto rompe DMARC). Default: SMTP_USER.
+  SMTP_FROM: z.string().optional().default(""),
+  // Nombre anterior de SMTP_FROM; se sigue leyendo si SMTP_FROM está vacío.
   MAIL_FROM: z.string().optional().default(""),
+  // A dónde van las respuestas (opcional). Nunca se cambia el From para esto.
+  SMTP_REPLY_TO: z.string().optional().default(""),
   // URL pública del panel (para botones en correos, ej. "Iniciar sesión").
   // Vacío = los correos van sin botón.
   FRONTEND_URL: z.string().optional().default(""),
