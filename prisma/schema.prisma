@@ -237,6 +237,8 @@ model Company {
   inboundApiKeys InboundApiKey[]
   installedIntegrations InstalledIntegration[]
   installedLibraryProducts InstalledLibraryProduct[]
+  libraryVisibility     LibraryProductCompany[]
+  libraryEntitlements   LibraryEntitlement[]
   marketingResources    MarketingResource[]
   inboundHooks InboundHook[]
 }
@@ -1798,6 +1800,7 @@ enum PlanModule {
 enum VoucherType {
   PLAN
   CREDIT
+  LIBRARY
 }
 
 enum CreditTxType {
@@ -1805,6 +1808,7 @@ enum CreditTxType {
   ADMIN_ADJUST
   LEAD_CHARGE
   MP_TOPUP
+  LIBRARY_PURCHASE
 }
 
 // Paquete/plan comercial de la plataforma. Editables desde la consola
@@ -1995,6 +1999,8 @@ model Voucher {
   planId              String?       @db.Uuid // requerido si type=PLAN
   months              Int? // requerido si type=PLAN
   creditAmountPen     Decimal?      @db.Decimal(12, 2) // requerido si type=CREDIT
+  // requerido si type=LIBRARY: el producto de la biblioteca que desbloquea (sin FK).
+  libraryProductId    String?       @db.Uuid
   redeemedAt          DateTime?
   redeemedByCompanyId String?       @db.Uuid
   redeemedByUserId    String?       @db.Uuid
@@ -2815,8 +2821,22 @@ model LibraryProduct {
   sourceSyncedAt  DateTime                  @default(now())
   createdAt       DateTime                  @default(now())
   updatedAt       DateTime                  @updatedAt
+  // --- Capa comercial ---
+  // access: FREE | PAID. Precio en soles (los créditos de la plataforma son en S/).
+  pricePen        Decimal?                  @db.Decimal(10, 2)
+  // Oferta: precio rebajado hasta offerEndsAt (null = sin fecha de fin).
+  offerPricePen   Decimal?                  @db.Decimal(10, 2)
+  offerEndsAt     DateTime?
+  // Planes cuyos negocios lo reciben sin pagar.
+  includedPlanIds String[]                  @default([]) @db.Uuid
+  // Visibilidad: ALL (todos) | ONLY (solo los de la lista) | EXCEPT (todos menos la lista).
+  // El negocio de origen nunca lo ve.
+  visibility      String                    @default("ALL")
+  showInLanding   Boolean                   @default(false)
   resources       LibraryResource[]
   installs        InstalledLibraryProduct[]
+  companies       LibraryProductCompany[]
+  entitlements    LibraryEntitlement[]
 
   @@index([published, sortOrder])
 }
@@ -2876,4 +2896,34 @@ model MarketingResource {
   company          Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
 
   @@index([companyId, createdAt])
+}
+
+// Lista de negocios de la visibilidad de un producto de la biblioteca (ONLY / EXCEPT).
+model LibraryProductCompany {
+  id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  libraryProductId String         @db.Uuid
+  companyId        String         @db.Uuid
+  libraryProduct   LibraryProduct @relation(fields: [libraryProductId], references: [id], onDelete: Cascade)
+  company          Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([libraryProductId, companyId])
+  @@index([companyId])
+}
+
+// Producto de la biblioteca desbloqueado por un negocio (una sola vez, para siempre).
+model LibraryEntitlement {
+  id               String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId        String          @db.Uuid
+  libraryProductId String?         @db.Uuid
+  productName      String
+  // CREDITS (compra) | VOUCHER (cupón) | PLAN (incluido en su plan) | GRANT (regalo del superadmin)
+  via              String
+  pricePaidPen     Decimal         @default(0) @db.Decimal(10, 2)
+  voucherId        String?         @db.Uuid
+  createdAt        DateTime        @default(now())
+  company          Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  libraryProduct   LibraryProduct? @relation(fields: [libraryProductId], references: [id], onDelete: SetNull)
+
+  @@unique([companyId, libraryProductId])
+  @@index([libraryProductId])
 }

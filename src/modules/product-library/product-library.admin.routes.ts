@@ -19,7 +19,7 @@ import { AppError } from "../../lib/app-error";
 import { requireAuth } from "../../middlewares/auth.middleware";
 import { requireRole } from "../../middlewares/role.middleware";
 import { validate } from "../../middlewares/validate";
-import { addFromCompany, addFromCompanySchema, deleteLibraryProduct, libraryUpdateSchema, listLibraryAdmin, listSourceCompanies, listSourceProducts, refreshLibraryProduct, setLibraryCover, updateLibraryProduct } from "./product-library.service";
+import { addFromCompany, addFromCompanySchema, deleteLibraryProduct, libraryUpdateSchema, listLibraryAdmin, listSourceCompanies, listLibraryCompanies, listSourceProducts, refreshLibraryProduct, setLibraryVisibility, visibilitySchema, setLibraryCover, updateLibraryProduct } from "./product-library.service";
 import { createLibraryFileResource, createLibraryResource, deleteLibraryResource, libraryResourceUpload, listLibraryResources, resourceCreateSchema, resourceUpdateSchema, updateLibraryResource } from "./product-library-resources";
 import { coverPublicUrl, libraryCoverUpload, optimizeCover, removeCoverFile } from "./product-library-upload";
 
@@ -46,6 +46,12 @@ router.get(
   validate({ params: companyParams }),
   asyncHandler(async (req: Request, res: Response) => {
     res.json({ success: true, data: await listSourceProducts(String(req.params.companyId)) });
+  }),
+);
+router.get(
+  "/companies",
+  asyncHandler(async (_req: Request, res: Response) => {
+    res.json({ success: true, data: await listLibraryCompanies() });
   }),
 );
 router.post(
@@ -100,6 +106,13 @@ router.put(
   validate({ params: idParams, body: libraryUpdateSchema }),
   asyncHandler(async (req: Request, res: Response) => {
     res.json({ success: true, data: await updateLibraryProduct(String(req.params.id), req.body) });
+  }),
+);
+router.put(
+  "/:id/visibility",
+  validate({ params: idParams, body: visibilitySchema }),
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: await setLibraryVisibility(String(req.params.id), req.body) });
   }),
 );
 router.post(

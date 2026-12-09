@@ -25,7 +25,7 @@ import { productBodySchema } from "../products/products.schemas";
 import { createProduct } from "../products/products.service";
 import { buildImportCandidate, safeExtension, uniqueSlug, uploadsRoot, urlToStoragePath, walkStrings, type ImportUrlMap } from "../products/product-transfer.service";
 import { copyResourcesToCompany } from "./product-library-resources";
-import { HEAVY_PRODUCT_BYTES, LIBRARY_VERTICAL, asManifest, asSummary, createInstallGate, stripSourceIdentity, summarizeProduct, type LibraryManifest, type LibraryMediaEntry } from "./product-library.core";
+import { HEAVY_PRODUCT_BYTES, LIBRARY_VERTICAL, NEXT_STEPS, PERSONAL_DATA_NOTICE, VISIBILITY_MODES, asLeaks, asManifest, asSummary, createInstallGate, findSourceLeaks, isVisibleTo, stripSourceIdentity, summarizeProduct, type LibraryManifest, type LibraryMediaEntry, type SourceLeak } from "./product-library.core";
 
 const LIB_SUBDIR = ["platform", "product-library"] as const;
 const baseUrl = () => env.PUBLIC_BASE_URL.replace(/\/$/, "");
@@ -51,7 +51,7 @@ export async function linkOrCopy(src: string, dest: string): Promise<"link" | "c
 
 interface Snapshot {
   manifest: LibraryManifest;
-  summary: ReturnType<typeof summarizeProduct>;
+  summary: ReturnType<typeof summarizeProduct> & { datosDelOrigen: SourceLeak[] };
   mediaBytes: number;
   name: string;
   shortDescription: string;
@@ -112,9 +112,20 @@ async function takeSnapshot(libraryId: string, companyId: string, productId: str
     .filter((f) => typeof f.url === "string" && Boolean(media[f.url]))
     .map(({ id: _id, storagePath: _sp, privateDownload: _pd, ...f }) => f);
 
+  // Datos que delatarían al negocio de origen dentro de los textos (solo los ve la consola).
+  const source = await prisma.company.findUnique({
+    where: { id: companyId },
+    select: { name: true, adminPhone: true, users: { select: { phone: true } }, paymentConfig: { select: { methods: { select: { number: true, holder: true } } } } },
+  });
+  const methods = source?.paymentConfig?.methods ?? [];
+  const datosDelOrigen = findSourceLeaks(rewritten, {
+    names: [source?.name ?? "", ...methods.map((m) => m.holder)],
+    numbers: [source?.adminPhone ?? "", ...(source?.users ?? []).map((u) => u.phone ?? ""), ...methods.map((m) => m.number)],
+  });
+
   return {
     manifest: { product: rewritten, media },
-    summary: summarizeProduct(rewritten, { privadosOmitidos: privados, multimediaFaltante: missing }),
+    summary: { ...summarizeProduct(rewritten, { privadosOmitidos: privados, multimediaFaltante: missing }), datosDelOrigen },
     mediaBytes,
     name: row.name,
     shortDescription: row.shortDescription,
@@ -150,6 +161,8 @@ const adminSelect = {
   sourceProductId: true,
   sourceSyncedAt: true,
   updatedAt: true,
+  visibility: true,
+  companies: { select: { companyId: true } },
 } satisfies Prisma.LibraryProductSelect;
 
 export async function listLibraryAdmin() {
@@ -167,11 +180,13 @@ export async function listLibraryAdmin() {
   }
   const companyName = new Map(companies.map((c) => [c.id, c.name]));
   const sourceUpdated = new Map(sources.map((p) => [p.id, p.updatedAt]));
-  return rows.map((r) => {
+  return rows.map(({ companies: visibilityRows, ...r }) => {
     const updated = r.sourceProductId ? sourceUpdated.get(r.sourceProductId) : undefined;
     return {
       ...r,
       summary: asSummary(r.summary),
+      datosDelOrigen: asLeaks(r.summary),
+      visibilityCompanyIds: visibilityRows.map((c) => c.companyId),
       negocios: companiesByLib.get(r.id)?.size ?? 0,
       origen: r.sourceCompanyId ? companyName.get(r.sourceCompanyId) ?? null : null,
       // El original sigue ahí y cambió después de la última copia.
@@ -263,6 +278,7 @@ export async function addFromCompany(input: z.infer<typeof addFromCompanySchema>
       if (snap.summary.privadosOmitidos) avisos.push(`${snap.summary.privadosOmitidos} archivo(s) privado(s) no viajan a la biblioteca.`);
       if (snap.summary.multimediaFaltante) avisos.push(`${snap.summary.multimediaFaltante} archivo(s) del original ya no estaban en disco.`);
       if (snap.mediaBytes > HEAVY_PRODUCT_BYTES) avisos.push("Pesa más de 300 MB.");
+      for (const l of snap.summary.datosDelOrigen) avisos.push(`Aparece «${l.dato}» en: ${l.campos.join(", ")}.`);
       results.push({ productId, name: snap.name, status: "ok", id, avisos });
     } catch (err) {
       // Nada a medias: se borra la carpeta de la copia que no llegó a guardarse.
@@ -296,6 +312,31 @@ export async function updateLibraryProduct(id: string, input: z.infer<typeof lib
   if (input.sortOrder !== undefined) data.sortOrder = input.sortOrder;
   await prisma.libraryProduct.update({ where: { id }, data });
   return { success: true };
+}
+
+export const visibilitySchema = z.object({
+  mode: z.enum(VISIBILITY_MODES),
+  companyIds: z.array(z.string().uuid()).max(500).default([]),
+});
+
+/** Quién ve el producto: todos, solo una lista o todos menos una lista. */
+export async function setLibraryVisibility(id: string, input: z.infer<typeof visibilitySchema>) {
+  const current = await prisma.libraryProduct.findUnique({ where: { id }, select: { id: true } });
+  if (!current) throw new AppError("Ese producto ya no está en la biblioteca", 404);
+  const ids = input.mode === "ALL" ? [] : [...new Set(input.companyIds)];
+  if (input.mode === "ONLY" && !ids.length) throw new AppError("Elige al menos un negocio, o deja «Todos»", 422);
+  const valid = ids.length ? (await prisma.company.findMany({ where: { id: { in: ids } }, select: { id: true } })).map((c) => c.id) : [];
+  await prisma.$transaction([
+    prisma.libraryProductCompany.deleteMany({ where: { libraryProductId: id } }),
+    prisma.libraryProductCompany.createMany({ data: valid.map((companyId) => ({ libraryProductId: id, companyId })) }),
+    prisma.libraryProduct.update({ where: { id }, data: { visibility: input.mode } }),
+  ]);
+  return { mode: input.mode, companyIds: valid };
+}
+
+/** Negocios de infoproductos, para elegir en la visibilidad y en los regalos. */
+export async function listLibraryCompanies() {
+  return prisma.company.findMany({ where: { vertical: LIBRARY_VERTICAL }, select: { id: true, name: true }, orderBy: { name: "asc" } });
 }
 
 /** Vuelve a tomar la copia desde el producto original y sube la versión. */
@@ -356,11 +397,15 @@ export async function hasLibraryAccess(companyId: string): Promise<boolean> {
 /** Vitrina para el negocio: solo lo publicado y solo datos livianos (nunca el manifiesto). */
 export async function listLibraryForCompany(companyId: string) {
   const company = await assertLibraryAccess(companyId);
-  const rows = await prisma.libraryProduct.findMany({
+  const all = await prisma.libraryProduct.findMany({
     where: { published: true },
-    select: { id: true, slug: true, name: true, description: true, category: true, coverUrl: true, suggestedPrice: true, currency: true, version: true, summary: true, _count: { select: { resources: true } } },
+    select: { id: true, slug: true, name: true, description: true, category: true, coverUrl: true, suggestedPrice: true, currency: true, version: true, summary: true, visibility: true, sourceCompanyId: true, companies: { select: { companyId: true } }, _count: { select: { resources: true } } },
     orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
   });
+  const rows = all
+    .filter((r) => isVisibleTo({ visibility: r.visibility, sourceCompanyId: r.sourceCompanyId, companyIds: r.companies.map((c) => c.companyId) }, companyId))
+    // Nada del origen ni de la visibilidad sale hacia el negocio.
+    .map(({ visibility: _v, sourceCompanyId: _s, companies: _c, ...r }) => r);
   const installs = await prisma.installedLibraryProduct.findMany({ where: { companyId, libraryProductId: { in: rows.map((r) => r.id) }, productId: { not: null } }, select: { libraryProductId: true, productId: true } });
   const alive = new Set((await prisma.product.findMany({ where: { companyId, id: { in: installs.map((i) => i.productId!) } }, select: { id: true } })).map((p) => p.id));
   const productByLib = new Map<string, string>();
@@ -385,8 +430,11 @@ export async function installLibraryProduct(companyId: string, libraryId: string
     companyId,
     () => new AppError("Ya hay una importación en curso. Espera a que termine.", 409),
     async () => {
-      const lib = await prisma.libraryProduct.findFirst({ where: { id: libraryId, published: true } });
-      if (!lib) throw new AppError("Ese producto ya no está disponible en la biblioteca", 404);
+      const lib = await prisma.libraryProduct.findFirst({ where: { id: libraryId, published: true }, include: { companies: { select: { companyId: true } } } });
+      // Oculto para este negocio = no existe (mismo mensaje, sin dar pistas).
+      if (!lib || !isVisibleTo({ visibility: lib.visibility, sourceCompanyId: lib.sourceCompanyId, companyIds: lib.companies.map((c) => c.companyId) }, companyId)) {
+        throw new AppError("Ese producto ya no está disponible en la biblioteca", 404);
+      }
       const manifest = asManifest(lib.manifest);
 
       const destDir = path.join(uploadsRoot(), "products", companyId);
@@ -419,7 +467,8 @@ export async function installLibraryProduct(companyId: string, libraryId: string
         }) as Record<string, unknown>;
 
         const existing = await prisma.product.findMany({ where: { companyId }, select: { slug: true } });
-        const slug = uniqueSlug(String(rewritten.slug ?? "") || slugify(lib.name, 60) || "producto", new Set(existing.map((p) => p.slug)));
+        // El nombre interno sale del nombre de vitrina, no del que tenía en el negocio de origen.
+        const slug = uniqueSlug(slugify(lib.name, 60) || "producto", new Set(existing.map((p) => p.slug)));
         const candidate = buildImportCandidate(rewritten, slug, lib.name, urlMap);
         const payload = productBodySchema.parse({
           ...candidate,
@@ -454,7 +503,8 @@ export async function installLibraryProduct(companyId: string, libraryId: string
         activo: false,
         recursosExtra,
         avisos: warnings,
-        siguientes: ["Revisa el precio.", "Revisa el mensaje y el enlace de entrega.", "Activa el producto."],
+        aviso: PERSONAL_DATA_NOTICE,
+        siguientes: NEXT_STEPS,
       };
     },
   );
