@@ -3,6 +3,7 @@ import authRoutes from "../modules/auth/auth.routes";
 import businessRoutes from "../modules/business/business.routes";
 import agentConfigRoutes from "../modules/agent-config/agent-config.routes";
 import whatsappConfigRoutes from "../modules/whatsapp-config/whatsapp-config.routes";
+import whatsappLinesRoutes from "../modules/whatsapp-lines/lines.routes";
 import whatsappGroupsRoutes from "../modules/whatsapp-groups/whatsapp-groups.routes";
 import paymentConfigRoutes from "../modules/payment-config/payment-config.routes";
 import productsRoutes from "../modules/products/products.routes";
@@ -75,6 +76,7 @@ router.use("/agent-config", billingGuard(), agentConfigRoutes);
 // Grupos de WhatsApp (SMS Tools): va ANTES para que no lo capture el router del canal.
 router.use("/whatsapp-config/groups", billingGuard(), whatsappGroupsRoutes);
 router.use("/whatsapp-config", billingGuard(), whatsappConfigRoutes);
+router.use("/whatsapp-lines", billingGuard(), whatsappLinesRoutes);
 router.use("/payment-config", billingGuard(), paymentConfigRoutes);
 router.use("/products", billingGuard(), productsRoutes);
 router.use("/copilot", billingGuard(), copilotRoutes);

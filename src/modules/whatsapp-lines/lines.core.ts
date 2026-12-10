@@ -19,9 +19,11 @@ export type LineRow = {
   isActive: boolean;
   connected: boolean;
   maxPerHour: number | null;
+  /** Línea quitada que se conserva por sus chats: no envía ni recibe. */
+  archivedAt: Date | null;
 };
 
-const LINE_SELECT = { id: true, companyId: true, label: true, account: true, phone: true, isActive: true, connected: true, maxPerHour: true } as const;
+const LINE_SELECT = { id: true, companyId: true, label: true, account: true, phone: true, isActive: true, connected: true, maxPerHour: true, archivedAt: true } as const;
 
 /** Cuánto vive en memoria la lista de líneas de un negocio. */
 const CACHE_TTL_MS = 60_000;
@@ -56,7 +58,7 @@ export function samePhone(a: string | null | undefined, b: string | null | undef
  * proveedor (si vino), luego por el número receptor. Solo líneas activas y ya vinculadas. Puro.
  */
 export function matchLine(lines: LineRow[], inbound: { account?: string | null; businessPhone?: string | null }): LineRow | null {
-  const usable = lines.filter((l) => l.isActive && l.account);
+  const usable = lines.filter((l) => l.isActive && l.account && !l.archivedAt);
   if (inbound.account) {
     const byAccount = usable.find((l) => l.account === inbound.account);
     if (byAccount) return byAccount;
@@ -98,6 +100,11 @@ export async function companyHasLines(companyId: string): Promise<boolean> {
   return (await load(companyId)).lines.length > 0;
 }
 
+/** ¿La línea puede enviar ahora? Activa, vinculada y no archivada. Puro. */
+export function lineCanSend(line: LineRow | null | undefined): boolean {
+  return !!line && line.isActive && !!line.account && !line.archivedAt;
+}
+
 /**
  * Canales de chat del negocio para filtrar listas: WhatsApp (principal y líneas) y chat
  * web. Para un negocio sin líneas adicionales es exactamente ["whatsapp", "web"], la
@@ -121,7 +128,7 @@ export async function getLine(companyId: string, lineId: string | null | undefin
  */
 export async function platformHasLines(): Promise<boolean> {
   if (Date.now() - anyLineAt < CACHE_TTL_MS) return anyLine;
-  anyLine = (await prisma.whatsappLine.count({ where: { isActive: true, account: { not: null } } })) > 0;
+  anyLine = (await prisma.whatsappLine.count({ where: { isActive: true, archivedAt: null, account: { not: null } } })) > 0;
   anyLineAt = Date.now();
   return anyLine;
 }
@@ -137,6 +144,7 @@ export async function findLineForInbound(inbound: { account?: string | null; bus
   const rows = await prisma.whatsappLine.findMany({
     where: {
       isActive: true,
+      archivedAt: null,
       account: { not: null },
       company: { isActive: true, extraWhatsappLines: { gt: 0 } },
       OR: [

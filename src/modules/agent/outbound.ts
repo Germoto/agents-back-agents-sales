@@ -13,7 +13,7 @@ import { AppError } from "../../lib/app-error";
 import { decodeEntities } from "../../lib/html-entities";
 import { decryptCredential } from "../../lib/credentials-crypto";
 import { socketService, SOCKET_EVENTS } from "../../lib/socket";
-import { companyHasLines, getLine } from "../whatsapp-lines/lines.core";
+import { companyHasLines, getLine, lineCanSend } from "../whatsapp-lines/lines.core";
 import { DOCUMENT_MIME, META_DOCUMENT_EXTS, extOf, isDocumentExt } from "../../lib/document-types";
 
 // El canal WEB (widget embebible) es un sender más: el mensaje se emite por
@@ -51,7 +51,7 @@ export async function loadWhatsappSender(
     // Chat de una línea adicional: sale por esa línea o no sale. Nunca por otro número,
     // para que el cliente no reciba mensajes de un número que no conoce.
     const line = await getLine(companyId, lineId);
-    if (config.provider !== "SMSTOOLS" || !line || !line.isActive || !line.account) return null;
+    if (config.provider !== "SMSTOOLS" || !line || !lineCanSend(line) || !line.account) return null;
     return { provider: "SMSTOOLS", apiUrl: config.apiUrl, secret: config.secret, account: line.account };
   }
   if (config.provider === "META") {

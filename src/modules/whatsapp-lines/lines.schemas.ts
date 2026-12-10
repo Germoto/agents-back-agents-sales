@@ -1,0 +1,19 @@
+import { z } from "zod";
+
+const label = z.string().trim().min(1, "Ponle un nombre a la línea").max(40);
+
+export const createLineSchema = z.object({ label });
+
+export const linkLineSchema = z.object({
+  /** `unique` de la cuenta recién vinculada por QR en SMS Tools. */
+  unique: z.string().trim().min(3).max(120).regex(/^\S+$/, "Cuenta no válida"),
+});
+
+export const updateLineSchema = z
+  .object({
+    label: label.optional(),
+    /** Tope de mensajes automáticos por hora. null = el del negocio. */
+    maxPerHour: z.number().int().min(1).max(600).nullable().optional(),
+    isActive: z.boolean().optional(),
+  })
+  .refine((v) => Object.keys(v).length > 0, "No hay nada que cambiar");

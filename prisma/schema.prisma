@@ -561,6 +561,9 @@ model WhatsappLine {
   maxPerHour       Int?
   /// Ritmo de altas a grupos propio de la línea (mismo formato que WhatsappConfig).
   groupAddPacing   Json?
+  /// Línea quitada por el dueño que ya tenía chats: se conserva para que esos chats sigan
+  /// visibles, pero no envía, no recibe y no cuenta en el cupo.
+  archivedAt       DateTime?
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
   company          Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)

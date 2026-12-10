@@ -16,6 +16,7 @@ CREATE TABLE "WhatsappLine" (
     "downNotifiedAt" TIMESTAMP(3),
     "maxPerHour" INTEGER,
     "groupAddPacing" JSONB,
+    "archivedAt" TIMESTAMP(3),
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 
