@@ -526,8 +526,10 @@ export function stripAnswerLabel(text: string): string {
 const START_TOOL = "marcar_inicio";
 /** Tope de líneas que se revisan; un texto más largo no se consulta. */
 const REASONING_MAX_LINES = 40;
+/** Tope de las consultas internas que se esperan antes de responder: pasado esto, el turno sigue sin ellas. */
+const AUX_CHECK_TIMEOUT_MS = 8_000;
 /** Si la revisión demora más que esto, el texto sale como está. */
-const REASONING_TIMEOUT_MS = 8_000;
+const REASONING_TIMEOUT_MS = AUX_CHECK_TIMEOUT_MS;
 /** Revisiones como máximo por turno (el turno puede reescribir su texto varias veces). */
 const REASONING_MAX_CHECKS = 3;
 
@@ -765,7 +767,10 @@ async function customerPromiseBackup(ctx: TurnContext, history: ChatMessage[], f
   const now = zonedParts(new Date(), tz);
   const today = `${now.year}-${String(now.month).padStart(2, "0")}-${String(now.day).padStart(2, "0")}`;
   const weekday = WEEKDAYS[new Date(Date.UTC(now.year, now.month - 1, now.day)).getUTCDay()];
-  const res = await chatCompletion({
+  // Con tope de tiempo: esta consulta se espera antes de enviar la respuesta del turno y
+  // no puede retrasarla. Si se pasa, no se programa nada (igual que cuando falla).
+  let promiseTimer: NodeJS.Timeout | undefined;
+  const promiseCall = chatCompletion({
     apiKey,
     model: ctx.config.openai.model,
     baseUrl: ctx.config.openai.baseUrl,
@@ -804,6 +809,20 @@ async function customerPromiseBackup(ctx: TurnContext, history: ChatMessage[], f
     ],
     toolChoice: { type: "function", function: { name: PROMISE_TOOL } },
   });
+  // Si la consulta termina después del tope, su resultado (o su error) se ignora.
+  promiseCall.catch(() => undefined);
+  const res = await Promise.race([
+    promiseCall,
+    new Promise<null>((resolve) => {
+      promiseTimer = setTimeout(() => resolve(null), AUX_CHECK_TIMEOUT_MS);
+    }),
+  ]).finally(() => {
+    if (promiseTimer) clearTimeout(promiseTimer);
+  });
+  if (!res) {
+    console.warn(`[agent] promesa del cliente: la revisión tardó más de ${AUX_CHECK_TIMEOUT_MS / 1000} s y se omitió convo=${ctx.conversationId}`);
+    return;
+  }
   const promise = parseCustomerPromise(res);
   if (!promise) return;
   const smart = normalizeSmartFollowup(ctx.config.agent.followupConfig);
@@ -820,6 +839,9 @@ async function customerPromiseBackup(ctx: TurnContext, history: ChatMessage[], f
   (ctx.guardEvents ??= []).push(`promesa del cliente: el sistema programó el mensaje de respaldo para el ${when}`);
   console.log(`[agent] promesa del cliente (respaldo programado para ${when}) convo=${ctx.conversationId}: ${customerText.slice(0, 120)}`);
 }
+
+/** Solo para pruebas. */
+export const __promiseBackupForTests = customerPromiseBackup;
 
 async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promise<string> {
   // En modo FLOW buildBotConfig no exige apiKey; el agente IA sí la necesita.
