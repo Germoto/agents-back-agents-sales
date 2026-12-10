@@ -47,6 +47,7 @@ import {
   type GroupPause,
   type GroupPauseKind,
 } from "./group-pacing";
+import { companyHasLines } from "../whatsapp-lines/lines.core";
 
 const TRANSIENT_RETRY_MS = 5 * 60_000;
 const STALE_CLAIM_MS = 10 * 60_000;
@@ -503,9 +504,21 @@ export async function refreshInvited(companyId: string, groupId: string) {
 export type EnqueueResult = {
   total: number;
   queued: number;
-  skipped: { yaEnGrupo: number; enCola: number; noContactar: number; sinWhatsapp: number; salioDelGrupo: number; noEncontrados: number };
+  skipped: { yaEnGrupo: number; enCola: number; noContactar: number; sinWhatsapp: number; salioDelGrupo: number; noEncontrados: number; otraLinea: number };
   etaMinutes: number;
 };
+
+/** Línea del chat de WhatsApp más reciente de cada cliente (null = principal o sin chat). */
+async function latestChatLines(companyId: string, customerIds: string[]): Promise<Map<string, string | null>> {
+  const rows = await prisma.conversation.findMany({
+    where: { companyId, customerId: { in: customerIds }, channel: waChannelWhere() },
+    orderBy: { lastMessageAt: "desc" },
+    select: { customerId: true, lineId: true },
+  });
+  const out = new Map<string, string | null>();
+  for (const r of rows) if (!out.has(r.customerId)) out.set(r.customerId, r.lineId);
+  return out;
+}
 
 /**
  * Encola clientes para un grupo. Omite visitantes web, «No contactar», los que ya
@@ -538,7 +551,11 @@ export async function enqueueGroupAdd(opts: {
     }),
   ]);
   const existingBy = new Map(existing.map((m) => [m.customerId, m.status]));
-  const skipped = { yaEnGrupo: 0, enCola: 0, noContactar: 0, sinWhatsapp: 0, salioDelGrupo: 0, noEncontrados: ids.length - customers.length };
+  const skipped = { yaEnGrupo: 0, enCola: 0, noContactar: 0, sinWhatsapp: 0, salioDelGrupo: 0, noEncontrados: ids.length - customers.length, otraLinea: 0 };
+  // Varias líneas: un cliente solo entra a grupos de la MISMA línea de su chat. Agregarlo
+  // desde un número que no conoce es lo que provoca bloqueos. Sin líneas adicionales no aplica.
+  const lineOfCustomer = (await companyHasLines(companyId)) ? await latestChatLines(companyId, ids) : null;
+  const groupLineId = lineOfCustomer ? ((await prisma.whatsappGroup.findUnique({ where: { id: groupId }, select: { lineId: true } }))?.lineId ?? null) : null;
   const toCreate: Prisma.WhatsappGroupMemberCreateManyInput[] = [];
   const toRequeue: string[] = [];
   const immediate = opts.immediate === true;
@@ -547,6 +564,7 @@ export async function enqueueGroupAdd(opts: {
     const digits = c.phone.replace(/\D/g, "");
     if (c.phone.startsWith("web:") || digits.length < 6) { skipped.sinWhatsapp += 1; continue; }
     if (c.optOutAt) { skipped.noContactar += 1; continue; }
+    if (lineOfCustomer && (lineOfCustomer.get(c.id) ?? null) !== groupLineId) { skipped.otraLinea += 1; continue; }
     const prev = existingBy.get(c.id);
     if (prev && SETTLED.includes(prev)) { skipped.yaEnGrupo += 1; continue; }
     if (prev && IN_QUEUE.includes(prev)) { skipped.enCola += 1; continue; }
