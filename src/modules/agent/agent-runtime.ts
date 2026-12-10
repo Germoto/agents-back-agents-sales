@@ -441,7 +441,17 @@ function mpLinkGuardNote(sent: boolean, toolResult: string, kind: "promise" | "p
 /** ¿La última línea con texto es solo el token (con o sin formato alrededor)? */
 export function endsWithNoReplyToken(text: string | null | undefined): boolean {
   const lines = (text ?? "").split("\n").map((l) => l.replace(/^[*_`"'.\[\]()\s]+|[*_`"'.\[\]()\s]+$/g, "")).filter(Boolean);
-  return lines.length > 1 && lines[lines.length - 1] === NO_REPLY_TOKEN;
+  return lines.length > 1 && isNoReplyToken(lines[lines.length - 1]);
+}
+
+/**
+ * ¿El texto es la palabra clave de silencio o una variante suya? El modelo a veces la
+ * escribe distinto (pasó en prod: al cliente le llegó «NO_RESPUESTA»). Solo vale cuando
+ * el texto es ÚNICAMENTE esa palabra, con o sin formato alrededor. Puro.
+ */
+export function isNoReplyToken(text: string | null | undefined): boolean {
+  const t = (text ?? "").replace(/[*`"'.\[\]()]/g, "").trim();
+  return t === NO_REPLY_TOKEN || /^(SIN|NO)[_ ]RESPUESTA$/.test(t);
 }
 
 /**
@@ -458,7 +468,7 @@ export function choseSilence(text: string | null | undefined): boolean {
 export function finalReply(text: string | null | undefined): string {
   const raw = (text ?? "").trim();
   // Tolera formato alrededor del token (*SIN_RESPUESTA*, "SIN_RESPUESTA.", etc.).
-  if (raw === NO_REPLY_TOKEN || raw.replace(/[*`"'.\[\]()]/g, "").trim() === NO_REPLY_TOKEN) return "";
+  if (isNoReplyToken(raw)) return "";
   // El modelo razonó en voz alta y cerró con el token en su propia línea (pasó en prod:
   // «…lo correcto es dejar el turno en silencio.\n\nSIN_RESPUESTA»). Su decisión es el
   // silencio: lo de arriba es razonamiento, no un mensaje para el cliente.
