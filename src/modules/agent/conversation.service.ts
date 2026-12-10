@@ -922,7 +922,7 @@ export async function sendHumanReply(
   if (!convo) throw new AppError("Conversación no encontrada", 404);
 
   // Canal web: el mensaje viaja por socket al widget del visitante, no por WhatsApp.
-  const sender = convo.channel === "web" ? webSender(convo.id) : await loadWhatsappSender(companyId);
+  const sender = convo.channel === "web" ? webSender(convo.id) : await loadWhatsappSender(companyId, { conversationId: convo.id });
   if (!sender) throw new AppError("No hay una cuenta de WhatsApp activa para enviar", 422);
 
   // Responder CITANDO: resolver el wamid del mensaje citado (misma conversación)
@@ -988,7 +988,7 @@ export async function sendTypingState(
       select: { channel: true, customer: { select: { phone: true } } },
     });
     if (!convo || convo.channel === "web") return;
-    const sender = await loadWhatsappSender(companyId);
+    const sender = await loadWhatsappSender(companyId, { conversationId });
     if (!sender) return;
     await sendTyping(sender, convo.customer.phone.replace(/\D/g, ""), state);
   } catch (err) {
@@ -1027,7 +1027,7 @@ export async function reactToMessage(
     );
   }
 
-  const sender = await loadWhatsappSender(companyId);
+  const sender = await loadWhatsappSender(companyId, { conversationId });
   if (!sender) throw new AppError("No hay una cuenta de WhatsApp activa para enviar", 422);
 
   await sendReaction(sender, convo.customer.phone.replace(/\D/g, ""), {
@@ -1108,7 +1108,7 @@ export async function sendHumanMedia(
   });
   if (!convo) throw new AppError("Conversación no encontrada", 404);
 
-  const sender = convo.channel === "web" ? webSender(convo.id) : await loadWhatsappSender(companyId);
+  const sender = convo.channel === "web" ? webSender(convo.id) : await loadWhatsappSender(companyId, { conversationId: convo.id });
   if (!sender) throw new AppError("No hay una cuenta de WhatsApp activa para enviar", 422);
 
   const to = convo.customer.phone.replace(/\D/g, "");

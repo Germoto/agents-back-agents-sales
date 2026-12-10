@@ -13,7 +13,7 @@ import cron from "node-cron";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { smsTools } from "../../lib/smstools-client";
-import { loadWhatsappSender, sendText, sendMedia } from "./outbound";
+import { loadWhatsappSender, senderForChat, sendText, sendMedia } from "./outbound";
 import { notifyOwner } from "./conversation.service";
 import { deliver, fallbackLinkText } from "./delivery";
 import { isStickerGalleryUrl } from "../stickers/sticker-url";
@@ -71,7 +71,7 @@ export async function reconcile(): Promise<void> {
     orderBy: { createdAt: "asc" },
     take: BATCH,
     select: {
-      id: true, companyId: true, customerId: true, gatewayId: true, deliveryRetries: true, role: true,
+      id: true, companyId: true, customerId: true, conversationId: true, gatewayId: true, deliveryRetries: true, role: true,
       message: true, mediaUrl: true, createdAt: true, rawPayload: true,
       customer: { select: { phone: true } },
     },
@@ -140,9 +140,12 @@ export async function reconcile(): Promise<void> {
           if (claim.count === 0) continue;
           const to = m.customer.phone.replace(/\D/g, "");
           try {
+            // El reintento sale por la línea del chat; si esa línea no puede enviar, no se reintenta por otra.
+            const resend = await senderForChat(companyId, m.conversationId, sender);
+            if (!resend) throw new Error("la línea de este chat no está disponible");
             const r = m.mediaUrl
-              ? await sendMedia(sender, to, guessKindFromUrl(m.mediaUrl), m.mediaUrl, m.message ?? undefined)
-              : await sendText(sender, to, m.message ?? "");
+              ? await sendMedia(resend, to, guessKindFromUrl(m.mediaUrl), m.mediaUrl, m.message ?? undefined)
+              : await sendText(resend, to, m.message ?? "");
             await prisma.conversationMessage.update({
               where: { id: m.id },
               data: { gatewayId: r.gatewayId ?? m.gatewayId },
@@ -227,7 +230,7 @@ export async function driveLinkFallback(): Promise<void> {
         where: { id: m.id },
         data: { rawPayload: { ...payload, fallbackSentAt: new Date().toISOString() } as Prisma.InputJsonValue },
       });
-      const sender = await loadWhatsappSender(m.companyId);
+      const sender = await loadWhatsappSender(m.companyId, { conversationId });
       if (!sender) continue;
       const to = m.customer.phone.replace(/\D/g, "");
       await deliver(sender, to, { kind: "text", text: fallbackLinkText(link) }, {

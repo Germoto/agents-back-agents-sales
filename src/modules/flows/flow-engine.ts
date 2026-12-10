@@ -1429,7 +1429,7 @@ export async function resumeFlowOnTimeout(msg: ScheduledMessage): Promise<void> 
   const edge = node ? edgeFrom(flow, node.id, "timeout") : undefined;
   if (!node || !edge) return;
 
-  const sender = convo.channel === "web" ? webSender(convo.id) : await loadWhatsappSender(convo.companyId);
+  const sender = convo.channel === "web" ? webSender(convo.id) : await loadWhatsappSender(convo.companyId, { conversationId: convo.id });
   if (!sender) return;
 
   const company = await prisma.company.findUnique({
@@ -1801,7 +1801,7 @@ export async function resumeFlowOnPaymentOutcome(opts: {
     const node = nodeById(flow, fs.awaitingNodeId);
     if (!node || node.type !== "validate-payment") return;
 
-    const sender = convo.channel === "web" ? webSender(convo.id) : await loadWhatsappSender(convo.companyId);
+    const sender = convo.channel === "web" ? webSender(convo.id) : await loadWhatsappSender(convo.companyId, { conversationId: convo.id });
     if (!sender) return;
     const company = await prisma.company.findUnique({
       where: { id: convo.companyId },
@@ -1859,7 +1859,7 @@ export async function recheckFlowPayment(msg: ScheduledMessage, state: Conversat
   const node = nodeById(flow, fs.awaitingNodeId);
   if (!node || node.type !== "validate-payment") return;
 
-  const sender = convo.channel === "web" ? webSender(convo.id) : await loadWhatsappSender(msg.companyId);
+  const sender = convo.channel === "web" ? webSender(convo.id) : await loadWhatsappSender(msg.companyId, { conversationId: convo.id });
   if (!sender) return;
   const company = await prisma.company.findUnique({
     where: { id: msg.companyId },

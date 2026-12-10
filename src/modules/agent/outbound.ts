@@ -13,6 +13,7 @@ import { AppError } from "../../lib/app-error";
 import { decodeEntities } from "../../lib/html-entities";
 import { decryptCredential } from "../../lib/credentials-crypto";
 import { socketService, SOCKET_EVENTS } from "../../lib/socket";
+import { companyHasLines, getLine } from "../whatsapp-lines/lines.core";
 import { DOCUMENT_MIME, META_DOCUMENT_EXTS, extOf, isDocumentExt } from "../../lib/document-types";
 
 // El canal WEB (widget embebible) es un sender más: el mensaje se emite por
@@ -33,11 +34,26 @@ export function webSender(conversationId: string): WhatsappSender {
  * Devuelve las credenciales de envio de la empresa segun su proveedor, o null
  * si no hay una WhatsappConfig activa completa (no se puede responder sin eso).
  */
-export async function loadWhatsappSender(companyId: string): Promise<WhatsappSender | null> {
+export async function loadWhatsappSender(
+  companyId: string,
+  /**
+   * Con varias líneas: el chat (o la línea) por donde debe salir el mensaje. Sin esto, o
+   * en un negocio sin líneas adicionales, sale por la línea principal como siempre.
+   */
+  opts?: { conversationId?: string | null; lineId?: string | null },
+): Promise<WhatsappSender | null> {
   const config = await prisma.whatsappConfig.findFirst({
     where: { companyId, isActive: true },
   });
   if (!config) return null;
+  const lineId = await lineIdFor(companyId, opts);
+  if (lineId) {
+    // Chat de una línea adicional: sale por esa línea o no sale. Nunca por otro número,
+    // para que el cliente no reciba mensajes de un número que no conoce.
+    const line = await getLine(companyId, lineId);
+    if (config.provider !== "SMSTOOLS" || !line || !line.isActive || !line.account) return null;
+    return { provider: "SMSTOOLS", apiUrl: config.apiUrl, secret: config.secret, account: line.account };
+  }
   if (config.provider === "META") {
     if (!config.metaAccessToken || !config.metaPhoneNumberId) return null;
     return {
@@ -48,6 +64,31 @@ export async function loadWhatsappSender(companyId: string): Promise<WhatsappSen
   }
   if (!config.account) return null;
   return { provider: "SMSTOOLS", apiUrl: config.apiUrl, secret: config.secret, account: config.account };
+}
+
+/** Línea adicional por la que debe salir un envío; null = línea principal. */
+async function lineIdFor(companyId: string, opts?: { conversationId?: string | null; lineId?: string | null }): Promise<string | null> {
+  if (!opts) return null;
+  if (opts.lineId) return opts.lineId;
+  if (!opts.conversationId) return null;
+  // Negocio sin líneas adicionales: no hay nada que consultar.
+  if (!(await companyHasLines(companyId))) return null;
+  const convo = await prisma.conversation.findUnique({ where: { id: opts.conversationId }, select: { companyId: true, lineId: true } });
+  return convo && convo.companyId === companyId ? convo.lineId : null;
+}
+
+/**
+ * Remitente para escribirle al cliente de un chat cuando ya se tiene el de la línea
+ * principal a mano (que se sigue usando para los avisos al dueño). En un negocio sin
+ * líneas adicionales devuelve ese mismo, sin consultas extra.
+ */
+export async function senderForChat(
+  companyId: string,
+  conversationId: string | null | undefined,
+  mainSender: WhatsappSender | null,
+): Promise<WhatsappSender | null> {
+  if (!conversationId || !(await companyHasLines(companyId))) return mainSender;
+  return loadWhatsappSender(companyId, { conversationId });
 }
 
 /** Tipo de adjunto WhatsApp segun el tipo de ProductFile / media. */

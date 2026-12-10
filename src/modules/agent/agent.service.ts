@@ -36,7 +36,7 @@ import {
   notifyOwner,
 } from "./conversation.service";
 import { consumePlatformAi, getPlatformAiQuota, warnPlatformAiExhausted } from "./platform-ai-quota";
-import { loadWhatsappSender, sendText, sendMedia, sendTyping, webSender, type WhatsappSender } from "./outbound";
+import { loadWhatsappSender, senderForChat, sendText, sendMedia, sendTyping, webSender, type WhatsappSender } from "./outbound";
 import { readReceiptImage } from "./receipt-vision";
 import { describeSticker } from "./sticker-vision";
 import { fulfillPendingDeliveryEmail } from "./email-delivery";
@@ -647,7 +647,7 @@ export async function handleInbound(inbound: InboundMessage): Promise<void> {
       ScheduledMessageType.POST_SALE,
       ScheduledMessageType.CUSTOM,
     ], { reason: CANCEL_REASON.reset });
-    const sender = await loadWhatsappSender(companyId);
+    const sender = await loadWhatsappSender(companyId, { conversationId: convo.conversationId });
     if (sender) {
       try {
         await sendText(
@@ -918,7 +918,8 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
   // avisos al ADMIN siguen saliendo por WhatsApp si la empresa lo tiene activo.
   const isWeb = runtime.channel === "web";
   const waSender = await loadWhatsappSender(companyId);
-  const sender = isWeb ? webSender(conversationId) : waSender;
+  // Al cliente se le responde por la línea de su chat; los avisos al dueño siguen por la principal.
+  const sender = isWeb ? webSender(conversationId) : await senderForChat(companyId, conversationId, waSender);
   if (!sender) {
     console.warn(`[agent] empresa ${companyId} sin WhatsappConfig activa con account`);
     return;
@@ -1236,7 +1237,7 @@ export async function recheckPayment(msg: {
       return;
     }
     const waSender = await loadWhatsappSender(msg.companyId);
-    const sender = runtime.channel === "web" ? webSender(conversationId) : waSender;
+    const sender = runtime.channel === "web" ? webSender(conversationId) : await senderForChat(msg.companyId, conversationId, waSender);
     if (!sender) return;
     const to = (md.customerPhone ?? "").replace(/\D/g, "");
     const noticeIds = { companyId: msg.companyId, customerId: msg.customerId, conversationId };
@@ -1449,7 +1450,7 @@ export async function handleExternalPaymentApproved(opts: {
     // Canal web: la entrega va por socket al widget; los avisos al admin por WhatsApp.
     const isWeb = convo.channel === "web";
     const waSender = await loadWhatsappSender(opts.companyId);
-    const sender = isWeb ? webSender(opts.conversationId) : waSender;
+    const sender = isWeb ? webSender(opts.conversationId) : await senderForChat(opts.companyId, opts.conversationId, waSender);
     if (!sender) return;
     // El sender WEB ignora `to`; el placeholder evita que un visitante anónimo
     // (phone sintético sin dígitos) se salte los guards `if (to)`.

@@ -10,7 +10,7 @@
 import { ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { buildBotConfig } from "../bot/bot.service";
-import { loadWhatsappSender, sendText, webSender } from "../agent/outbound";
+import { loadWhatsappSender, sendText, senderForChat, webSender } from "../agent/outbound";
 import { assignAndBuildDelivery, autoSaleNotice, muteCustomerToHuman } from "../agent/agent-tools";
 import { flushOutbox, gapMsFor } from "../agent/delivery";
 import { getConversationRuntime, recordMessage, saveState, type ConversationState } from "../agent/conversation.service";
@@ -138,7 +138,7 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
   }
 
   const waSender = await loadWhatsappSender(companyId);
-  const sender = runtime.channel === "web" ? webSender(conversation.id) : waSender;
+  const sender = runtime.channel === "web" ? webSender(conversation.id) : await senderForChat(companyId, conversation.id, waSender);
   const to = (receipt.customer?.phone ?? "").replace(/\D/g, "");
   if (!sender || (runtime.channel !== "web" && !to)) return skip("WhatsApp no configurado");
 

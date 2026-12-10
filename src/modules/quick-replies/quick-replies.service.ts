@@ -224,7 +224,7 @@ export async function sendQuickReply(
   if (!convo) throw new AppError("Conversación no encontrada", 404);
 
   const messages = (quickReply.messages as unknown as QuickReplyMessageInput[]) ?? [];
-  const sender = skipMessages ? null : await loadWhatsappSender(companyId);
+  const sender = skipMessages ? null : await loadWhatsappSender(companyId, { conversationId });
   if (!skipMessages) {
     if (!sender) throw new AppError("No hay una cuenta de WhatsApp activa para enviar", 422);
     if (!messages.length) throw new AppError("La respuesta rápida no tiene mensajes", 422);
