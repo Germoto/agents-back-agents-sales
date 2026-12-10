@@ -180,6 +180,11 @@ model Company {
   users                User[]
   agentConfig          AgentConfig?
   whatsappConfig       WhatsappConfig?
+  // Líneas adicionales de WhatsApp (la principal sigue siendo whatsappConfig).
+  whatsappLines        WhatsappLine[]
+  // Cupo de líneas adicionales que la plataforma le habilita a este negocio.
+  // 0 = la función de líneas no existe para él (todo funciona con la principal).
+  extraWhatsappLines   Int                   @default(0)
   paymentConfig        PaymentConfig?
   products             Product[]
   customers            Customer[]
@@ -528,6 +533,39 @@ model WhatsappConfig {
   createdAt         DateTime             @default(now())
   updatedAt         DateTime             @updatedAt
   company           Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+}
+
+/// Línea ADICIONAL de WhatsApp de un negocio. La línea principal sigue viviendo en
+/// WhatsappConfig y no cambia. Una línea extra es otra cuenta de SMS Tools bajo la misma
+/// clave del negocio: comparte productos, agente, CRM y recordatorios, y cada chat
+/// responde por la línea a la que escribió el cliente.
+model WhatsappLine {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId        String    @db.Uuid
+  /// Nombre visible en el panel ("Línea 2").
+  label            String
+  /// `unique` de la cuenta en SMS Tools. null mientras no termina de vincularse.
+  account          String?   @unique
+  /// Número de la línea, solo dígitos. Es lo que identifica la línea en un mensaje
+  /// entrante (el proveedor casi nunca envía la cuenta, sí el número receptor).
+  phone            String?   @unique
+  /// Apagada por el dueño: no envía ni recibe. Sus chats se conservan.
+  isActive         Boolean   @default(true)
+  /// Último estado de conexión leído del proveedor.
+  connected        Boolean   @default(false)
+  statusCheckedAt  DateTime?
+  /// Caída vigente y si ya se avisó al dueño (un aviso por caída).
+  downSince        DateTime?
+  downNotifiedAt   DateTime?
+  /// Tope de mensajes automáticos por hora de esta línea. null = el del negocio.
+  maxPerHour       Int?
+  /// Ritmo de altas a grupos propio de la línea (mismo formato que WhatsappConfig).
+  groupAddPacing   Json?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  company          Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
 }
 
 model PaymentConfig {
@@ -993,6 +1031,8 @@ model AdTouch {
   sourceType     String?
   messageId      String?
   entryId        String?   @db.Uuid // AdCatalogEntry.id resuelto al llegar (sin FK)
+  // Línea adicional por la que entró el clic (WhatsappLine.id, sin FK). null = principal.
+  lineId         String?   @db.Uuid
   flowConsumedAt DateTime?
   createdAt      DateTime  @default(now())
   customer       Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
@@ -1141,7 +1181,10 @@ model Conversation {
   id            String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   companyId     String                @db.Uuid
   customerId    String                @db.Uuid
+  // "whatsapp" = línea principal; "whatsapp:<lineId>" = línea adicional; "web" = chat web.
   channel       String                @default("whatsapp")
+  // Línea adicional por la que entró este chat (WhatsappLine.id, sin FK). null = principal.
+  lineId        String?               @db.Uuid
   status        ConversationStatus    @default(OPEN)
   state         Json                  @default("{}")
   lastInboundId String? // id del último mensaje de SMS Tools (idempotencia)
@@ -1164,6 +1207,7 @@ model Conversation {
   @@index([companyId, lastMessageAt])
   @@index([companyId, pinnedAt])
   @@index([companyId, favoriteAt])
+  @@index([companyId, lineId])
 }
 
 // Categoría de respuestas rápidas (estilo etiquetas de Google Keep, por tenant).
@@ -2599,6 +2643,8 @@ enum WhatsappGroupAddSource {
 model WhatsappGroup {
   id                 String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   companyId          String                 @db.Uuid
+  // Línea adicional que administra el grupo (WhatsappLine.id, sin FK). null = principal.
+  lineId             String?                @db.Uuid
   // Identificador estable del grupo en WhatsApp (…@g.us).
   gid                String
   name               String
