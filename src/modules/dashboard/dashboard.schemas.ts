@@ -6,6 +6,9 @@ const ymd = z
   .regex(/^\d{4}-\d{2}-\d{2}$/, "Fecha inválida (usa AAAA-MM-DD)")
   .refine((v) => !Number.isNaN(new Date(`${v}T00:00:00Z`).getTime()), "Fecha inválida");
 
+// Línea de WhatsApp: «main» (principal) o el id de una línea adicional.
+const lineKey = z.union([z.literal("main"), z.string().uuid("Línea inválida")]);
+
 const blankToUndefined = (v: unknown) => (typeof v === "string" && v.trim() === "" ? undefined : v);
 
 export const dashboardQuerySchema = z
@@ -14,6 +17,7 @@ export const dashboardQuerySchema = z
     from: z.preprocess(blankToUndefined, ymd.optional()),
     to: z.preprocess(blankToUndefined, ymd.optional()),
     productId: z.preprocess(blankToUndefined, z.string().uuid("Producto inválido").optional()),
+    lineId: z.preprocess(blankToUndefined, lineKey.optional()),
   })
   .refine((q) => !q.from || !q.to || q.from <= q.to, { message: "La fecha «desde» no puede ser posterior a «hasta»", path: ["from"] });
 
@@ -27,6 +31,7 @@ export const adLeadsQuerySchema = z
     from: z.preprocess(blankToUndefined, ymd.optional()),
     to: z.preprocess(blankToUndefined, ymd.optional()),
     productId: z.preprocess(blankToUndefined, z.string().uuid("Producto inválido").optional()),
+    lineId: z.preprocess(blankToUndefined, lineKey.optional()),
     adSourceId: z.string().trim().min(1, "Falta el anuncio").max(120),
   })
   .refine((q) => !q.from || !q.to || q.from <= q.to, { message: "La fecha «desde» no puede ser posterior a «hasta»", path: ["from"] });

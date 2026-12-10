@@ -15,6 +15,8 @@ import { loadSales, saleAmountFor, saleHasProduct, saleUnitsFor, type Sale } fro
 import { daysBetween, resolveRange } from "./dashboard-periods";
 import { adKeyOf, buildAdRows, collectAdCohort, countAdLeads, summarizeAds, type AdSaleRow } from "./dashboard-ads";
 import { waChannelWhere } from "../../lib/wa-channel";
+import { companyHasLines, listLines } from "../whatsapp-lines/lines.core";
+import { buildLineRows, channelOfLineKey, lineKeyOf, linesByAd, loadCustomerLines, remindersByLine, sentByLine, touchLineWhere, type CustomerLines } from "./dashboard-lines";
 
 interface SeriesPoint {
   date: string; // "2026-06-12" (día) o "2026-06" (mes)
@@ -60,6 +62,8 @@ export interface DashboardParams {
   from?: string; // YYYY-MM-DD
   to?: string; // YYYY-MM-DD
   productId?: string;
+  /** Línea de WhatsApp: «main» o el id de una línea adicional. Solo aplica en negocios con líneas. */
+  lineId?: string;
 }
 
 // Filas especiales de «Por anuncio» (no son anuncios).
@@ -93,7 +97,15 @@ async function computeDashboard(params: DashboardParams) {
   // ---- Ventas desde el periodo anterior hasta HOY (un solo fetch). Lo posterior al
   // rango solo se usa para saber si quien llegó en el periodo terminó comprando. ----
   const horizon = toDate.getTime() > now.getTime() ? toDate : now;
-  const allSales = await loadSales(companyId, prevFrom, horizon);
+  const allSalesRaw = await loadSales(companyId, prevFrom, horizon);
+
+  // ---- Líneas de WhatsApp. Un negocio sin líneas adicionales no entra aquí: sin
+  // consultas extra y con los mismos números de siempre. ----
+  const hasLines = await companyHasLines(companyId);
+  const customerLines: CustomerLines | null = hasLines ? await loadCustomerLines(companyId) : null;
+  const lineFilter = customerLines && params.lineId ? params.lineId : null;
+  const inLine = (customerId: string | null) => !lineFilter || lineKeyOf(customerLines!, customerId) === lineFilter;
+  const allSales = lineFilter ? allSalesRaw.filter((s) => inLine(s.customerId)) : allSalesRaw;
   const curAll = allSales.filter((s) => inRange(s.at, fromDate, toDate));
   const prevAll = allSales.filter((s) => inRange(s.at, prevFrom, prevTo));
   const cur = curAll.filter((s) => saleHasProduct(s, productId));
@@ -189,8 +201,13 @@ async function computeDashboard(params: DashboardParams) {
     ? { OR: [{ productId }, { productIds: { has: productId } }] }
     : {};
   const bookingProduct = productId ? { productId } : {};
+  const chatChannel = lineFilter ? channelOfLineKey(lineFilter) : waChannelWhere();
+  const reminderCount = async (from: Date, to: Date) =>
+    lineFilter
+      ? (await remindersByLine(companyId, FOLLOWUP_TYPES, from, to)).get(lineFilter) ?? 0
+      : prisma.scheduledMessage.count({ where: { companyId, status: "SENT", type: { in: FOLLOWUP_TYPES as any }, sentAt: { gte: from, lte: to } } });
   const [
-    customersWindow,
+    customersWindowRaw,
     conversationsCur,
     conversationsPrev,
     pendingReceipts,
@@ -207,11 +224,11 @@ async function computeDashboard(params: DashboardParams) {
       // Clientes creados en [prevFrom, toDate] (ids para separar actual/anterior y
       // cruzar con quienes cerraron venta).
       prisma.customer.findMany({ where: { companyId, createdAt: { gte: prevFrom, lte: toDate } }, select: { id: true, createdAt: true, adSourceId: true } }),
-      prisma.conversation.count({ where: { companyId, channel: waChannelWhere(), createdAt: { gte: fromDate, lte: toDate } } }),
-      prisma.conversation.count({ where: { companyId, channel: waChannelWhere(), createdAt: { gte: prevFrom, lte: prevTo } } }),
+      prisma.conversation.count({ where: { companyId, channel: chatChannel, createdAt: { gte: fromDate, lte: toDate } } }),
+      prisma.conversation.count({ where: { companyId, channel: chatChannel, createdAt: { gte: prevFrom, lte: prevTo } } }),
       prisma.paymentReceipt.count({ where: { companyId, status: { in: ["PENDIENTE", "EN_REVISION"] }, createdAt: { gte: fromDate, lte: toDate }, ...productClause } }),
-      prisma.scheduledMessage.count({ where: { companyId, status: "SENT", type: { in: FOLLOWUP_TYPES as any }, sentAt: { gte: fromDate, lte: toDate } } }),
-      prisma.scheduledMessage.count({ where: { companyId, status: "SENT", type: { in: FOLLOWUP_TYPES as any }, sentAt: { gte: prevFrom, lte: prevTo } } }),
+      reminderCount(fromDate, toDate),
+      reminderCount(prevFrom, prevTo),
       prisma.chatFlow.count({ where: { companyId } }),
       prisma.chatFlow.count({ where: { companyId, isActive: true } }),
       // Citas agendadas en el periodo (rubro servicios) y las que vienen en 24 h.
@@ -237,6 +254,7 @@ async function computeDashboard(params: DashboardParams) {
       }),
     ]);
 
+  const customersWindow = lineFilter ? customersWindowRaw.filter((c) => inLine(c.id)) : customersWindowRaw;
   const newCur = customersWindow.filter((c) => inRange(c.createdAt, fromDate, toDate));
   const newPrev = customersWindow.filter((c) => inRange(c.createdAt, prevFrom, prevTo));
   const newContacts: Delta = { value: newCur.length, prev: newPrev.length };
@@ -272,15 +290,16 @@ async function computeDashboard(params: DashboardParams) {
   // ventas de ese producto.
   const adCatalog = await resolveAdCatalog(companyId);
   // Clics del periodo y del periodo anterior (este último solo para comparar leads).
-  const touchSelect = { customerId: true, adSourceId: true, adTitle: true, createdAt: true } as const;
+  const touchSelect = { customerId: true, adSourceId: true, adTitle: true, createdAt: true, lineId: true } as const;
+  const touchLine = lineFilter ? touchLineWhere(lineFilter) : {};
   const [periodTouchesRaw, prevTouchesRaw] = await Promise.all([
     prisma.adTouch.findMany({
-      where: { companyId, createdAt: { gte: fromDate, lte: toDate } },
+      where: { companyId, ...touchLine, createdAt: { gte: fromDate, lte: toDate } },
       orderBy: { createdAt: "asc" },
       select: touchSelect,
     }),
     prisma.adTouch.findMany({
-      where: { companyId, createdAt: { gte: prevFrom, lte: prevTo } },
+      where: { companyId, ...touchLine, createdAt: { gte: prevFrom, lte: prevTo } },
       select: touchSelect,
     }),
   ]);
@@ -342,9 +361,36 @@ async function computeDashboard(params: DashboardParams) {
     purchasesByCustomer,
     slackMs: COHORT_SLACK_MS,
   });
-  const adPerformance = buildAdRows(adBuckets, (adSourceId, adTitle) =>
+  const adRows = buildAdRows(adBuckets, (adSourceId, adTitle) =>
     adSourceId && !AD_SPECIAL_ROWS.includes(adSourceId) ? adCatalogEntryFor(adCatalog, adSourceId, adTitle) : null,
   );
+  // Con líneas: por cuáles entró cada anuncio en el periodo (columna «Entra por»).
+  const adLines = hasLines ? linesByAd(periodTouches) : null;
+  const adPerformance = adLines ? adRows.map((r) => ({ ...r, lines: (r.adSourceId && adLines.get(r.adSourceId)) || [] })) : adRows;
+
+  // ---- Bloque «Por línea» (solo negocios con líneas). Respeta el producto, no el filtro
+  // de línea: siempre compara todas. ----
+  let byLine: ReturnType<typeof buildLineRows> | null = null;
+  if (customerLines) {
+    const [lines, sent] = await Promise.all([listLines(companyId), sentByLine(companyId, fromDate, toDate)]);
+    const lastSaleAll = new Map<string, number>();
+    for (const s of allSalesRaw) {
+      if (!s.customerId || !saleHasProduct(s, productId)) continue;
+      const t = s.at.getTime();
+      if (t > (lastSaleAll.get(s.customerId) ?? 0)) lastSaleAll.set(s.customerId, t);
+    }
+    byLine = buildLineRows({
+      lines: lines.map((l) => ({ id: l.id, label: l.label, phone: l.phone, isActive: l.isActive, connected: l.connected, linked: !!l.account, archived: !!l.archivedAt })),
+      mainPhone: null,
+      leads: customersWindowRaw
+        .filter((c) => inRange(c.createdAt, fromDate, toDate))
+        .map((c) => ({ lineKey: lineKeyOf(customerLines, c.id), bought: (lastSaleAll.get(c.id) ?? 0) >= c.createdAt.getTime() - COHORT_SLACK_MS })),
+      sales: allSalesRaw
+        .filter((s) => inRange(s.at, fromDate, toDate) && saleHasProduct(s, productId))
+        .map((s) => ({ lineKey: lineKeyOf(customerLines, s.customerId), amount: saleAmountFor(s, productId) })),
+      sent,
+    });
+  }
   // Resumen de los anuncios: lo que se lee de un vistazo arriba de la pestaña.
   const adSummary = summarizeAds(adPerformance, adBuckets, { leadsPrev: countAdLeads(prevTouches), specialKeys: AD_SPECIAL_ROWS });
 
@@ -352,6 +398,9 @@ async function computeDashboard(params: DashboardParams) {
     range: { from: range.from, to: range.to, prevFrom: range.prevFrom, prevTo: range.prevTo, period: params.period ?? null, granularity },
     currency,
     productId: productId ?? null,
+    // Filtro de línea aplicado («main» o id) y comparación por línea; null sin líneas adicionales.
+    lineId: lineFilter,
+    byLine,
     kpis: {
       revenue,
       sales,
@@ -601,7 +650,10 @@ export async function getDashboardExportData(params: DashboardParams) {
   ]);
 
   // Mismo criterio que el KPI de ventas: fecha dentro del rango y producto filtrado.
-  const salesOfProduct = salesAll.filter((s) => saleHasProduct(s, productId));
+  // Con filtro de línea, ventas y clientes nuevos del Excel son los de esa línea.
+  const exportLines = stats.lineId ? await loadCustomerLines(companyId) : null;
+  const inExportLine = (customerId: string | null) => !exportLines || lineKeyOf(exportLines, customerId) === stats.lineId;
+  const salesOfProduct = salesAll.filter((s) => saleHasProduct(s, productId) && inExportLine(s.customerId));
   const salesFiltered = salesOfProduct.filter((s) => inRange(s.at, fromDate, toDate)).slice(0, EXPORT_ROW_CAP);
 
   // Nombres de TODOS los productos referenciados (sales + pending) y clientes de las ventas.
@@ -666,7 +718,7 @@ export async function getDashboardExportData(params: DashboardParams) {
     products: productsLabel(r),
   }));
 
-  const newCustomers = customersRaw.map((c) => ({
+  const newCustomers = customersRaw.filter((c) => inExportLine(c.id)).map((c) => ({
     date: c.createdAt,
     name: c.name,
     phone: c.phone,

@@ -14,7 +14,7 @@ router.use(requireAuth);
 // `from`/`to` solo se usan para un rango personalizado.
 const paramsOf = (req: Request) => {
   const q = req.query as unknown as DashboardQueryInput;
-  return { companyId: req.user!.companyId, period: q.period, from: q.from, to: q.to, productId: q.productId };
+  return { companyId: req.user!.companyId, period: q.period, from: q.from, to: q.to, productId: q.productId, lineId: q.lineId };
 };
 
 router.get(
