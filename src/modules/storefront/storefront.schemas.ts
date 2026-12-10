@@ -79,6 +79,8 @@ export const updateStorefrontConfigSchema = z.object({
     .optional(),
   logoUrl: z.string().trim().max(500).nullable().optional(),
   whatsappNumber: z.string().trim().max(30).nullable().optional(),
+  // Línea adicional de WhatsApp por la que la tienda le escribe al comprador. null = principal.
+  whatsappLineId: z.string().uuid().nullable().optional(),
   productIds: z.array(z.string().uuid()).max(200).optional(),
   manualPaymentsEnabled: z.boolean().optional(),
   // Portada

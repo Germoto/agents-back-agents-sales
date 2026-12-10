@@ -33,6 +33,7 @@ import { checkManualSendGate } from "../agent/manual-send-gate";
 import { sendDigitalDeliveryEmail, EmailDeliveryError } from "../agent/email-delivery";
 import { handleExternalPaymentApproved } from "../agent/agent.service";
 import { loadWhatsappSender, sendMedia } from "../agent/outbound";
+import { companyHasLines, getLine, lineCanSend } from "../whatsapp-lines/lines.core";
 import { buildBotConfig } from "../bot/bot.service";
 import { readReceiptImage } from "../agent/receipt-vision";
 import { claimPayment, matchPayments, updatePaymentStatus } from "../public-payments/public-payments.service";
@@ -1629,9 +1630,11 @@ export async function fulfillStoreOrder(
   let waDelivered = false;
   if (order.phone && !order.phone.startsWith("web:")) {
     try {
-      const sender = await loadWhatsappSender(companyId);
+      // La tienda le escribe al comprador por su línea (la principal si no se eligió otra).
+      const storeLine = await storeLineId(companyId);
+      const sender = await loadWhatsappSender(companyId, storeLine ? { lineId: storeLine } : undefined);
       if (sender) {
-        const convo = await loadOrCreateConversation(companyId, order.phone, null);
+        const convo = await loadOrCreateConversation(companyId, order.phone, null, storeLine);
         await handleExternalPaymentApproved({
           companyId,
           conversationId: convo.conversationId,
@@ -1843,7 +1846,7 @@ async function announcePhysicalOrder(storeOrderId: string, opts: { stockWarnings
     if (!phone) return;
     const [cfg, convo] = await Promise.all([
       prisma.storefrontConfig.findUnique({ where: { companyId }, select: { physical: true } }),
-      loadOrCreateConversation(companyId, phone, null),
+      loadOrCreateConversation(companyId, phone, null, await storeLineId(companyId)),
     ]);
     const settings = physicalSettingsOf(cfg?.physical);
     const note = (message: string) =>
@@ -2780,6 +2783,18 @@ export async function getStorefrontConfig(companyId: string) {
   return { ...cfg, ...resolvedSales(cfg, kind), physical: physicalSettingsOf(cfg.physical), status: await storefrontStatus(companyId, cfg.enabled) };
 }
 
+/**
+ * Línea de WhatsApp por la que la tienda le escribe al comprador (confirmación del
+ * pedido y entrega). null = la principal: lo de siempre, y también cuando la línea
+ * elegida ya no existe o está apagada.
+ */
+export async function storeLineId(companyId: string): Promise<string | null> {
+  if (!(await companyHasLines(companyId))) return null;
+  const cfg = await prisma.storefrontConfig.findUnique({ where: { companyId }, select: { whatsappLineId: true } });
+  const line = await getLine(companyId, cfg?.whatsappLineId);
+  return lineCanSend(line) ? line!.id : null;
+}
+
 export async function updateStorefrontConfig(
   companyId: string,
   data: {
@@ -2789,6 +2804,8 @@ export async function updateStorefrontConfig(
     accentColor?: string | null;
     logoUrl?: string | null;
     whatsappNumber?: string | null;
+    /** Línea adicional por la que la tienda escribe al comprador. null = principal. */
+    whatsappLineId?: string | null;
     productIds?: string[];
     manualPaymentsEnabled?: boolean;
     heroSlides?: {
@@ -2950,6 +2967,10 @@ export async function updateStorefrontConfig(
     const st = await storefrontStatus(companyId, true);
     if (!st.slugValido) throw new AppError(`No se puede activar: ${st.slugProblema}`, 409);
   }
+  if (data.whatsappLineId) {
+    const line = await getLine(companyId, data.whatsappLineId);
+    if (!line || line.archivedAt) throw new AppError("Esa línea de WhatsApp no existe.", 400);
+  }
   const cfg = await prisma.storefrontConfig.upsert({
     where: { companyId },
     update: {
@@ -2959,6 +2980,7 @@ export async function updateStorefrontConfig(
       ...(data.accentColor !== undefined ? { accentColor: data.accentColor || null } : {}),
       ...(data.logoUrl !== undefined ? { logoUrl: data.logoUrl || null } : {}),
       ...(data.whatsappNumber !== undefined ? { whatsappNumber: data.whatsappNumber?.replace(/\D/g, "") || null } : {}),
+      ...(data.whatsappLineId !== undefined ? { whatsappLineId: data.whatsappLineId || null } : {}),
       ...(data.productIds !== undefined ? { productIds: data.productIds } : {}),
       ...(data.manualPaymentsEnabled !== undefined ? { manualPaymentsEnabled: data.manualPaymentsEnabled } : {}),
       ...extra,
@@ -2971,6 +2993,7 @@ export async function updateStorefrontConfig(
       accentColor: data.accentColor || null,
       logoUrl: data.logoUrl || null,
       whatsappNumber: data.whatsappNumber?.replace(/\D/g, "") || null,
+      whatsappLineId: data.whatsappLineId || null,
       productIds: data.productIds ?? [],
       manualPaymentsEnabled: data.manualPaymentsEnabled ?? true,
       ...extra,

@@ -38,3 +38,6 @@ ALTER TABLE "Conversation" ADD COLUMN "lineId" UUID;
 CREATE INDEX "Conversation_companyId_lineId_idx" ON "Conversation"("companyId", "lineId");
 ALTER TABLE "AdTouch" ADD COLUMN "lineId" UUID;
 ALTER TABLE "WhatsappGroup" ADD COLUMN "lineId" UUID;
+
+-- Línea por la que la tienda web le escribe al comprador. NULL = línea principal.
+ALTER TABLE "StorefrontConfig" ADD COLUMN "whatsappLineId" UUID;

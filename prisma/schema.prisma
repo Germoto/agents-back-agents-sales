@@ -2094,6 +2094,8 @@ model StorefrontConfig {
   logoUrl               String?
   // Número para el botón "Escríbenos por WhatsApp" (solo dígitos, con código de país).
   whatsappNumber        String?
+  // Línea adicional de WhatsApp por la que la tienda le escribe al comprador. null = principal.
+  whatsappLineId        String?  @db.Uuid
   // Productos a mostrar; vacío = todos los elegibles (digitales con entrega por correo).
   productIds            String[] @default([]) @db.Uuid
   // Pago con Yape/Plin (métodos manuales de Pagos) subiendo el comprobante en la tienda.

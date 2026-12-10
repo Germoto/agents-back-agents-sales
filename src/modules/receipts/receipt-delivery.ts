@@ -18,7 +18,7 @@ import { CANCEL_REASON, cancelPendingReminders } from "../scheduler/scheduler.se
 import { markFollowupReset } from "../scheduler/smart-followup";
 import { clearMpLinkState } from "../agent/payment-methods";
 import { confirmOwnerReviewedPayment } from "../orders/order-notify.service";
-import { chatChannelsOf } from "../whatsapp-lines/lines.core";
+import { companyHasLines, chatChannelsOf } from "../whatsapp-lines/lines.core";
 
 export type ApprovedReceiptDelivery = {
   /** true = se enviaron mensajes de entrega por el chat. */
@@ -70,18 +70,27 @@ export async function deliverApprovedReceipt(companyId: string, receiptId: strin
 async function deliverReceipt(companyId: string, receiptId: string): Promise<ApprovedReceiptDelivery> {
   const receipt = await prisma.paymentReceipt.findFirst({
     where: { id: receiptId, companyId },
-    select: { id: true, status: true, productId: true, customerId: true, digitalSaleId: true, customer: { select: { phone: true } } },
+    select: { id: true, status: true, productId: true, customerId: true, digitalSaleId: true, metadata: true, customer: { select: { phone: true } } },
   });
   if (!receipt) return skip("comprobante no encontrado");
   if (receipt.status !== "APROBADO") return skip(`comprobante ${receipt.status}, no aprobado`);
   if (!receipt.productId) return skip("sin producto asociado: asócialo y entrega con la respuesta rápida");
   if (!receipt.customerId) return skip("sin cliente asociado");
 
-  const conversation = await prisma.conversation.findFirst({
-    where: { companyId, customerId: receipt.customerId, channel: { in: await chatChannelsOf(companyId) } },
-    orderBy: { updatedAt: "desc" },
-    select: { id: true },
-  });
+  // Con líneas adicionales el cliente puede tener un chat por número: la entrega sale por
+  // el chat donde llegó la captura (si el comprobante lo guardó), no por el más reciente.
+  const sourceChatId = (receipt.metadata as { conversationId?: unknown } | null)?.conversationId;
+  const sourceChat =
+    typeof sourceChatId === "string" && (await companyHasLines(companyId))
+      ? await prisma.conversation.findFirst({ where: { id: sourceChatId, companyId, customerId: receipt.customerId }, select: { id: true } })
+      : null;
+  const conversation =
+    sourceChat ??
+    (await prisma.conversation.findFirst({
+      where: { companyId, customerId: receipt.customerId, channel: { in: await chatChannelsOf(companyId) } },
+      orderBy: { updatedAt: "desc" },
+      select: { id: true },
+    }));
   if (!conversation) return skip("el cliente no tiene chat");
   const runtime = await getConversationRuntime(conversation.id);
   if (!runtime) return skip("el cliente no tiene chat");
