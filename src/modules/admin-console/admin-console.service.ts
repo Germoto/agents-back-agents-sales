@@ -11,6 +11,7 @@ import { deriveBillingState } from "../billing/entitlements";
 import { findUserByIdentifier } from "../auth/auth.service";
 import { normalizeUsername, normalizePhoneDigits } from "../../lib/identifier";
 import { getTrialAiMessageCap, getTrialAiProvision } from "../platform-config/platform-config.service";
+import { invalidateLines } from "../whatsapp-lines/lines.core";
 
 function defaultRules() {
   return [
@@ -51,6 +52,7 @@ function mapClient(company: ClientRow, globalAiCap: number | null = null, trialA
     slug: company.slug,
     adminPhone: company.adminPhone,
     timezone: company.timezone,
+    extraWhatsappLines: company.extraWhatsappLines,
     isActive: company.isActive,
     createdAt: company.createdAt,
     updatedAt: company.updatedAt,
@@ -492,6 +494,8 @@ export interface UpdateClientInput {
   adminPhone?: string;
   newPassword?: string;
   timezone?: string;
+  /** Líneas adicionales de WhatsApp permitidas (0 = función apagada para el cliente). */
+  extraWhatsappLines?: number;
   /** Tope de IA de prueba propio del cliente (null = usar el global). */
   platformAiCap?: number | null;
   /** Reinicia el contador de respuestas de la IA de prueba. */
@@ -556,6 +560,7 @@ export async function updateClient(companyId: string, input: UpdateClientInput) 
       data: {
         ...(input.companyName !== undefined ? { name: input.companyName } : {}),
         ...(input.timezone !== undefined ? { timezone: input.timezone } : {}),
+        ...(input.extraWhatsappLines !== undefined ? { extraWhatsappLines: input.extraWhatsappLines } : {}),
         ...(phoneChanged ? { adminPhone: input.adminPhone } : {}),
       },
     });
@@ -592,6 +597,9 @@ export async function updateClient(companyId: string, input: UpdateClientInput) 
     // La key de FlowApp no se le deja al cliente: queda sin key hasta que ponga la suya.
     await prisma.agentConfig.updateMany({ where: { companyId }, data: { aiKeySource: "OWN", openaiApiKey: null } });
   }
+
+  // Cambió el cupo de líneas de WhatsApp: que rija de inmediato, sin esperar a la memoria.
+  if (input.extraWhatsappLines !== undefined) invalidateLines(companyId);
 
   // IA de prueba: tope propio del cliente y/o reinicio del contador.
   if (input.platformAiCap !== undefined || input.resetPlatformAi) {
