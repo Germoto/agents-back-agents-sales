@@ -11,6 +11,7 @@ import { emitBusinessEvent } from "../outgoing-webhooks/outgoing-webhooks.servic
 import { customerWaGroupsSelect, toCustomerWaGroups } from "../whatsapp-groups/customer-groups";
 import { Prisma, ConversationRole, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
+import { lineChannel } from "../../lib/wa-channel";
 import { CANCEL_REASON, cancelPendingReminders, scheduleReminder } from "../scheduler/scheduler.service";
 import { env } from "../../config/env";
 import { AppError } from "../../lib/app-error";
@@ -162,8 +163,12 @@ export async function loadOrCreateConversation(
   companyId: string,
   fromPhone: string,
   inboundId: string | null,
+  /** Línea adicional por la que llegó el mensaje. Sin valor = línea principal (el chat de siempre). */
+  lineId: string | null = null,
 ): Promise<LoadedConversation> {
   const phone = normalizePhone(fromPhone);
+  // Un chat por línea: la principal usa el canal "whatsapp" y cada línea adicional el suyo.
+  const channel = lineChannel(lineId);
 
   // find→upsert para saber si el lead es NUEVO (dispara el enriquecimiento).
   const existingCustomer = await prisma.customer.findUnique({
@@ -185,10 +190,10 @@ export async function loadOrCreateConversation(
 
   const conversation = await prisma.conversation.upsert({
     where: {
-      companyId_customerId_channel: { companyId, customerId: customer.id, channel: "whatsapp" },
+      companyId_customerId_channel: { companyId, customerId: customer.id, channel },
     },
     update: { lastMessageAt: new Date() },
-    create: { companyId, customerId: customer.id, channel: "whatsapp", state: {} },
+    create: { companyId, customerId: customer.id, channel, state: {}, ...(lineId ? { lineId } : {}) },
     select: { id: true, state: true, botPaused: true, lastInboundId: true },
   });
   // Webhooks salientes: primer contacto de este número (no-op sin webhooks).

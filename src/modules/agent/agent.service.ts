@@ -41,6 +41,7 @@ import { readReceiptImage } from "./receipt-vision";
 import { describeSticker } from "./sticker-vision";
 import { fulfillPendingDeliveryEmail } from "./email-delivery";
 import { NO_RETRY_SOURCES } from "./delivery-policy";
+import { companyHasLines, findLineForInbound, listLines, matchLine, samePhone, type LineRow } from "../whatsapp-lines/lines.core";
 import { runAgentTurn, isInternalNote, stripAnswerLabel, looksLikeQuestion, disownsPreviousMessage, stripDisownSentences, recordTurnLog } from "./agent-runtime";
 import { deliver, flushOutbox, gapMsFor, sleep } from "./delivery";
 import { alertAiProviderFailure, notifyAiProviderRecovered } from "./ai-alerts";
@@ -380,7 +381,12 @@ export async function handleInbound(inbound: InboundMessage): Promise<void> {
     return;
   }
 
-  const companyId = await resolveCompany(inbound);
+  // Líneas adicionales: la resolución de siempre va primero y no cambia. Solo si el
+  // mensaje no es de ninguna cuenta principal se busca entre las líneas adicionales
+  // (por la cuenta o por el número receptor). Sin líneas en la plataforma no se consulta nada.
+  const mainCompanyId = await resolveCompany(inbound);
+  let line: LineRow | null = mainCompanyId ? null : await findLineForInbound(inbound).catch(() => null);
+  const companyId = mainCompanyId ?? line?.companyId ?? null;
   if (!companyId) {
     console.warn(
       `[agent] no se resolvió empresa (account=${inbound.account ?? "-"}, business=${inbound.businessPhone ?? "-"})`,
@@ -391,8 +397,12 @@ export async function handleInbound(inbound: InboundMessage): Promise<void> {
   // GATE de sesión: solo procesamos mensajes que llegaron al PROPIO número de la
   // empresa (su sesión de WhatsApp). Mensajes de otro número se descartan ANTES de
   // persistir: no se guardan, no crean conversación y no se ven en Conversaciones.
-  const belongs = await verifyInboundSession(companyId, inbound);
-  if (!belongs) {
+  const belongs = line ? true : await verifyInboundSession(companyId, inbound);
+  // No llegó al número principal: ¿llegó a una línea adicional de este negocio?
+  if (!belongs && (await companyHasLines(companyId))) {
+    line = matchLine(await listLines(companyId), inbound);
+  }
+  if (!belongs && !line) {
     const sessionDigits = await getSessionPhoneDigits(companyId).catch(() => null);
     console.warn(
       `[agent] DROP inbound: no pertenece a la sesión de la empresa ` +
@@ -402,6 +412,20 @@ export async function handleInbound(inbound: InboundMessage): Promise<void> {
     );
     return;
   }
+
+  // Un número del propio negocio escribiéndole a otra de sus líneas no es un cliente.
+  const ownLines = await listLines(companyId);
+  if (ownLines.length) {
+    const fromOwnLine = ownLines.some((l) => samePhone(l.phone, inbound.fromPhone));
+    const fromMain = !fromOwnLine && samePhone(await getSessionPhoneDigits(companyId).catch(() => null), inbound.fromPhone);
+    if (fromOwnLine || fromMain) {
+      console.log(`[agent] mensaje entre números del propio negocio ignorado (company=${companyId})`);
+      return;
+    }
+  }
+  // El resto del turno identifica la cuenta principal por `account`; en una línea
+  // adicional ese dato es de la línea y no debe usarse para cargar la configuración.
+  if (line) inbound.account = null;
 
   // GATE de billing (1/2): suscripción vencida sin créditos => el bot no
   // responde nada para esta empresa. Cubre SMS Tools + Meta y modos AI/FLOW.
@@ -489,7 +513,8 @@ export async function handleInbound(inbound: InboundMessage): Promise<void> {
     }
   }
 
-  const convo = await loadOrCreateConversation(companyId, inbound.fromPhone, inbound.messageId);
+  const convo = await loadOrCreateConversation(companyId, inbound.fromPhone, inbound.messageId, line?.id ?? null);
+  if (line) console.log(`[agent] inbound por línea adicional "${line.label}" (company=${companyId} convo=${convo.conversationId})`);
 
   // @username de WhatsApp: se persiste en su PROPIA columna (waUsername) y se
   // muestra en el panel junto al nombre ("E. @jahrmedd"). Ya no compite con
