@@ -19,6 +19,8 @@ export type LineView = {
   id: string;
   label: string;
   phone: string | null;
+  /** `unique` de la cuenta en SMS Tools (para re-vincularla). null = aún sin vincular. */
+  account: string | null;
   linked: boolean;
   isActive: boolean;
   connected: boolean;
@@ -90,6 +92,7 @@ export async function listLinesForPanel(companyId: string): Promise<{ quota: num
       id: r.id,
       label: r.label,
       phone: r.phone,
+      account: r.account,
       linked: !!r.account,
       isActive: r.isActive,
       connected: r.connected,
