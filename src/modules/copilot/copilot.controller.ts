@@ -220,7 +220,9 @@ import { onboardingScript, onboardingSuggestions, type OnboardingStep } from "./
 import { getOnboarding } from "../onboarding/onboarding.service";
 import { isStickerGalleryUrl, isCompanyStickerUrl, STICKER_URL_ERROR } from "../stickers/sticker-url";
 import { waChannelWhere } from "../../lib/wa-channel";
-import { chatChannelsOf } from "../whatsapp-lines/lines.core";
+import { MAIN_LINE_LABEL, channelForLineRef, chatChannelsOf, companyHasLines, listLines } from "../whatsapp-lines/lines.core";
+import { listLinesForPanel, updateLine } from "../whatsapp-lines/lines.service";
+import { lineIdOfChannel } from "../../lib/wa-channel";
 
 const MAX_ITERATIONS = 8;
 const HISTORY_LIMIT = 16;
@@ -1070,6 +1072,7 @@ export const TOOLS: ToolDefinition[] = [
         required: ["phone"],
         properties: {
           phone: { type: "string", description: "Teléfono del cliente" },
+          linea: { type: "string", description: "solo si el negocio tiene varias líneas de WhatsApp (ver_lineas_whatsapp): nombre de la línea o 'principal'. Sin valor = el chat más reciente del cliente" },
           limit: { type: "number", description: "máx 100 mensajes (default 50)" },
         },
       },
@@ -1100,6 +1103,7 @@ export const TOOLS: ToolDefinition[] = [
         required: ["phone"],
         properties: {
           phone: { type: "string", description: "teléfono (o id) del cliente" },
+          linea: { type: "string", description: "solo si el negocio tiene varias líneas de WhatsApp (ver_lineas_whatsapp): nombre de la línea o 'principal'. Sin valor = el chat más reciente del cliente" },
           mensaje: { type: "string", description: "texto a enviar (opcional si va adjunto; con adjunto es el caption)" },
           mediaUrl: { type: "string", description: "URL http(s) de imagen/video/audio/archivo (pdf, zip, xlsx, docx…): archivo del producto, imagen de generar_imagen, recurso de listar_recursos o URL pública" },
           nombreArchivo: { type: "string", description: "nombre visible del archivo con su extensión (ej. Material.zip); si falta se usa el del recurso" },
@@ -1196,6 +1200,7 @@ export const TOOLS: ToolDefinition[] = [
         required: ["phone", "mensaje"],
         properties: {
           phone: { type: "string", description: "número con código de país (ej. 51999888777)" },
+          linea: { type: "string", description: "solo con varias líneas de WhatsApp: nombre de la línea por la que sale el mensaje, o 'principal' (por defecto)" },
           mensaje: { type: "string" },
         },
       },
@@ -1970,6 +1975,34 @@ export const TOOLS: ToolDefinition[] = [
         additionalProperties: false,
         properties: {
           rechazar: { type: "boolean", description: "true = rechazar las llamadas automáticamente (de fábrica); false = que suenen en el celular" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "ver_lineas_whatsapp",
+      description:
+        "LÍNEAS DE WHATSAPP (Canales → WhatsApp → Líneas; solo con SMS Tools y si la plataforma le dio cupo al negocio): muestra la línea principal y las líneas ADICIONALES (otros números del mismo negocio) con su nombre, número, estado (conectada, desconectada, apagada, sin vincular), tope de mensajes automáticos por hora, chats y mensajes enviados hoy, y los ANUNCIOS que entraron hoy por cada una. `cupo` = cuántas líneas adicionales permite la plataforma (0 = función no disponible para este negocio; lo define FlowApp, no el dueño). Todas las líneas comparten productos, agente, CRM, pagos y recordatorios; cada chat responde por el número al que le escribió el cliente. Solo lectura.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "configurar_linea_whatsapp",
+      description:
+        "Cambia una línea ADICIONAL de WhatsApp ya creada: nombre visible (nombre), tope de mensajes automáticos por hora (topePorHora; 0 o null = usar el del negocio; un número nuevo debe empezar bajo, 30 es lo recomendado) y encenderla o apagarla (activa). Apagada no envía ni recibe: sus recordatorios quedan EN ESPERA (no se cancelan) y sus chats siguen visibles. NO crea líneas, NO las vincula (el QR se escanea en el panel: Canales → WhatsApp → Líneas → Agregar línea) y NO las quita. No toca la línea principal. SOLO tras confirmación del dueño.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["linea"],
+        properties: {
+          linea: { type: "string", description: "nombre actual de la línea (ver_lineas_whatsapp)" },
+          nombre: { type: "string", description: "nombre nuevo (1 a 40 caracteres)" },
+          topePorHora: { type: ["number", "null"], description: "mensajes automáticos por hora (5 a 300); null o 0 = el tope del negocio" },
+          activa: { type: "boolean", description: "true = encendida, false = apagada" },
         },
       },
     },
@@ -3676,13 +3709,36 @@ async function findCustomerRef(companyId: string, ref: unknown) {
 }
 
 /**
+ * Canal del chat para el argumento `linea` (nombre de la línea o «principal»). null = sin
+ * preferencia: el chat más reciente. En un negocio sin líneas adicionales se ignora.
+ */
+async function channelOfLineArg(companyId: string, linea: unknown): Promise<string | null> {
+  const ref = String(linea ?? "").trim();
+  if (!ref || !(await companyHasLines(companyId))) return null;
+  const channel = channelForLineRef(await listLines(companyId), ref);
+  if (!channel) throw new AppError(`no existe una línea de WhatsApp llamada «${ref}» (ver_lineas_whatsapp)`, 404);
+  return channel;
+}
+
+/** Nombre de la línea de cada chat de una lista; null si el negocio no usa líneas. */
+async function lineLabeler(companyId: string): Promise<((channel: string | null | undefined, lineId?: string | null) => string) | null> {
+  if (!(await companyHasLines(companyId))) return null;
+  const lines = await listLines(companyId);
+  return (channel, lineId) => {
+    const id = lineId ?? lineIdOfChannel(channel);
+    return id ? lines.find((l) => l.id === id)?.label ?? "Línea quitada" : MAIN_LINE_LABEL;
+  };
+}
+
+/**
  * Cliente (id o teléfono) + su conversación más reciente de WhatsApp/chat web,
  * con lo que necesita la compuerta de envíos manuales del copiloto.
  */
-async function findChatByRef(companyId: string, ref: unknown) {
+async function findChatByRef(companyId: string, ref: unknown, linea?: unknown) {
   const customer = await findCustomerRef(companyId, ref);
+  const lineChannelWanted = await channelOfLineArg(companyId, linea);
   const convo = await prisma.conversation.findFirst({
-    where: { companyId, customerId: customer.id, channel: { in: await chatChannelsOf(companyId) } },
+    where: { companyId, customerId: customer.id, channel: { in: lineChannelWanted ? [lineChannelWanted] : await chatChannelsOf(companyId) } },
     orderBy: { lastMessageAt: "desc" },
     select: { id: true, channel: true, botPaused: true, status: true, customer: { select: { optOutAt: true } } },
   });
@@ -5511,9 +5567,12 @@ export async function runCopilotTool(
           (!etapa || (c.funnelStatus ?? "").toUpperCase() === etapa || c.status.toUpperCase() === etapa) &&
           (!onlyFavorites || Boolean(c.favoriteAt)),
       );
+      const lineOf = await lineLabeler(companyId);
       const rows = filtered.slice(0, limit).map((c) => ({
         phone: c.customer.phone,
         nombre: c.customer.name,
+        // Solo con varias líneas: por qué número habla este chat.
+        ...(lineOf && c.channel !== "web" ? { linea: lineOf(c.channel, c.lineId) } : {}),
         estado: c.status,
         etapa: c.funnelStatus,
         atencionHumana: c.botPaused ? c.humanReason ?? true : false,
@@ -5539,12 +5598,23 @@ export async function runCopilotTool(
       const respuestasDelFlujo = flowVarsRaw && typeof flowVarsRaw === "object"
         ? Object.fromEntries(Object.entries(flowVarsRaw).filter(([k, v]) => !k.startsWith("_") && typeof v === "string"))
         : undefined;
+      // Con varias líneas el cliente puede tener un chat por número: `linea` elige cuál leer.
+      let lineChannelWanted: string | null = null;
+      try {
+        lineChannelWanted = await channelOfLineArg(companyId, args.linea);
+      } catch (err) {
+        return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "línea no encontrada" }), wrote: false };
+      }
       const convo = await prisma.conversation.findFirst({
-        where: { companyId, customerId: customer.id },
+        where: { companyId, customerId: customer.id, ...(lineChannelWanted ? { channel: lineChannelWanted } : {}) },
         orderBy: { lastMessageAt: "desc" },
-        select: { id: true, state: true },
+        select: { id: true, state: true, channel: true },
       });
-      if (!convo) return { result: JSON.stringify({ ok: false, error: "el cliente no tiene conversaciones" }), wrote: false };
+      if (!convo) return { result: JSON.stringify({ ok: false, error: lineChannelWanted ? "el cliente no tiene conversación en esa línea" : "el cliente no tiene conversaciones" }), wrote: false };
+      const lineOfChat = await lineLabeler(companyId);
+      const otherLineChats = lineOfChat
+        ? (await prisma.conversation.findMany({ where: { companyId, customerId: customer.id, channel: { startsWith: "whatsapp" }, id: { not: convo.id } }, select: { channel: true } })).map((c) => lineOfChat(c.channel))
+        : [];
       const turnLog = (convo.state as { turnLog?: Array<{ at?: string; tools?: Array<{ tool?: string; ok?: boolean; error?: string; sistema?: boolean }>; guards?: string[] }> } | null)?.turnLog;
       // Detalle de las Acciones HTTP que ejecutó el agente en este chat (del registro de ejecuciones).
       const httpRuns = Array.isArray(turnLog) && turnLog.some((t) => (t.tools ?? []).some((x) => String(x.tool ?? "").startsWith("accion_")))
@@ -5591,6 +5661,8 @@ export async function runCopilotTool(
       const gruposCliente = (await waGroupsByCustomer(companyId, [customer.id])).get(customer.id) ?? [];
       return {
         result: JSON.stringify({
+          // Solo con varias líneas de WhatsApp: por cuál es este chat y en cuáles más tiene chat.
+          ...(lineOfChat && convo.channel !== "web" ? { linea: lineOfChat(convo.channel), ...(otherLineChats.length ? { tambienTieneChatEn: otherLineChats } : {}) } : {}),
           cliente: {
             nombre: customer.name,
             phone: customer.phone,
@@ -5635,7 +5707,7 @@ export async function runCopilotTool(
         const mediaUrl = String(args.mediaUrl ?? "").trim();
         if (!mensaje && !mediaUrl) return { result: JSON.stringify({ ok: false, error: "indica mensaje y/o mediaUrl" }), wrote: false };
         if (mediaUrl && !/^https?:\/\/\S+$/i.test(mediaUrl)) return { result: JSON.stringify({ ok: false, error: "mediaUrl debe ser una URL http(s) real (archivo del producto, generar_imagen, listar_recursos o URL pública); nunca un data:URI" }), wrote: false };
-        const { customer, convo } = await findChatByRef(companyId, args.phone);
+        const { customer, convo } = await findChatByRef(companyId, args.phone, args.linea);
         if (convo.status === "CLOSED") return { result: JSON.stringify({ ok: false, error: "la conversación está cerrada" }), wrote: false };
         const provider = await senderProviderFor(companyId, convo.channel);
         if (!provider) return { result: JSON.stringify({ ok: false, error: "no hay una cuenta de WhatsApp activa para enviar (panel → WhatsApp API)" }), wrote: false };
@@ -5678,7 +5750,7 @@ export async function runCopilotTool(
 
     case "atencion_humana": {
       try {
-        const { customer, convo } = await findChatByRef(companyId, args.phone);
+        const { customer, convo } = await findChatByRef(companyId, args.phone, args.linea);
         const activar = args.activar === true;
         if (activar) {
           const pausado = await takeControlByCopilot(companyId, convo, args.motivo);
@@ -5714,7 +5786,7 @@ export async function runCopilotTool(
           replies.find((r) => r.title.trim().toLowerCase() === refLower) ??
           replies.find((r) => r.title.toLowerCase().includes(refLower));
         if (!qr) return { result: JSON.stringify({ ok: false, error: `no encontré la respuesta rápida «${ref}»`, disponibles: replies.slice(0, 20).map((r) => ({ id: r.id, titulo: r.title, comando: r.command ? `/${r.command}` : null })) }), wrote: false };
-        const { customer, convo } = await findChatByRef(companyId, args.phone);
+        const { customer, convo } = await findChatByRef(companyId, args.phone, args.linea);
         if (convo.channel === "web") return { result: JSON.stringify({ ok: false, error: "las respuestas rápidas solo salen por WhatsApp; en chat web usa enviar_mensaje_cliente" }), wrote: false };
         const provider = await senderProviderFor(companyId, convo.channel);
         if (!provider) return { result: JSON.stringify({ ok: false, error: "no hay una cuenta de WhatsApp activa para enviar (panel → WhatsApp API)" }), wrote: false };
@@ -5752,7 +5824,7 @@ export async function runCopilotTool(
       try {
         const mensajeId = String(args.mensajeId ?? "").trim();
         if (!mensajeId) return { result: JSON.stringify({ ok: false, error: "mensajeId requerido (de leer_conversacion)" }), wrote: false };
-        const { convo } = await findChatByRef(companyId, args.phone);
+        const { convo } = await findChatByRef(companyId, args.phone, args.linea);
         const emoji = String(args.emoji ?? "");
         await reactToMessage(companyId, convo.id, mensajeId, emoji);
         return { result: JSON.stringify({ ok: true, mensajeId, reaccion: emoji.trim() || null }), wrote: true };
@@ -5771,7 +5843,7 @@ export async function runCopilotTool(
         else if (args.enMinutos != null && Number.isFinite(Number(args.enMinutos))) sendAt = new Date(Date.now() + Number(args.enMinutos) * 60_000);
         else return { result: JSON.stringify({ ok: false, error: "indica enviarEn (ISO) o enMinutos" }), wrote: false };
         if (isNaN(sendAt.getTime())) return { result: JSON.stringify({ ok: false, error: "enviarEn no es una fecha válida (usa ISO, ej. 2026-10-28T18:30:00-05:00)" }), wrote: false };
-        const { customer, convo } = await findChatByRef(companyId, args.phone);
+        const { customer, convo } = await findChatByRef(companyId, args.phone, args.linea);
         if (convo.customer.optOutAt) return { result: JSON.stringify({ ok: false, error: "el cliente pidió no ser contactado (noContactar)" }), wrote: false };
         if (convo.channel === "web") return { result: JSON.stringify({ ok: false, error: "el chat web no admite recordatorios programados" }), wrote: false };
         await scheduleManualReminder(companyId, convo.id, {
@@ -5802,10 +5874,13 @@ export async function runCopilotTool(
         const digits = phone.replace(/\D/g, "");
         if (digits.length < 8) return { result: JSON.stringify({ ok: false, error: "número inválido (incluye el código de país, ej. 51999888777)" }), wrote: false };
         const existing = await prisma.customer.findFirst({ where: { companyId, phone: `+${digits}` }, select: { id: true, name: true, optOutAt: true } });
-        const sender = await loadWhatsappSender(companyId);
-        if (!sender) return { result: JSON.stringify({ ok: false, error: "no hay una cuenta de WhatsApp activa para enviar (panel → WhatsApp API)" }), wrote: false };
+        // Con varias líneas se puede elegir por cuál sale; sin `linea`, la principal.
+        const startChannel = await channelOfLineArg(companyId, args.linea);
+        const startLineId = lineIdOfChannel(startChannel);
+        const sender = await loadWhatsappSender(companyId, startLineId ? { lineId: startLineId } : undefined);
+        if (!sender) return { result: JSON.stringify({ ok: false, error: startLineId ? "esa línea no está conectada ahora (Canales → WhatsApp → Líneas)" : "no hay una cuenta de WhatsApp activa para enviar (panel → WhatsApp API)" }), wrote: false };
         if (existing) {
-          const convo = await prisma.conversation.findFirst({ where: { companyId, customerId: existing.id, channel: waChannelWhere() }, select: { id: true } });
+          const convo = await prisma.conversation.findFirst({ where: { companyId, customerId: existing.id, channel: startChannel ?? waChannelWhere() }, select: { id: true } });
           if (convo) return { result: JSON.stringify({ ok: false, error: `${existing.name ?? phone} ya tiene conversación: usa enviar_mensaje_cliente` }), wrote: false };
         }
         // Número nuevo en META: nunca escribió → fuera de la ventana de 24 h (la compuerta lo rechaza).
@@ -5814,7 +5889,7 @@ export async function runCopilotTool(
         if (sender.provider === "META" && !existing) {
           return { result: JSON.stringify({ ok: false, error: "con WhatsApp Meta no se puede escribir primero a un número que nunca escribió (ventana de 24 h); usa una campaña con plantilla aprobada" }), wrote: false };
         }
-        const r = await startConversation(companyId, phone, mensaje, { source: COPILOT_SOURCE });
+        const r = await startConversation(companyId, phone, mensaje, { source: COPILOT_SOURCE, lineId: startLineId });
         return {
           result: JSON.stringify({ ok: true, conversacionId: r.conversationId, phone: `+${digits}`, ritmo: { esperadoSeg: gate.esperadoSeg, enviadosUltimaHora: gate.enviadosUltimaHora + 1, topeHora: gate.topeHora }, nota: "El bot sigue activo: si el cliente responde, el agente IA continúa. Para atenderlo tú, atencion_humana {activar:true}." }),
           wrote: true,
@@ -5826,7 +5901,7 @@ export async function runCopilotTool(
 
     case "reiniciar_conversacion": {
       try {
-        const { customer, convo } = await findChatByRef(companyId, args.phone);
+        const { customer, convo } = await findChatByRef(companyId, args.phone, args.linea);
         await resetConversation(companyId, convo.id, customer.id);
         await cancelPendingReminders(companyId, customer.id, [
           ScheduledMessageType.ABANDONED_CART,
@@ -7100,6 +7175,64 @@ export async function runCopilotTool(
         return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "No se pudo cambiar el ajuste de llamadas" }), wrote: false };
       }
     }
+    case "ver_lineas_whatsapp": {
+      const overview = await listLinesForPanel(companyId);
+      if (overview.quota <= 0) {
+        return { result: JSON.stringify({ ok: true, cupo: 0, lineas: [], nota: "Este negocio trabaja con un solo número de WhatsApp. Las líneas adicionales las habilita FlowApp por negocio (y requieren el canal SMS Tools)." }), wrote: false };
+      }
+      const estado = (l: { linked: boolean; isActive: boolean; connected: boolean }) => (!l.linked ? "sin vincular" : !l.isActive ? "apagada" : l.connected ? "conectada" : "desconectada");
+      return {
+        result: JSON.stringify({
+          ok: true,
+          cupo: overview.quota,
+          usadas: overview.used,
+          principal: { nombre: MAIN_LINE_LABEL, nota: "su estado y su número se ven en Canales → WhatsApp → SMS Tools" },
+          lineas: overview.lines.map((l) => ({
+            nombre: l.label,
+            numero: l.phone ? `+${l.phone}` : null,
+            estado: estado(l),
+            topePorHora: l.maxPerHour ?? "el del negocio",
+            chatsHoy: l.chatsToday,
+            enviadosHoy: l.sentToday,
+            anunciosHoy: l.adsToday.map((a) => ({ anuncio: a.title, leads: a.leads })),
+          })),
+          nota: "El reparto lo hace cada anuncio (apunta a un número). Un chat siempre responde por el número al que escribió el cliente; si esa línea cae, sus recordatorios esperan y el dueño recibe un aviso con los anuncios que conviene pausar. Agregar o vincular una línea se hace en el panel (QR).",
+        }),
+        wrote: false,
+      };
+    }
+
+    case "configurar_linea_whatsapp": {
+      try {
+        const overview = await listLinesForPanel(companyId);
+        if (overview.quota <= 0) return { result: JSON.stringify({ ok: false, error: "este negocio no tiene líneas adicionales de WhatsApp" }), wrote: false };
+        const ref = String(args.linea ?? "").trim().toLowerCase();
+        const line = overview.lines.find((l) => l.label.trim().toLowerCase() === ref || l.id === ref);
+        if (!line) return { result: JSON.stringify({ ok: false, error: `no existe la línea «${String(args.linea ?? "")}»`, lineas: overview.lines.map((l) => l.label) }), wrote: false };
+        const data: { label?: string; maxPerHour?: number | null; isActive?: boolean } = {};
+        if (typeof args.nombre === "string") {
+          const label = args.nombre.trim();
+          if (label.length < 1 || label.length > 40) return { result: JSON.stringify({ ok: false, error: "el nombre debe tener entre 1 y 40 caracteres" }), wrote: false };
+          if (label.toLowerCase() === MAIN_LINE_LABEL.toLowerCase()) return { result: JSON.stringify({ ok: false, error: "«Principal» es el nombre de la línea principal; elige otro" }), wrote: false };
+          data.label = label;
+        }
+        if (args.topePorHora !== undefined) {
+          const n = args.topePorHora === null ? 0 : Number(args.topePorHora);
+          if (!Number.isInteger(n) || (n !== 0 && (n < 5 || n > 300))) return { result: JSON.stringify({ ok: false, error: "topePorHora debe ser un entero entre 5 y 300 (o null para usar el del negocio)" }), wrote: false };
+          data.maxPerHour = n === 0 ? null : n;
+        }
+        if (typeof args.activa === "boolean") data.isActive = args.activa;
+        if (!Object.keys(data).length) return { result: JSON.stringify({ ok: false, error: "indica qué cambiar: nombre, topePorHora o activa" }), wrote: false };
+        await updateLine(companyId, line.id, data);
+        return {
+          result: JSON.stringify({ ok: true, linea: data.label ?? line.label, cambios: { ...(data.label ? { nombre: data.label } : {}), ...(data.maxPerHour !== undefined ? { topePorHora: data.maxPerHour ?? "el del negocio" } : {}), ...(data.isActive !== undefined ? { activa: data.isActive } : {}) }, ...(data.isActive === false ? { nota: "Apagada: no envía ni recibe. Sus recordatorios quedan en espera y sus chats siguen visibles." } : {}) }),
+          wrote: true,
+        };
+      } catch (err) {
+        return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "no se pudo cambiar la línea" }), wrote: false };
+      }
+    }
+
     case "configurar_ritmo_grupos": {
       try {
         const actual = await loadGroupPacing(companyId);
@@ -7368,7 +7501,7 @@ export async function runCopilotTool(
     }
     case "transcribir_audio": {
       try {
-        const { convo } = await findChatByRef(companyId, args.phone);
+        const { convo } = await findChatByRef(companyId, args.phone, args.linea);
         const r = await transcribeConversationMessage(companyId, convo.id, String(args.mensajeId ?? ""));
         return { result: JSON.stringify({ ok: true, texto: r.message }), wrote: true };
       } catch (err) {
@@ -7397,7 +7530,7 @@ export async function runCopilotTool(
       try {
         const actionId = String(args.actionId ?? "").trim();
         if (!actionId) return { result: JSON.stringify({ ok: false, error: "actionId requerido" }), wrote: false };
-        const { customer } = await findChatByRef(companyId, args.phone);
+        const { customer } = await findChatByRef(companyId, args.phone, args.linea);
         const r = await releaseHttpAgentLock(companyId, actionId, customer.id);
         return { result: JSON.stringify({ ok: true, liberadas: r.released, cliente: { phone: customer.phone, nombre: customer.name }, nota: r.released ? "El agente puede volver a ejecutar esa acción para este cliente." : "No había bloqueo vigente para ese cliente." }), wrote: true };
       } catch (err) {
@@ -8528,6 +8661,7 @@ const SYSTEM_GUIDE = [
   "- Conversaciones (/conversaciones): chats en vivo; el asesor humano puede intervenir (el bot se pausa), usar respuestas rápidas con /comando y reactivar el bot. Los mensajes enviados muestran su estado: 🕓 enviando, ✓ enviado, ✓✓ entregado, ✓✓ azul leído, ⚠ no se pudo entregar y ✓ tenue cuando WhatsApp no confirmó la entrega. Lo llevan las respuestas del agente, los mensajes del asesor, las respuestas rápidas, los recordatorios y las confirmaciones de pago; las notas del sistema y el chat web no. Sin ✓✓ azul no hay error: el cliente (o la cuenta del negocio) tiene apagadas las confirmaciones de lectura. También se ven las reacciones emoji del cliente y las respuestas citadas. En atención humana el asesor también puede REACCIONAR con emoji a cualquier mensaje y RESPONDER CITANDO un mensaje (como en WhatsApp), pasando el mouse sobre la burbuja. El chat muestra en vivo cuando el cliente está escribiendo o grabando audio, y el cliente ve 'escribiendo…' en su WhatsApp cuando el asesor o el bot redactan. Las llamadas entrantes se rechazan automáticamente y aparecen como evento 📞 en el chat (el bot responde por texto). CHATS FIJADOS: el dueño puede fijar chats sin límite (botón Fijar en el chat o fijar_conversacion por aquí); la lista muestra los 2 fijados más recientes y el resto con 'Ver más'. CHATS FAVORITOS (distinto de fijar): «Marcar favorito» en el menú ⋯ pone un corazón en la lista y el filtro «Solo favoritos» los aísla (favorito en listar_conversaciones, filtro favoritos:true). MENSAJES DESTACADOS: la estrella de cada burbuja (hover en escritorio, mantener pulsado en móvil) lo marca y la pestaña «Destacados» del panel lateral los lista y salta al mensaje (destacado:true en leer_conversacion). CITAS: tocar la cita de un mensaje salta al mensaje citado. AUDIOS: se transcriben solos si hay key de OpenAI para audios; si no se transcribió (o el chat está en atención humana y quieres leerlo), el asesor usa clic derecho → Transcribir sobre el audio (en el celular, mantener pulsado) o tú transcribir_audio; no dispara al agente. STICKERS: los que manda el cliente se ven sin burbuja y se guardan en la galería del negocio con «Guardar sticker»; el asesor envía stickers desde el botón del composer (galería + «Subir imagen», que se convierte sola a WebP 512×512); STICKERS FUERA DEL CHAT: un sticker de la galería también puede ir en respuestas rápidas, campañas, recordatorios, mensajes adicionales de la entrega y de la ficha (followupMessages / presentationFollowups), venta cruzada y flujos (bloque send-sticker), y por aquí con enviar_mensaje_cliente: usa type/mediaType 'sticker' con una mediaUrl de la galería (listar_recursos tipo STICKER da las URLs; otra URL se rechaza o sale como imagen). Un sticker no lleva texto pegado: si hay texto, sale como mensaje aparte después. No se adjunta al correo de entrega. NOTAS DE VOZ DEL AGENTE (Agente IA → Voz, apagadas al nacer; herramienta configurar_voz_agente: sin argumentos muestra la configuración y las voces; también configurar_agente voiceTool): el agente puede responder con una nota de voz generada con la voz del dueño (ElevenLabs, con la clave y el plan del propio negocio). El dueño pega su clave en el panel (nunca por chat), elige la voz (la clonada se crea en elevenlabs.io), escribe CUÁNDO usarla y fija topes (caracteres por nota y notas por día). Para que suene natural: el campo «Cómo hablas» (su forma de hablar al mandar un audio), «Expresividad», estabilidad más baja y los modelos expresivos (Eleven v4 / v3). El agente escribe la nota como se pronuncia (unidades, monedas, siglas en palabras) y el dueño puede dejar una lista «Pronunciación» (GB = gigas). «Probar voz» también pasa el texto por la IA del negocio antes de generar el audio; el acento depende del audio con que se clonó la voz. Reglas del sistema: una nota por turno, sale antes del texto, sin links; precios, links, cuentas y códigos van además por texto; si la voz falla o se llega al tope, el agente responde por texto y el dueño recibe un aviso. El cliente ve «grabando audio…» y en el chat del panel queda el texto dicho; el estado «Escuchado» (aspas azules con 🎧) aparece cuando el cliente la reproduce. Los audios .ogg/.opus de entregas, recordatorios, campañas y respuestas rápidas también salen como nota de voz. En Pruebas (simulador) no se genera audio: se muestra el texto con 🎙️. STICKERS DEL AGENTE (Agente IA → Stickers, apagado al nacer; configurar_agente stickerTool): el dueño elige qué stickers puede enviar el agente y escribe CUÁNDO usa cada uno; el agente envía como máximo uno por turno, después de su texto. El agente IA SÍ 've' los stickers que manda el cliente: visión los describe en una frase (personaje, emoción, texto) y responde en contexto; no pasan por la lectura de comprobantes. NOTAS vs RESPUESTAS DEL FLUJO: la pestaña Notas son notas privadas del equipo (el agente NO las ve); las «Respuestas del flujo» (lo que el cliente contestó en bloques de pregunta de un flujo, chips 📝 en las tarjetas del CRM y lista en Contacto) SÍ entran al contexto del agente y se borran con la × (en el CRM o en Contacto) o con gestionar_cliente_crm quitarRespuestasFlujo. NO CONTACTAR: si un cliente pide que no le escriban más (ya no me escribas, no me molestes…), el agente se despide en una línea, pasa el chat a atención humana, cancela TODOS sus recordatorios pendientes y avisa al dueño por WhatsApp; el cliente queda marcado 'No contactar' (noContactar en ver_cliente/listar_conversaciones) y campañas de WhatsApp y correo + recordatorios automáticos lo excluyen aunque se reactive el bot. La marca se quita desde el chat (Quitar marca) o con actualizar_cliente {noContactar:false}; se pone a mano con {noContactar:true}. ACCIONES HTTP (Integraciones → Acciones HTTP, como el nodo HTTP Request de n8n): el dueño guarda CONEXIONES (URL base + credencial cifrada: Bearer, API key en cabecera o query, Basic; el secreto solo se escribe en el panel y nunca se muestra) y ACCIONES (peticiones con método, URL, query, cabeceras y cuerpo JSON con variables {{nombre}}, {{telefono}}, {{correo}}, {{producto}}, {{precio}}, {{pedido}}, variables del flujo y {{param.x}}; además variables de contexto: {{mensajeId}}, {{conversacionId}}, {{clienteId}}, {{negocioId}}, {{canal}}, {{telefonoE164}} (+51…; vacío si no es un número real), {{telefonoValido}} (false = número oculto de WhatsApp: ahí conviene pedirle el celular al cliente), {{fechaHoy}} (AAAA-MM-DD), {{horaActual}} (HH:mm) y {{zonaHoraria}} del negocio; la lista completa está en crear_accion_http). LLAVE DE IDEMPOTENCIA (por acción, apagada por defecto; en el panel: «Evitar duplicados»): con idempotencyAuto las peticiones que escriben (POST/PUT/PATCH/DELETE) llevan una cabecera, por defecto Idempotency-Key, con valor mensaje:acción:huella; un reintento manda la misma llave y el sistema externo no duplica la reserva o el cobro (solo sirve si esa API la soporta). PARÁMETROS CON TIPO (agentParams): cada dato que manda el agente puede tener type (string, number, integer, boolean, date AAAA-MM-DD, datetime ISO, enum con lista), pattern, min, max, default y source {accion, campo}; con source el valor tiene que copiarse TAL CUAL de la respuesta de otra acción ya ejecutada en el chat (ej. el id de la cancha y la hora que devolvió «consultar disponibilidad»): si el agente lo inventa o le cambia el formato, el sistema no llama a la API y le devuelve los valores válidos. La validación ocurre antes de llamar y el cliente nunca ve ese error. MANEJO DE LA RESPUESTA (por acción, en el panel pestaña «Respuesta»): responseSelect + responseMaxItems dejan pasar al agente solo los campos elegidos (evita respuestas enormes); replyField es un texto ya listo que el sistema envía tal cual y cierra el turno; errorMap decide qué hacer ante cada error (reintentar, consultar otra acción, explicar el motivo, pasar a una persona, callar); saveVars guarda campos de la respuesta en la ficha del cliente como {{var.nombre}} para otras acciones y para los recordatorios; requireConfirmation obliga a que el cliente confirme antes de ejecutar. INSTRUCCIONES DE LA INTEGRACIÓN: cada conexión puede llevar un texto para el agente (editar_conexion_http agentInstructions) que solo entra a su prompt mientras esa conexión tenga acciones activas para el agente; ahí va el «cómo se usa esta integración», no en el prompt general. Para depurar: ver_cliente muestra `variables` (lo que guardaron las acciones, la última respuesta de cada acción y las respuestas del chatbot) y leer_conversacion → turnosDelAgente dice si la acción se llamó. PEDIDO VINCULADO (createOrder en la acción; panel: pestaña «Pedido»): una acción puede crear un pedido de FlowApp con el monto, el adelanto, la referencia y el vencimiento que devuelve el sistema externo; así una reserva o un pedido hecho en ese sistema se COBRA con el flujo normal (mensaje de cobro, comprobante, modo «la reviso yo», Mercado Pago) en cualquier rubro, también servicios. En Pedidos se ve con su referencia externa (listar_pedidos origen ACCION_EXTERNA, filtro referenciaExterna); vencido sin pago se cancela solo. La CONFIRMACIÓN de vuelta al sistema externo cuando el pago se aprueba se hace con un WEBHOOK SALIENTE del evento comprobante.aprobado cuyo destino es una acción (ej. «confirmar reserva» con {{pedido.referenciaExterna}}); si esa acción devuelve un mensaje listo (replyField), el cliente lo recibe. WEBHOOKS SALIENTES (panel: Integraciones → Acciones HTTP → Webhooks): avisan a un sistema externo de comprobantes aprobados o rechazados, cambios de estado de pedidos (pagado, cancelado, vencido, entregado), pagos de Mercado Pago, chats pasados a una persona o devueltos al bot y clientes nuevos; destino URL (POST firmado con HMAC, cabecera X-FlowApp-Signature) o una Acción HTTP; reintentos 1 min, 5 min, 30 min, 2 h; el mismo id de evento en cada reintento. Herramientas: listar_webhooks, configurar_webhook_saliente, eliminar_webhook, ver_eventos_webhook, reenviar_evento. El secreto de la firma solo se ve en el panel. Un negocio sin webhooks no ejecuta nada de esto. CREDENCIALES SIN CHAT: crear_enlace_conexion crea una conexión y devuelve un enlace de un solo uso (30 min) donde el dueño escribe la credencial; rotar_credencial hace lo mismo para cambiarla; crear_enlace_secreto_webhook deja ver una vez el secreto de la firma de un webhook. Nunca pidas ni escribas credenciales en el chat. La credencial de una conexión solo viaja al dominio de su URL base (o a sus «dominios permitidos»): una acción con otra dirección queda bloqueada. OAUTH2: una conexión puede usar OAuth2 client credentials (crear_enlace_conexion con tipoAuth OAUTH2, client id, urlToken y scope); FlowApp pide y renueva el token solo y el client secret se escribe por el enlace. FIRMA DE PETICIONES: crear_enlace_firma_conexion enciende la firma de una conexión (cabecera X-FlowApp-Signature, HMAC-SHA256) y deja ver su secreto una vez. API ENTRANTE: un sistema externo del negocio puede hablarle a FlowApp con una clave (panel: Integraciones → Acciones HTTP → API entrante): enviar mensajes, programar o cancelar recordatorios, consultar y mover pedidos, pasar un chat a una persona o devolverlo al agente, y etiquetar o mover en el CRM. generar_clave_api_entrante da un enlace donde el dueño ve la clave una sola vez; listar_claves_api_entrante muestra las claves y la referencia de la API; revocar_clave_api_entrante la corta al instante. La API respeta «no contactar», la ventana de 24 h de Meta y el ritmo anti-bloqueo, y lo que cambia por la API no vuelve a ejecutar acciones hacia afuera (evita bucles). EJECUTAR A PEDIDO DEL DUEÑO: ejecutar_accion_http corre una acción sin pasar por el agente (confirmar o cancelar una reserva, consultar algo); las que escriben piden confirmación con vista previa, y al cliente solo se le escribe si el dueño lo pide. ALCANCE: una acción puede limitarse a ciertos productos o anuncios (scope). PAGOS DE PEDIDOS CREADOS POR UNA ACCIÓN: el pago se acredita al pedido que el chat estaba cobrando o, si el cliente tiene uno solo posible, a ese; con más de uno y sin señal clara NO se adivina: el chat pasa a una persona y al aprobar el comprobante hay que indicar el pedido (aprobar_comprobante con `pedido`). Un pedido que venció hace poco sin pagos acepta el pago dentro de su plazo (createOrder.pagoTardioMin): se reabre y se avisa al sistema externo. Si la acción enlazada a un evento de pago responde error, se avisa al dueño por WhatsApp y el chat pasa a atención humana. AVISOS ENTRANTES (panel: Integraciones → Acciones HTTP → Avisos): cada conexión puede tener UNA URL que el sistema externo pega en su sección de webhooks; FlowApp valida la firma, no procesa dos veces el mismo aviso y hace lo que diga el mapeo evento → acciones (actualizar pedido por su referencia externa (estado, datos de envío o registrar lo pagado acumulado), enviar mensaje, programar o cancelar recordatorio, pasar a humano o devolver al bot, etiquetar o mover en CRM, o dejar una NOTA interna en el chat que el cliente no ve y el agente sí lee). crear_url_avisos da la URL y un enlace seguro para el secreto (verlo, o pegarlo con secretoExterno:true si lo da el otro sistema); configurar_mapeo_avisos define campos, firma y acciones con {{aviso.campo}} (si el sistema manda la firma en una cabecera y el timestamp en otra, usa el modo HMAC_TIMESTAMP_CABECERA; el id único del aviso también puede leerse de una cabecera con cabeceraId); probar_mapeo_avisos simula sin ejecutar; ver_avisos_recibidos muestra la configuración y el registro. Nace apagada. Un cambio causado por un aviso no se le avisa de vuelta al mismo sistema. Es lo contrario de la API entrante: ahí el sistema externo llama ruta por ruta con una clave; aquí solo pega una dirección. CATÁLOGO DE INTEGRACIONES (panel: Integraciones → Acciones HTTP → Catálogo): paquetes listos que publica FlowApp (por ejemplo WooCommerce, Hotmart o «Make / Zapier / n8n» para llegar a Google Sheets y otras apps), con logo, categoría, versión y una guía «Cómo conectarla» en lenguaje simple (campo comoConectarla de ver_catalogo_integraciones y `guia` al instalar): sigue esa guía paso a paso con el dueño. ver_catalogo_integraciones los lista con su estado en este negocio; instalar_integracion instala o actualiza (siempre vista previa primero; las acciones nuevas nacen sin acceso del agente, los webhooks apagados y la conexión sin credencial); desinstalar_integracion borra solo lo que la instalación creó; probar_integracion corre todas las acciones de una conexión contra el entorno de prueba (sin entorno de prueba solo ejecuta las consultas y simula lo que escribe). Orden recomendado tras instalar: credencial por enlace, probar_integracion, y recién entonces dar acceso al agente y encender los webhooks. COPIA DE INTEGRACIONES: exportar_integracion genera un manifiesto JSON (sin credenciales) de conexiones y acciones; importar_integracion lo aplica en este u otro negocio, emparejando por nombre, SIEMPRE con vista previa primero (previsualizar:true) y aplicando solo tras la confirmación del dueño. En el panel: Integraciones → Acciones HTTP → «Exportar» / «Importar». Úsalo como respaldo antes de cambios grandes y para pasar una integración de un negocio de prueba al real. REGISTRO Y ALERTAS: ver_logs_accion_http lista las ejecuciones con filtros (acción, cliente, estado, origen, fechas, entorno) y qué se envió y qué respondió el sistema externo; leer_conversacion trae en cada turno `accionesHttp` con lo que mandó el agente. configurar_alertas_http enciende el aviso por WhatsApp al dueño cuando una acción falla N veces seguidas o recibe 401/403 (apagado por defecto: recomiéndalo cuando el negocio tenga integraciones en uso). LÍMITES: cada acción puede tener un tope por minuto y por cliente al día (maxPerMinute, maxPerCustomerDay); al pasarlo queda «BLOCKED» y el agente deja de insistir. ENTORNO DE PRUEBA: cada conexión puede tener una dirección y una credencial de prueba (se escriben solo en el panel) y un interruptor (editar_conexion_http useTest) que manda todas sus acciones a prueba; esas ejecuciones quedan marcadas «prueba» y no cuentan para las alertas. Si el dueño va a probar una integración nueva, sugiérele encender el entorno de prueba y apagarlo al terminar. HISTORIAL DE CAMBIOS: toda alta, edición, borrado o restauración de una acción o conexión queda guardada con autor (Panel · nombre, Copiloto, MCP) y campos cambiados; ver_historial_integracion la muestra y restaurar_version vuelve a una versión (la credencial nunca se guarda ni se restaura); en el panel: menú de la fila → «Historial». Si el dueño dice que una integración dejó de funcionar tras un cambio, mira primero el historial. En un mismo turno el agente no repite la misma acción con los mismos datos, pero sí puede llamarla con datos distintos (otra fecha), hasta 3 acciones por turno. La respuesta queda aplanada en variables {{api.status}}, {{api.body}}, {{api.<campo>.<subcampo>}} (responseVar cambia el prefijo). Se usan en TRES lugares: (1) FLUJOS, bloque «Petición HTTP» (http-request, salidas success/error); (2) ENTREGA DEL PRODUCTO, digitalDelivery.assignmentMode 'HTTP_ACTION' + httpActionId: al confirmar el pago se llama a la API y el mensaje de entrega usa {api.campo}; si la API falla el cliente recibe 'un asesor te lo envía', el dueño un aviso con el error y la venta queda en entrega manual; no se genera dos veces para la misma venta; (3) AGENTE IA: una acción con agentEnabled se vuelve la herramienta accion_<slug> (agentDescription = cuándo usarla; agentParams = datos que pide al cliente; oncePerCustomer = una vez por cliente, p. ej. una licencia demo); CUÁNDO ofrecerla lo decide el prompt del dueño, no el sistema. SUBIR ARCHIVOS DESDE CLAUDE.AI: las imágenes o archivos que el dueño pega en el chat de Claude NO llegan a FlowApp; usa crear_enlace_subida {productId} y dale el enlace (30 min) para que los suba ahí; luego configúralos. Herramientas: listar_acciones_http, probar_accion_http (llama a la API real), crear_accion_http / editar_accion_http (edición PARCIAL: solo lo que mandas cambia; sin credenciales en headers), liberar_accion_http (vuelve a permitir una acción 'una vez por cliente' a un cliente; reiniciar_conversacion también la libera). Si el agente recibe bloqueado:true es que esa acción ya se usó con el cliente y sigue la regla del prompt del dueño. El panel tiene «Importar cURL» y «Probar». Historial de ejecuciones en Integraciones → Acciones HTTP → Ejecuciones (secretos enmascarados). ARCHIVOS: se puede subir y enviar cualquier archivo pdf, xml, xls/xlsx, doc/docx, zip, rar, 7z, txt, csv o pptx (hasta 100 MB; imagen/video/audio hasta 50 MB) desde Recursos, respuestas rápidas, campañas, recordatorios, flujos (bloque Enviar documento), presentación y entrega del producto, tienda y el chat; el cliente lo recibe como documento descargable con su nombre. En Meta solo txt/xls/xlsx/doc/docx/ppt/pptx/pdf viajan como documento; zip/rar/7z/csv/xml se envían como enlace. El agente IA ve los archivos que manda el cliente como '[el cliente envió un archivo: nombre]' (no los abre) y puede enviar los del producto con enviar_multimedia. PESTAÑA RECURSOS del chat (junto a Contacto/Respuestas/Notas): lista la BIBLIOTECA de multimedia del negocio — archivos de productos + multimedia de recordatorios (generales y por producto), banner y mensajes adicionales de presentación y mensajes post-venta — con su origen, filtro por producto y buscador; el asesor la envía al cliente con un clic, con o sin su descripción (al enviarla, el panel resuelve las variantes {a|b} y {nombre}); la misma biblioteca se consulta por aquí con listar_recursos. AVISOS AL DUEÑO: cuando el agente deriva a humano (consulta sin respuesta, negociación, reclamo, pago, flujo, campaña) y cuando un cliente escribe en un chat en atención humana, el dueño recibe un WhatsApp con el link directo al chat (flowapp.pe/conversaciones?id=…). TOMAR EL CONTROL DE UN CHAT DESDE AQUÍ (lo mismo que hace el asesor en el panel): leer_conversacion (trae el id de cada mensaje) → enviar_mensaje_cliente (texto y/o imagen/video/audio/archivo por URL, citando con citarMensajeId; por defecto pasa el chat a atención humana) o enviar_respuesta_rapida (/comando con sus acciones) o reaccionar_mensaje (emoji) → programar_recordatorio_cliente para un seguimiento a una hora → al terminar, atencion_humana {activar:false} REACTIVA el bot (si no, el agente IA no vuelve a responderle). Reactivar el bot (desde el panel, con BOT <número> por WhatsApp o con atencion_humana) limpia la derivación: el agente retoma con lo que respondió el asesor y NO vuelve a derivar por el mismo motivo (solo si el cliente pide una persona o hay un problema nuevo). atencion_humana {activar:true} pausa el bot sin escribir. iniciar_conversacion abre un chat con un número nuevo (solo tras confirmación; en Meta no se puede sin plantilla). reiniciar_conversacion borra el historial (irreversible, solo tras confirmación). Límites automáticos de los envíos del copiloto: nunca a clientes noContactar; en Meta solo dentro de la ventana de 24 h desde el último mensaje del cliente (fuera de ella usa un recordatorio o campaña con plantilla); ritmo anti-bloqueo igual al de los recordatorios (tope por hora y separación entre clientes distintos; si devuelve reintentarEnSeg, espera). La firma del negocio se agrega sola a cada mensaje. Escribe como una persona del negocio: corto, una idea y una pregunta; precios, pagos y enlaces SOLO de ver_producto/ver_configuracion/ver_tienda, nunca inventados.",
   "- CONVERSACIONES (/conversaciones): la lista del panel busca y filtra en TODO el historial del negocio (nombre, teléfono, etapa, etiqueta, anuncio) con scroll infinito, y los mensajes de cada chat se cargan por tramos (los más recientes primero, «Cargar anteriores» arriba). En móvil: lista → chat (atrás vuelve a la lista) → herramientas en hoja inferior (Contacto, Respuestas, Notas, Destacados, Recursos); el menú ⋯ del chat tiene Mensajes destacados, Fijar, Marcar favorito, Etiquetas, Recordatorio, No contactar, Fondo, Reiniciar y Eliminar; escribir en un chat con el bot activo toma el control automáticamente.\n" +
   "- BÚSQUEDA EN GOOGLE DRIVE (entrega): si la entrega de un producto digital (digitalDelivery.instructions / followupMessages) trae links de carpetas públicas de Drive, el servidor arma un ÍNDICE EN MEMORIA por producto (nombres, rutas, tamaños; nada en la base; se rehace al reiniciar, cada 12 h y cuando cambian los links; tope 30 000 entradas: packs enormes quedan 'parcial' y lo que falta se busca en vivo). El agente busca en TODOS los niveles con búsqueda aproximada (tool buscar_en_drive: mayúsculas, tildes, orden y errores pequeños no importan), lista carpetas paginadas (carpetaId + offset), saca UNA muestra directa (obtener_muestra: un archivo suelto, nunca carpeta; clasifica la coincidencia exacta/parcial/débil con `puntaje` 0-1 y NO da por encontrado lo débil —solo parecido de letras, ej. 'metallica' ≈ 'medallita'—: responde encontrado:false con `sugerencias` de carpetas/categorías cercanas; `minCoincidencia` ajusta el umbral, default parcial) y adjunta archivos pequeños (enviar_archivo_drive). Qué comparte antes/después del pago lo escribe el dueño en el PROMPT del agente (Agente → prompt/reglas o configurar_agente), sin reglas fijas; PERO el SISTEMA, por su cuenta, retira cualquier link de CARPETA de la entrega que el bot intente mandar a un cliente que no compró (deja nota 🔒 en el chat); si VARIOS productos comparten carpetas (el mismo contenido vendido con distinto ángulo), basta con haber comprado UNO para que esas carpetas pasen; las carpetas de muestra que el dueño puso en la ficha, FAQs, objeciones o recordatorios del producto siempre pasan, y los links de archivos sueltos no se tocan. Con resultados de Drive en el turno, el agente NO deriva por CONSULTA. Requiere carpetas 'cualquiera con el enlace' y la API key de Google de la plataforma (ver_configuracion → driveBusqueda muestra el estado del índice por producto; no la configura el dueño). El dueño prueba aquí con buscar_en_drive / obtener_muestra (reindexar=true fuerza el índice). Comillas: el sistema decodifica entidades HTML (&quot;) en mensajes entrantes y salientes. ADJUNTOS DE DRIVE, dos reglas del sistema: (1) antes de adjuntar un .mp4/.m4v/.3gp/.m4a revisa su formato REAL (no solo la extensión): si el video no es MP4 con H.264 (ej. un MOV o un HEVC/H.265 renombrado a .mp4, que muchos celulares y el panel no reproducen) o el audio no es AAC, NO lo adjunta y el agente lo manda por link; la solución de fondo es volver a exportar ese archivo en MP4 H.264. (2) Un mismo archivo de Drive no se adjunta dos veces al mismo cliente: si el agente lo vuelve a pedir (ej. el cliente dice 'no carga'), el sistema manda el link del archivo en su lugar.",
+  "- LÍNEAS DE WHATSAPP (Canales → WhatsApp → subpestaña «Líneas»; solo SMS Tools y solo si FlowApp le dio CUPO al negocio; con cupo 0 la función no existe y nada de esto aplica): un negocio puede tener VARIOS NÚMEROS. Todos comparten productos, agente IA, CRM, pagos, recordatorios y dashboard. La línea PRINCIPAL es el número de siempre; las ADICIONALES se agregan en el panel escaneando un QR (no por chat) y usan la misma cuenta de SMS Tools del negocio. REGLAS: (1) UN CHAT POR NÚMERO: si un cliente escribe a dos líneas son dos chats separados y el agente no ve en uno lo hablado en el otro; las compras sí son del cliente. (2) Cada chat responde SIEMPRE por el número al que escribió el cliente: agente, asesor, entregas, recordatorios, flujos y respuestas rápidas. Nunca sale por otro número. (3) El REPARTO lo hace el anuncio: cada anuncio de Meta apunta a un número; FlowApp no puede mover a un cliente de línea. (4) Cada línea tiene su TOPE de mensajes automáticos por hora (un número nuevo empieza en 30) y su propio ritmo de recordatorios. (5) LÍNEA CAÍDA o apagada: sus recordatorios quedan EN ESPERA (no se cancelan) y siguen solos al reconectar; el dueño recibe UN aviso por la línea principal con cuántos recordatorios esperan y qué anuncios le mandaron gente en las últimas 24 h, para pausarlos en Meta. (6) GRUPOS: cada grupo guardado es del número que lo administra; un cliente solo se agrega a grupos de la MISMA línea de su chat, y cada línea lleva su cola y su ritmo de altas. (7) Avisos al dueño, reportes y CAMPAÑAS masivas salen por la principal. (8) La TIENDA WEB le escribe al comprador por la «Línea de la tienda» (Tienda web → Pagos; por defecto la principal). (9) El rechazo de llamadas vale para todas las líneas. HERRAMIENTAS: ver_lineas_whatsapp (estado, tope, chats y enviados de hoy, anuncios que entran por cada línea) y configurar_linea_whatsapp (renombrar, tope por hora, encender/apagar). listar_conversaciones y leer_conversacion devuelven `linea`; leer_conversacion, enviar_mensaje_cliente e iniciar_conversacion aceptan `linea` (nombre o 'principal') para elegir entre los chats de un mismo cliente; sin ella usan el chat más reciente. PANEL: etiqueta y filtro por línea en Conversaciones y CRM (el CRM tiene una tarjeta por cliente y muestra la línea de su chat más reciente), «Enviar por» al crear una conversación, selector de línea y pestaña «Por línea» en el Dashboard, «Entra por» en el catálogo de anuncios y en «Por anuncio», y selector de línea en Grupos, Mensajes y la prueba de envío. INTEGRACIONES: los webhooks salientes agregan chat.linea y chat.lineaNumero, las Acciones HTTP tienen las variables {{linea}} y {{lineaNumero}}, y la API entrante acepta `linea` al enviar un mensaje; el canal sigue siendo 'whatsapp'. NO garantiza evitar baneos: baja el volumen por número y limita el daño si uno cae. Campañas por línea y flujos por línea todavía no existen.",
   "- LLAMADAS DE WHATSAPP (solo SMS Tools): por defecto toda llamada entrante se rechaza sola y queda en el chat como evento 📞. El dueño puede apagar el rechazo (configurar_llamadas_whatsapp {rechazar:false} o Canales → WhatsApp → SMS Tools → Llamadas) para que la llamada suene en su celular. Cada llamada guarda su resultado (contestada, perdida, rechazada desde el celular, rechazada sola). El agente nunca atiende llamadas: con el rechazo prendido responde por chat sabiendo que el cliente intentó llamar; con el rechazo apagado espera el resultado y solo escribe si nadie contestó. Qué decirle a quien llama (ej. «por aquí te atiendo más rápido») va en el prompt del agente, no hay texto fijo. No se conoce la duración de la llamada.",
   "- GRUPOS DE WHATSAPP (Canales → WhatsApp → Grupos; solo con SMS Tools, con Meta o chat web aparece bloqueado): FlowApp AGREGA clientes a grupos que el dueño ya tiene y, si se enciende el «Chat del grupo», permite LEER y ESCRIBIR en ellos (no crea grupos, no cambia nombre/foto, no nombra admins). Primero se GUARDA el grupo (ver_grupos_whatsapp traerDeLaCuenta=true + guardar_grupo_whatsapp). Formas de agregar: automática por producto (grupoWhatsapp: alComprar / alPresentar / alCobrar), manual DE A UN cliente desde Conversaciones (menú ⋯ o pestaña Contacto; en el CRM, con el botón 👥 de cada tarjeta o «+ Grupo» en la selección múltiple, hasta 100 por vez, que entran al final de la cola) o con agregar_a_grupo_whatsapp, bloque de flujo «Agregar a grupo» (wa-group-add, salidas éxito/error) y la tool opcional del agente (configurar_agente grupoTool). YA NO EXISTE NINGÚN ALTA EN LOTE (ni selección múltiple del CRM, ni etiquetas, ni columna, ni compradores antiguos): se quitó porque WhatsApp suspendía el grupo; a mano se agrega lead por lead y la cola igual los espacia aunque el dueño agregue varios seguidos. REGLAS: la cuenta de WhatsApp debe ser ADMIN del grupo; antes de cada alta FlowApp consulta el grupo y, si WhatsApp lo suspendió, si la cuenta no es admin o si WhatsApp está desconectado, la cola de ese grupo se PAUSA con la causa exacta y se avisa al dueño una vez (tras corregirlo se reanuda); quien ya es participante se marca «ya estaba» sin gastar cupo; nunca se agrega a visitantes web ni a clientes en «No contactar»; nadie se duplica; quien salió del grupo no se vuelve a agregar solo. RITMO (clave para que WhatsApp no bloquee el número ni suspenda el grupo): hay UNA cola por negocio que agrega DE A UN número y NUNCA dos seguidos. Se configura en Canales → WhatsApp → Grupos → «Ritmo de altas» o con configurar_ritmo_grupos: MINUTOS ENTRE ALTAS (de fábrica 30, mínimo 15), tope por día (30) y horario de altas (8 a 21). Con 1 alta por minuto WhatsApp bloqueó el número tras 6 a 8 altas; con 30 minutos nunca. TODAS las vías pasan por esa cola y lo acumulado nunca sale de golpe (tampoco al abrir el horario o al terminar una pausa). PRIORIDAD: primero lo que se va vendiendo (venta y cobro), luego presentación, agente y flujos, luego las altas a mano y al final el lote del CRM. Un lote de 100 tarda varios días: es el costo de cuidar el número. PAUSA DE LA CUENTA: si WhatsApp rechaza un alta (error 500), las altas de TODO el negocio se detienen 24 h (ver_grupos_whatsapp → altasEnPausa) y luego retoman espaciadas; si el motivo es que el WhatsApp está desconectado, se espera a que lo vuelva a conectar. El dueño puede usar «Reanudar ahora» en el panel, bajo su riesgo. ver_grupos_whatsapp muestra el ritmo, lo usado y el tiempo estimado. En CRM y Conversaciones cada cliente muestra con 👥 los grupos en los que está (invitado se ve atenuado). NÚMERO NUEVO: si el dueño cambia de número de WhatsApp, los grupos guardados eran del número anterior; debe entrar al grupo con el número nuevo, ser admin y volver a guardarlo. INVITACIONES: por la privacidad del cliente muchos reciben una invitación en vez de entrar directo; cuenta como hecho y no se sabe si aceptó hasta 'actualizar_invitados' (ver_miembros_grupo), que solo lee los participantes del grupo. La invitación NO aparece como mensaje en Conversaciones (la envía WhatsApp, no FlowApp): en el chat del cliente queda una nota 👥 «Invitación al grupo enviada» y otra cuando acepta. El texto de esa tarjeta NO se puede personalizar; lo que sí se puede es un MENSAJE PROPIO por grupo que FlowApp envía por el chat justo después (configurar_mensaje_invitacion_grupo o la tarjeta del grupo en el panel; apagado de fábrica; variables {nombre} y {grupo}; solo a invitados, una vez). Un fallo NO se reintenta solo: queda FALLIDO con «Reintentar» a mano. Quien SALIÓ del grupo no se vuelve a agregar por ninguna vía. NÚMERO OCULTO: no se puede agregar directo; se le envía por el chat el mensaje de invitación con el LINK del grupo (el dueño lo guarda en la tarjeta del grupo o con configurar_mensaje_invitacion_grupo link) y queda Invitado; sin link guardado queda FALLIDO con ese motivo. Si WhatsApp no ENTREGA ese mensaje (sale con aviso de no entregado en el chat), el cliente pasa solo a FALLIDO «link_failed» con una nota 👥 en su chat y NO se reenvía solo: el dueño lo reintenta con ver_miembros_grupo accion='reintentar' o el botón «Reintentar», y vuelve a la cola respetando el ritmo. Lo mismo si WhatsApp no pudo ni agregar ni enviar su tarjeta. En modo simulación no se agrega a nadie.",
   "- CHAT DE GRUPOS (Conversaciones → selector «Chats | Grupos»; solo SMS Tools): cada grupo guardado tiene un interruptor «Chat del grupo», APAGADO por defecto (guardar_grupo_whatsapp chat=true o Canales → WhatsApp → Grupos). Encendido: FlowApp recibe y guarda los mensajes del grupo desde ese momento (SIN historial anterior) y el dueño puede responder, citar, mencionar con @, mandar adjuntos y encuestas, ver participantes y sacar gente (si la cuenta es admin). Tools: ver_grupos_whatsapp (chat, último mensaje, sin leer), ver_info_grupo (participantes, admin, solo-admins), leer_chat_grupo, enviar_mensaje_grupo y sacar_de_grupo. REGLAS: un mensaje de grupo NO es un lead (no crea cliente ni gasta cuota) y el agente IA y los flujos JAMÁS responden en un grupo; lo único automático es el bloque de flujo «Enviar al grupo» (wa-group-send), que publica cuando el flujo de un cliente llega a ese paso. Tope de seguridad: 12 mensajes automáticos por grupo y hora (flujos + Copiloto); el asesor en el panel no tiene tope. Grupo «solo admins»: solo se puede escribir si la cuenta es admin. LÍMITES de WhatsApp vía SMS Tools: se VEN las reacciones de los participantes pero no se puede reaccionar; hay un solo ✓✓/visto por mensaje (el primero de cualquier participante), no por persona; un participante puede aparecer con un identificador en vez de su número (privacidad). Si la cuenta sale del grupo, el chat se apaga solo y se avisa al dueño.",

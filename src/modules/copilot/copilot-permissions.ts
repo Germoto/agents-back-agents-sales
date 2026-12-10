@@ -22,7 +22,7 @@ const READ_TOOLS = new Set([
   "listar_citas", "ver_catalogo_anuncios", "ver_eventos_meta", "listar_campanas", "previsualizar_audiencia_campana", "ver_campana",
   "ver_inventario_streaming", "listar_flujos", "ver_bloques_flujo", "ver_flujo", "listar_suscripciones",
   "listar_recordatorios_programados", "buscar_en_drive", "obtener_muestra", "listar_recursos", "ver_mi_plan",
-  "ver_grupos_whatsapp", "ver_info_grupo", "leer_chat_grupo", "listar_acciones_http", "ver_historial_integracion", "ver_logs_accion_http", "exportar_integracion", "listar_webhooks", "ver_eventos_webhook", "listar_claves_api_entrante", "ver_biblioteca_productos", "ver_kit_marketing", "ver_catalogo_integraciones", "ver_avisos_recibidos", "probar_mapeo_avisos",
+  "ver_grupos_whatsapp", "ver_lineas_whatsapp", "ver_info_grupo", "leer_chat_grupo", "listar_acciones_http", "ver_historial_integracion", "ver_logs_accion_http", "exportar_integracion", "listar_webhooks", "ver_eventos_webhook", "listar_claves_api_entrante", "ver_biblioteca_productos", "ver_kit_marketing", "ver_catalogo_integraciones", "ver_avisos_recibidos", "probar_mapeo_avisos",
   // Interfaz: el panel las dibuja, no guardan nada.
   "proponer_productos", "proponer_formulario", "ofrecer_opciones", "mostrar_grafico",
 ]);

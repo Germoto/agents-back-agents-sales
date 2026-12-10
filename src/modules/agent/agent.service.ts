@@ -41,7 +41,7 @@ import { readReceiptImage } from "./receipt-vision";
 import { describeSticker } from "./sticker-vision";
 import { fulfillPendingDeliveryEmail } from "./email-delivery";
 import { NO_RETRY_SOURCES } from "./delivery-policy";
-import { companyHasLines, findLineForInbound, listLines, matchLine, samePhone, type LineRow } from "../whatsapp-lines/lines.core";
+import { companyHasLines, findLineForInbound, lineInfoOfChannel, listLines, matchLine, samePhone, type LineRow } from "../whatsapp-lines/lines.core";
 import { runAgentTurn, isInternalNote, stripAnswerLabel, looksLikeQuestion, disownsPreviousMessage, stripDisownSentences, recordTurnLog } from "./agent-runtime";
 import { deliver, flushOutbox, gapMsFor, sleep } from "./delivery";
 import { alertAiProviderFailure, notifyAiProviderRecovered } from "./ai-alerts";
@@ -360,6 +360,17 @@ async function warnMissingTranscriptionKey(companyId: string): Promise<void> {
     companyId,
     "🎙️ Un cliente mandó un audio y no se pudo transcribir: configura la key de OpenAI para audios en Agente IA → Modelo. Mientras tanto el agente le pide que lo escriba.",
   ).catch(() => undefined);
+}
+
+/**
+ * Línea de WhatsApp del chat, como renglón final de un aviso al dueño. Vacío cuando el
+ * negocio tiene un solo número: sus avisos quedan idénticos.
+ */
+async function ownerLineNote(companyId: string | null, conversationId: string | null | undefined): Promise<string> {
+  if (!conversationId || (companyId && !(await companyHasLines(companyId)))) return "";
+  const convo = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { companyId: true, channel: true } }).catch(() => null);
+  const line = convo ? await lineInfoOfChannel(convo.companyId, convo.channel) : null;
+  return line ? `\n📱 Línea: ${line.label}` : "";
 }
 
 export async function handleInbound(inbound: InboundMessage): Promise<void> {
@@ -1128,9 +1139,11 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
   if (ctx.adminNotices.length && waSender) {
     const adminPhone = (config.payment.notification?.whatsappPhone || config.business.adminPhone || "").replace(/\D/g, "");
     if (adminPhone) {
+      // Con varias líneas, el aviso dice por qué número habló el cliente.
+      const lineNote = await ownerLineNote(companyId, conversationId);
       for (const notice of Array.from(new Set(ctx.adminNotices))) {
         try {
-          await sendText(waSender, adminPhone, notice);
+          await sendText(waSender, adminPhone, notice + lineNote);
         } catch {
           /* best-effort */
         }
@@ -2110,7 +2123,8 @@ export async function notifyAdmin(
   const to = adminPhone.replace(/\D/g, "");
   const num = customerPhone.replace(/\D/g, "");
   const reasonText = String(reason ?? "—");
-  const link = chatLinkLine(opts.conversationId);
+  // Con varias líneas, el aviso dice por qué número habló el cliente (antes del enlace).
+  const link = (await ownerLineNote(null, opts.conversationId)) + chatLinkLine(opts.conversationId);
   // "No me escribas más": aviso propio (no hay nada que atender; sí que respetar).
   if (opts.optOut) {
     const n = opts.cancelled ?? 0;
