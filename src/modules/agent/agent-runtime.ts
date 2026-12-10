@@ -254,10 +254,12 @@ export function answeredValidationAsk(
   if (state.validationAskForcedAt === ask.at) return false;
   const age = now - new Date(ask.at).getTime();
   if (!(age >= 0 && age <= 30 * 60 * 1000)) return false;
-  const status = state.status ?? "";
-  if (status === "PAGADO" || status === "ENTREGADO" || status === "ASESOR_HUMANO") return false;
+  if (CLOSED_SALE_STATUSES.has(state.status ?? "")) return false;
   return /\p{L}{2,}/u.test(trailingUser);
 }
+
+/** Venta cerrada o chat en manos de un asesor: ahí el sistema ya no fuerza validaciones ni reportes. */
+const CLOSED_SALE_STATUSES: ReadonlySet<string> = new Set(["PAGADO", "ENTREGADO", "ASESOR_HUMANO"]);
 
 const REPEATED_CLOSING_EVENT = "cierre repetido descartado: el cliente escribió durante la respuesta";
 
@@ -661,7 +663,7 @@ export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Pr
 }
 
 /** Estados en los que ya no tiene sentido posponer una venta. */
-const NO_PROMISE_STATUSES = new Set(["PAGADO", "ENTREGADO", "ASESOR_HUMANO", "ESPERANDO_VALIDACION"]);
+const NO_PROMISE_STATUSES = new Set([...CLOSED_SALE_STATUSES, "ESPERANDO_VALIDACION"]);
 
 /**
  * ¿Vale la pena preguntarle a la IA si el CLIENTE prometió pagar o escribir después? El
@@ -1077,7 +1079,21 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
   const pendingQuestion = trailingAssistant ? pendingCustomerQuestion(history) : null;
   let questionRetried = false;
   let internalNoteRetried = false;
+  let emptyRetried = false;
   const reasoningBudget = { used: 0 };
+  // Un texto que es solo comentario interno no sale: la primera vez se le pide al modelo
+  // reescribirlo; si insiste, se descarta y el turno queda en silencio.
+  const rejectInternalText = (text: string, what: string): "retry" | "drop" => {
+    if (!internalNoteRetried) {
+      internalNoteRetried = true;
+      (ctx.guardEvents ??= []).push(`comentario interno en el texto: no se envió y se le pidió al modelo reescribir («${text.slice(0, 160)}»)`);
+      console.warn(`[agent] ${what} (reintento) convo=${ctx.conversationId}: ${text.slice(0, 160)}`);
+      messages.push({ role: "user", content: INTERNAL_NOTE_RETRY });
+      return "retry";
+    }
+    console.warn(`[agent] ${what} descartado tras reintento convo=${ctx.conversationId}: ${text.slice(0, 160)}`);
+    return "drop";
+  };
   let toolNameRetried = false;
   let disownRetried = false;
   // Alcance de acciones externas por anuncio: el anuncio de origen del cliente se carga
@@ -1162,14 +1178,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
         final = cut.text;
       } else if (cut.kind === "all") {
         // Nada del texto era para el cliente: mismo camino que un comentario interno.
-        if (!internalNoteRetried) {
-          internalNoteRetried = true;
-          (ctx.guardEvents ??= []).push(`comentario interno en el texto: no se envió y se le pidió al modelo reescribir («${final.slice(0, 160)}»)`);
-          console.warn(`[agent] texto final sin mensaje para el cliente (reintento) convo=${ctx.conversationId}: ${final.slice(0, 160)}`);
-          messages.push({ role: "user", content: INTERNAL_NOTE_RETRY });
-          continue;
-        }
-        console.warn(`[agent] texto final sin mensaje para el cliente descartado tras reintento convo=${ctx.conversationId}: ${final.slice(0, 160)}`);
+        if (rejectInternalText(final, "texto final sin mensaje para el cliente") === "retry") continue;
         return "";
       }
     }
@@ -1202,14 +1211,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
       continue;
     }
     if (final && isInternalNote(final)) {
-      if (!internalNoteRetried) {
-        internalNoteRetried = true;
-        (ctx.guardEvents ??= []).push(`comentario interno en el texto: no se envió y se le pidió al modelo reescribir («${final.slice(0, 160)}»)`);
-        console.warn(`[agent] nota interna del modelo (reintento) convo=${ctx.conversationId}: ${final.slice(0, 160)}`);
-        messages.push({ role: "user", content: INTERNAL_NOTE_RETRY });
-        continue;
-      }
-      console.warn(`[agent] nota interna descartada tras reintento convo=${ctx.conversationId}: ${final.slice(0, 160)}`);
+      if (rejectInternalText(final, "nota interna del modelo") === "retry") continue;
       return "";
     }
     // Freno de nombres internos: un texto que nombra una herramienta no sale. Primero se
@@ -1455,8 +1457,7 @@ function shouldReportReceipt(ctx: TurnContext): boolean {
   if (!r?.at) return false;
   if (Date.now() - new Date(r.at).getTime() > 10 * 60 * 1000) return false;
   if (ctx.state.receiptAutoHandledAt === r.at) return false;
-  const status = ctx.state.status ?? "";
-  return !(status === "PAGADO" || status === "ENTREGADO" || status === "ASESOR_HUMANO");
+  return !CLOSED_SALE_STATUSES.has(ctx.state.status ?? "");
 }
 
 function shouldForceValidation(ctx: TurnContext): boolean {
@@ -1465,9 +1466,7 @@ function shouldForceValidation(ctx: TurnContext): boolean {
   if (!r?.securityCode || !r.at) return false;
   if (Date.now() - new Date(r.at).getTime() > 10 * 60 * 1000) return false;
   if (ctx.state.receiptAutoHandledAt === r.at) return false;
-  const status = ctx.state.status ?? "";
-  if (status === "PAGADO" || status === "ENTREGADO" || status === "ASESOR_HUMANO") return false;
-  return true;
+  return !CLOSED_SALE_STATUSES.has(ctx.state.status ?? "");
 }
 
 /**
