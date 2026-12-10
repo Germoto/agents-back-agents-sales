@@ -36,6 +36,7 @@ export const listConversationsController = asyncHandler(async (req: Request, res
     status?: string;
     tagId?: string;
     adSourceId?: string;
+    lineId?: string;
     favorite?: boolean;
     sortBy?: "last" | "opened";
     dir?: "asc" | "desc";
@@ -210,7 +211,9 @@ export const startConversationController = asyncHandler(async (req: Request, res
   const message = String(req.body?.message ?? "").trim();
   if (!phone) throw new AppError("Ingresa el número del cliente", 400);
   if (!message) throw new AppError("El mensaje no puede estar vacío", 400);
-  const result = await startConversation(companyId, phone, message);
+  const rawLine = typeof req.body?.lineId === "string" ? req.body.lineId.trim() : "";
+  const lineId = /^[0-9a-f-]{36}$/i.test(rawLine) ? rawLine : null;
+  const result = await startConversation(companyId, phone, message, { lineId });
   res.json({ success: true, data: result });
 });
 

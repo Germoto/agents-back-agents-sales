@@ -7,6 +7,8 @@ export const conversationsQuerySchema = z.object({
   status: z.string().trim().max(40).default(""),
   tagId: z.string().uuid().optional(),
   adSourceId: z.string().trim().max(80).optional(),
+  /** Línea de WhatsApp: "main" = la principal, o el id de una línea adicional. */
+  lineId: z.union([z.literal("main"), z.string().uuid()]).optional(),
   /** "1" | "true" = solo chats favoritos. */
   favorite: z
     .enum(["0", "1", "true", "false"])

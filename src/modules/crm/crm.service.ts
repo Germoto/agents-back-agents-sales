@@ -188,6 +188,8 @@ export interface CrmBoardCard {
   conversationId: string | null;
   /** Inicio de la conversación (para ordenar tarjetas por fecha). */
   conversationOpenedAt: Date | null;
+  /** Línea adicional de WhatsApp del chat de la tarjeta (el más reciente). null = principal o sin chat. */
+  lineId: string | null;
   botPaused: boolean;
   lastMessage: {
     message: string | null;
@@ -245,6 +247,7 @@ const boardConversationSelect = {
   id: true,
   customerId: true,
   botPaused: true,
+  lineId: true,
   lastMessageAt: true,
   openedAt: true,
   customer: { select: boardCustomerSelect },
@@ -378,6 +381,7 @@ async function buildBoardCards(
       customer: { ...customerRest, ad: adInfoFor(adMap, adSourceId, adTitle) },
       conversationId: convo?.id ?? null,
       conversationOpenedAt: convo?.openedAt ?? null,
+      lineId: convo?.lineId ?? null,
       botPaused: convo?.botPaused ?? false,
       lastMessage: last
         ? { message: last.message, role: last.role, mediaType: last.mediaType, createdAt: last.createdAt }

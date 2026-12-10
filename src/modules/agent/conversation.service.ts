@@ -11,7 +11,7 @@ import { emitBusinessEvent } from "../outgoing-webhooks/outgoing-webhooks.servic
 import { customerWaGroupsSelect, toCustomerWaGroups } from "../whatsapp-groups/customer-groups";
 import { Prisma, ConversationRole, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
-import { lineChannel, waChannelWhere } from "../../lib/wa-channel";
+import { WA_CHANNEL, lineChannel, waChannelWhere } from "../../lib/wa-channel";
 import { CANCEL_REASON, cancelPendingReminders, scheduleReminder } from "../scheduler/scheduler.service";
 import { env } from "../../config/env";
 import { AppError } from "../../lib/app-error";
@@ -568,6 +568,7 @@ const conversationSummarySelect = {
   favoriteAt: true,
   state: true,
   channel: true,
+  lineId: true,
   lastMessageAt: true,
   openedAt: true,
   customer: {
@@ -603,6 +604,8 @@ function serializeConversationSummary(c: ConversationSummaryRow, adMap: Map<stri
     pinnedAt: c.pinnedAt,
     favoriteAt: c.favoriteAt,
     channel: c.channel,
+    // Línea adicional de WhatsApp del chat (null = principal o chat web).
+    lineId: c.lineId,
     // Etapa del embudo (state.status). Distinto de `status` (OPEN/HUMAN/CLOSED).
     funnelStatus: ((c.state as ConversationState) ?? {}).status ?? null,
     humanReason: humanReasonOf(c.state as ConversationState, c.botPaused),
@@ -625,6 +628,8 @@ export interface ConversationListQuery {
   status?: string;
   tagId?: string;
   adSourceId?: string;
+  /** Línea de WhatsApp: "main" = la principal; id = una línea adicional. */
+  lineId?: string;
   /** Solo chats marcados como favoritos. */
   favorite?: boolean;
   sortBy?: "last" | "opened";
@@ -658,6 +663,9 @@ function conversationListWhere(companyId: string, q: ConversationListQuery, chan
   // Por anuncio: cualquier clic del cliente (no solo el primero).
   if (q.adSourceId) customer.adTouches = { some: { adSourceId: q.adSourceId } };
   if (q.favorite) where.favoriteAt = { not: null };
+  // Por línea: la principal son los chats de WhatsApp sin línea (el chat web no cuenta).
+  if (q.lineId === "main") Object.assign(where, { lineId: null, channel: WA_CHANNEL });
+  else if (q.lineId) where.lineId = q.lineId;
   const status = (q.status ?? "").trim().toUpperCase();
   if (status === "HUMANO") where.botPaused = true;
   else if (status === "NO_CONTACTAR") customer.optOutAt = { not: null };
@@ -667,7 +675,7 @@ function conversationListWhere(companyId: string, q: ConversationListQuery, chan
 }
 
 function hasListFilters(q: ConversationListQuery): boolean {
-  return Boolean((q.q ?? "").trim() || q.status || q.tagId || q.adSourceId || q.favorite);
+  return Boolean((q.q ?? "").trim() || q.status || q.tagId || q.adSourceId || q.favorite || q.lineId);
 }
 
 /**
@@ -1147,7 +1155,7 @@ export async function startConversation(
   companyId: string,
   phone: string,
   message: string,
-  opts?: { source?: string | null },
+  opts?: { source?: string | null; /** Línea adicional por la que sale. Sin valor = principal. */ lineId?: string | null },
 ): Promise<{ conversationId: string }> {
   const normalized = normalizePhone(phone);
   if (normalized.replace(/\D/g, "").length < 8) {
@@ -1156,10 +1164,12 @@ export async function startConversation(
   const text = message.trim();
   if (!text) throw new AppError("El mensaje no puede estar vacío", 400);
 
-  const sender = await loadWhatsappSender(companyId);
-  if (!sender) throw new AppError("No hay una cuenta de WhatsApp activa para enviar", 422);
+  const lineId = opts?.lineId || null;
+  const sender = await loadWhatsappSender(companyId, lineId ? { lineId } : undefined);
+  if (!sender) throw new AppError(lineId ? "Esa línea de WhatsApp no está disponible para enviar" : "No hay una cuenta de WhatsApp activa para enviar", 422);
 
-  const convo = await loadOrCreateConversation(companyId, normalized, null);
+  // Con línea: se abre (o se crea) el chat del cliente EN esa línea.
+  const convo = await loadOrCreateConversation(companyId, normalized, null, lineId);
 
   const finalText = (await applyFirma(companyId, text)) ?? text;
   const sent = await sendText(sender, normalized.replace(/\D/g, ""), finalText);
