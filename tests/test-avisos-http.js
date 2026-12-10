@@ -1,0 +1,23 @@
+process.env.DATABASE_URL ||= "postgresql://x:x@localhost:5432/x"; process.env.JWT_SECRET ||= "x".repeat(40); process.env.CREDENTIALS_ENC_KEY ||= "a".repeat(64);
+const base = process.argv[2] + "/dist/src/";
+const express = require(process.argv[2] + "/node_modules/express");
+const app = express();
+app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }));
+app.use("/api/v1/avisos", require(base + "modules/inbound-hooks/inbound-hooks.public.routes.js").default);
+app.use("/api/v1", require(base + "modules/inbound-api/inbound-api.routes.js").default);
+const srv = app.listen(0, async () => {
+  const u = `http://127.0.0.1:${srv.address().port}/api/v1`;
+  let ok = 0, bad = 0; const t = (n, g, w) => { if (JSON.stringify(g) === JSON.stringify(w)) ok++; else { bad++; console.log("FALLA", n, JSON.stringify(g), JSON.stringify(w)); } };
+  const post = async (path, body) => { const r = await fetch(u + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); return [r.status, await r.json()]; };
+  let r = await post("/avisos/token-inventado", { evento: "x" });
+  t("token con formato raro: 404 sin tocar la base", [r[0], r[1].ok], [404, false]);
+  r = await post("/avisos/" + "x".repeat(200), { evento: "x" });
+  t("token larguísimo: 404", r[0], 404);
+  const g = await fetch(u + "/avisos/av_" + "a".repeat(32));
+  t("GET a la URL de avisos no existe", g.status === 404 || g.status === 401, true);
+  const p = await fetch(u + "/ping");
+  t("la API con clave sigue pidiendo clave", p.status, 401);
+  const m = await fetch(u + "/mensajes", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  t("mensajes sin clave sigue en 401", m.status, 401);
+  console.log(`HTTP avisos: ${ok} OK, ${bad} fallas`); srv.close(); process.exit(bad ? 1 : 0);
+});

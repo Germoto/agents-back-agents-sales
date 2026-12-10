@@ -11,7 +11,8 @@
     "prisma:migrate": "prisma migrate dev",
     "prisma:deploy": "prisma migrate deploy",
     "prisma:seed": "ts-node --transpile-only prisma/seed.ts",
-    "mail:test": "node dist/src/scripts/mail-test.js"
+    "mail:test": "node dist/src/scripts/mail-test.js",
+    "test:agent": "node tests/run.js"
   },
   "keywords": [
     "express",

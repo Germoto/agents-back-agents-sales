@@ -1,0 +1,11 @@
+process.env.DATABASE_URL ||= "postgresql://x:x@localhost:5432/x"; process.env.JWT_SECRET ||= "x".repeat(40); process.env.CREDENTIALS_ENC_KEY ||= "a".repeat(64);
+const r = require(process.argv[2] + "/dist/src/modules/agent/agent-runtime.js");
+let ok = 0, bad = 0; const t = (name, got, want) => { if (got === want) ok++; else { bad++; console.log("FALLA", name, JSON.stringify(got)); } };
+const drop = ["(sin texto adicional)","(sin texto)","(sin mensaje)","(sin mensaje adicional)","[VACÍO]","[sin respuesta]","[sin texto]","(Los datos de pago ya te llegaron arriba.)","(Sin texto: el sistema ya le pidió el dato para validar.)","[Mensaje vacío: se valida el comprobante con validar_pago]","*(sin texto adicional)*","Sin texto adicional.","sin respuesta","Mensaje vacío","Nada más que agregar","(nada que agregar aquí)","N/A"];
+for (const d of drop) t("drop " + d, r.isInternalNote(d), true);
+const keep = ["dale.. son S/ 10.. puedes pagar por Yape / Plin 963337953 (Irving Molano)","son S/ 10 (pago único)","Sí","dale, sin problema.. cuando puedas me escribes","(y)","Listo 👍","Sin problema, te espero","No hay problema amigo","sin mensualidades, pago único","Vacío no está, sí hay stock"];
+for (const k of keep) t("keep " + k, r.isInternalNote(k), false);
+t("strip", r.stripNoteLines("dale, te espero\n(sin texto adicional)"), "dale, te espero");
+t("strip2", r.stripNoteLines("dale\n\n[sin respuesta]\n\nme avisas"), "dale\n\nme avisas");
+t("nostrip", r.stripNoteLines("son S/ 10\n(pago único, acceso de por vida)"), "son S/ 10\n(pago único, acceso de por vida)");
+console.log(`OK ${ok} FALLAS ${bad}`);

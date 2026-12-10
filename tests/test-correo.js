@@ -1,0 +1,32 @@
+process.env.DATABASE_URL ||= "postgresql://x:x@localhost:5432/x"; process.env.JWT_SECRET ||= "x".repeat(40); process.env.CREDENTIALS_ENC_KEY ||= "a".repeat(64);
+process.env.PUBLIC_BASE_URL ||= "https://api.example.test";
+// Servidor que no contesta (TEST-NET): sirve para medir el tiempo de espera.
+Object.assign(process.env, { SMTP_HOST: "192.0.2.1", SMTP_PORT: "465", SMTP_SECURE: "0", SMTP_USER: "no-reply@flowapp.pe", SMTP_PASS: "x", SMTP_FROM: "FlowApp <otro@gmail.com>", MAIL_FROM: "", SMTP_REPLY_TO: "" });
+const M = require(process.argv[2] + "/dist/src/lib/mailer.js");
+let ok = 0, bad = 0; const t = (n, got, want) => { if (JSON.stringify(got) === JSON.stringify(want)) ok++; else { bad++; console.log("FALLA", n, JSON.stringify(got), JSON.stringify(want)); } };
+(async () => {
+  t("465 es TLS implícito aunque SECURE=0", M.isImplicitTls(465, "0"), true);
+  t("587 con SECURE=0 es STARTTLS", M.isImplicitTls(587, "0"), false);
+  t("SECURE=1 fuerza TLS implícito", M.isImplicitTls(2465, "1"), true);
+  t("nombre y dirección iguales al usuario", M.resolveFrom("FlowApp <no-reply@flowapp.pe>", "no-reply@flowapp.pe"), { name: "FlowApp", address: "no-reply@flowapp.pe", ignored: null });
+  t("From de otro dominio se descarta", M.resolveFrom("FlowApp <alguien@gmail.com>", "no-reply@flowapp.pe"), { name: "FlowApp", address: "no-reply@flowapp.pe", ignored: "alguien@gmail.com" });
+  t("mayúsculas no cuentan como distinto", M.resolveFrom("FlowApp <No-Reply@FlowApp.pe>", "no-reply@flowapp.pe").ignored, null);
+  t("solo la dirección, sin nombre", M.resolveFrom("no-reply@flowapp.pe", "no-reply@flowapp.pe"), { name: "", address: "no-reply@flowapp.pe", ignored: null });
+  t("remitente vacío usa el usuario", M.resolveFrom("", "no-reply@flowapp.pe"), { name: "", address: "no-reply@flowapp.pe", ignored: null });
+  t("nombre entre comillas", M.resolveFrom('"FlowApp Avisos" <no-reply@flowapp.pe>', "no-reply@flowapp.pe").name, "FlowApp Avisos");
+  t("usuario que no es correo: vale el remitente configurado", M.resolveFrom("Avisos <avisos@dominio.com>", "apikey"), { name: "Avisos", address: "avisos@dominio.com", ignored: null });
+  t("sin autenticación: vale el remitente configurado", M.resolveFrom("avisos@dominio.com", "").address, "avisos@dominio.com");
+  const info = M.mailerInfo();
+  t("info: remitente con candado aplicado", info.remitente, "FlowApp <no-reply@flowapp.pe>");
+  t("info: TLS implícito por el puerto", info.tlsImplicito, true);
+  t("info: no expone la contraseña", JSON.stringify(info).includes('"x"') || "clave" in info || "pass" in info, false);
+  t("info: dice si la contraseña está definida", info.claveDefinida, true);
+  const t0 = Date.now();
+  let err = null;
+  await M.sendMail({ to: "a@b.co", subject: "x", html: "x" }).catch((e) => { err = e; });
+  const ms = Date.now() - t0;
+  t("servidor que no responde: lanza", Boolean(err), true);
+  t("servidor que no responde: corta en unos 10 s", ms > 8000 && ms < 14000, true);
+  console.log(`correo: ${ok} ok, ${bad} fallas (espera medida: ${ms} ms)`);
+  process.exit(bad ? 1 : 0);
+})();

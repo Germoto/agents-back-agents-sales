@@ -1,0 +1,24 @@
+process.env.DATABASE_URL ||= "postgresql://x:x@localhost:5432/x"; process.env.JWT_SECRET ||= "x".repeat(40); process.env.CREDENTIALS_ENC_KEY ||= "a".repeat(64);
+const svc = require(process.argv[2] + "/dist/src/modules/http-actions/http-actions.service.js");
+const run = require(process.argv[2] + "/dist/src/modules/http-actions/http-action-runner.js");
+let ok = 0, bad = 0; const t = (name, got, want) => { if (JSON.stringify(got) === JSON.stringify(want)) ok++; else { bad++; console.log("FALLA", name, got, want); } };
+const now = new Date("2026-12-06T03:30:00Z"); // 5-dic 22:30 en Lima
+let v = svc.contextVarsFrom({ companyId: "c1", timezone: "America/Lima", channel: "whatsapp", messageId: "m1", phone: "51 999-888-777", waIsLid: false, now });
+t("fechaHoy", v.fechaHoy, "2026-12-05"); t("hora", v.horaActual, "22:30"); t("zona", v.zonaHoraria, "America/Lima");
+t("e164", v.telefonoE164, "+51999888777"); t("valido", v.telefonoValido, "true"); t("msg", v.mensajeId, "m1"); t("neg", v.negocioId, "c1"); t("canal", v.canal, "whatsapp");
+v = svc.contextVarsFrom({ phone: "51999888777", waIsLid: true, now }); t("lid", [v.telefonoE164, v.telefonoValido], ["", "false"]);
+v = svc.contextVarsFrom({ phone: "12345678901234", now }); t("14 digitos", v.telefonoValido, "false");
+v = svc.contextVarsFrom({ phone: "web-abc", now }); t("web", v.telefonoValido, "false");
+v = svc.contextVarsFrom({ timezone: "Zona/Mala", now }); t("zona mala no rompe", v.fechaHoy, "2026-12-06");
+v = svc.contextVarsFrom({ timezone: "America/Mexico_City", now }); t("mexico", [v.fechaHoy, v.horaActual], ["2026-12-05", "21:30"]);
+const b = svc.baseVars({ customer: { id: "cu" }, conversationId: "co" }); t("alias", [b.clienteId, b.cliente_id, b.conversacionId, b.conversacion_id], ["cu", "cu", "co", "co"]);
+t("auto apagada", svc.autoIdempotencyFor({ name: "Crear reserva" }, { mensajeId: "m1" }), null);
+t("auto semilla", svc.autoIdempotencyFor({ name: "Crear Reserva!", idempotencyAuto: true }, { mensajeId: "m1" }), { header: "Idempotency-Key", seed: "m1:crear_reserva" });
+t("auto cabecera", svc.autoIdempotencyFor({ name: "x", idempotencyAuto: true, idempotencyHeader: " X-Idem " }, { mensajeId: "m1" }).header, "X-Idem");
+const s2 = svc.autoIdempotencyFor({ name: "x", idempotencyAuto: true }, {}).seed; t("sin mensaje usa id al azar", /^[0-9a-f-]{36}:x$/.test(s2), true);
+const k1 = run.autoIdempotencyValue("m1:crear_reserva", "POST", "https://a/r", '{"c":1}');
+t("reintento igual", k1, run.autoIdempotencyValue("m1:crear_reserva", "POST", "https://a/r", '{"c":1}'));
+t("otros datos distinta", k1 !== run.autoIdempotencyValue("m1:crear_reserva", "POST", "https://a/r", '{"c":2}'), true);
+t("otro mensaje distinta", k1 !== run.autoIdempotencyValue("m2:crear_reserva", "POST", "https://a/r", '{"c":1}'), true);
+t("formato", /^m1:crear_reserva:[0-9a-f]{12}$/.test(k1), true);
+console.log(`${ok} OK, ${bad} fallas`); process.exit(bad ? 1 : 0);
