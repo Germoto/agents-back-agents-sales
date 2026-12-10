@@ -41,7 +41,7 @@ import { readReceiptImage } from "./receipt-vision";
 import { describeSticker } from "./sticker-vision";
 import { fulfillPendingDeliveryEmail } from "./email-delivery";
 import { NO_RETRY_SOURCES } from "./delivery-policy";
-import { runAgentTurn, isInternalNote, stripAnswerLabel, disownsPreviousMessage, stripDisownSentences, recordTurnLog } from "./agent-runtime";
+import { runAgentTurn, isInternalNote, stripAnswerLabel, looksLikeQuestion, disownsPreviousMessage, stripDisownSentences, recordTurnLog } from "./agent-runtime";
 import { deliver, flushOutbox, gapMsFor, sleep } from "./delivery";
 import { alertAiProviderFailure, notifyAiProviderRecovered } from "./ai-alerts";
 import { notifyHumanChatMessage } from "./human-chat-alert";
@@ -989,7 +989,11 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
     finalText = "";
   }
   if (shouldDropFinalTextAfterPayment(ctx, finalText, trailingUserText(history))) {
-    console.log(`[agent] texto final descartado tras enviar_metodos_pago (redundante) convo=${ctx.conversationId}`);
+    // Con el texto y lo que escribió el cliente, para medir si alguna vez se pierde una respuesta útil.
+    const asked = trailingUserText(history);
+    console.log(
+      `[agent] texto final descartado tras enviar_metodos_pago (redundante) convo=${ctx.conversationId} pregunta=${looksLikeQuestion(asked) ? "si" : "no"} cliente=${JSON.stringify(asked.slice(0, 160))} texto=${JSON.stringify(finalText.slice(0, 240))}`,
+    );
     finalText = "";
   }
 
