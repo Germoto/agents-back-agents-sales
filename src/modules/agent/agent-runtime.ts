@@ -400,6 +400,21 @@ function toolNameRetryNote(names: string[]): string {
   );
 }
 
+const EMPTY_REPLY_RETRY =
+  "[Sistema: no escribiste ninguna respuesta para el cliente. Si su último mensaje necesita respuesta, escríbela ahora en un mensaje corto. " +
+  `Si solo agradeció, confirmó o se despidió y no hay nada que agregar, contesta exactamente ${NO_REPLY_TOKEN} (sin nada más).]`;
+
+/**
+ * Qué hacer con el texto final cuando ya pasó todas las guardias. Con texto, se envía.
+ * Vacío y con algo ya enviado en el turno (o un comprobante en trámite): silencio. Vacío
+ * sin nada enviado: un reintento y, si vuelve a quedar vacío, el genérico de siempre. Puro.
+ */
+export function emptyReplyAction(input: { final: string; retried: boolean; suppressed: boolean }): "send" | "silence" | "retry" | "fallback" {
+  if (input.final) return "send";
+  if (input.suppressed) return "silence";
+  return input.retried ? "fallback" : "retry";
+}
+
 const INTERNAL_NOTE_RETRY =
   `[Sistema: Tu respuesta anterior era un comentario interno y NO se envió al cliente. Escribe SOLO el mensaje que verá el cliente (natural, sin corchetes ni comentarios sobre la conversación), o exactamente ${NO_REPLY_TOKEN} si no corresponde decir nada.`;
 
@@ -1384,10 +1399,22 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
       console.log(`[agent] turno en silencio por decisión del modelo convo=${ctx.conversationId}`);
       return "";
     }
-    if (!final && !suppressFallback(ctx, history)) {
-      console.warn(`[agent] respuesta vacía del modelo: sale el genérico convo=${ctx.conversationId} iter=${i} tools=${(ctx.toolsCalled ?? []).join(",") || "ninguna"}`);
+    // Respuesta vacía: antes de mandar el genérico de error se le pide al modelo, una sola
+    // vez, que conteste o que elija el silencio (pasó en prod: el cliente decía «Ok» o
+    // «Gracias» y recibía «tuve un problema para procesar tu mensaje»).
+    const emptyAction = emptyReplyAction({ final, retried: emptyRetried, suppressed: suppressFallback(ctx, history) });
+    if (emptyAction === "retry") {
+      emptyRetried = true;
+      (ctx.guardEvents ??= []).push("respuesta vacía: se le pidió al modelo responder o elegir el silencio");
+      console.warn(`[agent] respuesta vacía del modelo (reintento) convo=${ctx.conversationId} iter=${i} corte=${res.finishReason ?? "-"} tools=${(ctx.toolsCalled ?? []).join(",") || "ninguna"}`);
+      messages.push({ role: "user", content: EMPTY_REPLY_RETRY });
+      continue;
     }
-    return final || (suppressFallback(ctx, history) ? "" : FALLBACK_TEXT);
+    if (emptyAction === "fallback") {
+      console.warn(`[agent] respuesta vacía del modelo: sale el genérico convo=${ctx.conversationId} iter=${i} corte=${res.finishReason ?? "-"} tools=${(ctx.toolsCalled ?? []).join(",") || "ninguna"}`);
+      return FALLBACK_TEXT;
+    }
+    return final;
   }
 
   // Si agotó iteraciones, fuerza un cierre en texto sin herramientas
