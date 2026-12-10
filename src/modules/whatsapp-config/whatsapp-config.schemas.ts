@@ -31,6 +31,8 @@ export const testWhatsappConnectionSchema = z.object({
 export const paginationSchema = z.object({
   page: z.coerce.number().int().min(1).optional(),
   limit: z.coerce.number().int().min(1).max(200).optional(),
+  // Línea adicional de WhatsApp (pestaña Mensajes). Vacío = línea principal.
+  lineId: z.string().uuid().optional(),
 });
 
 export const linkSchema = z.object({

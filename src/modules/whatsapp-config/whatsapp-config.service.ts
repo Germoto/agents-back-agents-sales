@@ -1,4 +1,5 @@
 import { prisma } from "../../lib/prisma";
+import { getLine, listLines, samePhone } from "../whatsapp-lines/lines.core";
 import { AppError } from "../../lib/app-error";
 import { smsTools, type SmsToolsCredentials } from "../../lib/smstools-client";
 import { metaWa } from "../../lib/meta-wa-client";
@@ -471,19 +472,19 @@ export async function getWhatsappLinkInfo(companyId: string, token: string) {
   return smsTools.getLinkInfo(creds, token);
 }
 
-export async function listWhatsappPending(companyId: string, page = 1, limit = 20) {
+export async function listWhatsappPending(companyId: string, page = 1, limit = 20, lineId: string | null = null) {
   const creds = await getCredentials(companyId);
-  return fetchAndPaginate(companyId, (p, l) => smsTools.getPending(creds, p, l), page, limit);
+  return fetchAndPaginate(companyId, (p, l) => smsTools.getPending(creds, p, l), page, limit, lineId);
 }
 
-export async function listWhatsappSent(companyId: string, page = 1, limit = 20) {
+export async function listWhatsappSent(companyId: string, page = 1, limit = 20, lineId: string | null = null) {
   const creds = await getCredentials(companyId);
-  return fetchAndPaginate(companyId, (p, l) => smsTools.getSent(creds, p, l), page, limit);
+  return fetchAndPaginate(companyId, (p, l) => smsTools.getSent(creds, p, l), page, limit, lineId);
 }
 
-export async function listWhatsappReceived(companyId: string, page = 1, limit = 20) {
+export async function listWhatsappReceived(companyId: string, page = 1, limit = 20, lineId: string | null = null) {
   const creds = await getCredentials(companyId);
-  return fetchAndPaginate(companyId, (p, l) => smsTools.getReceived(creds, p, l), page, limit);
+  return fetchAndPaginate(companyId, (p, l) => smsTools.getReceived(creds, p, l), page, limit, lineId);
 }
 
 /**
@@ -499,9 +500,19 @@ async function fetchAndPaginate<T extends { account?: string | null }>(
   fetcher: (page: number, limit: number) => Promise<T[]>,
   targetPage: number,
   pageSize: number,
+  lineId: string | null = null,
 ): Promise<{ items: T[]; hasMore: boolean }> {
-  const phone = await getLinkedPhone(companyId);
-  if (!phone) return { items: [], hasMore: false };
+  // Línea adicional: se filtra por el número de esa línea; si no, por la cuenta principal.
+  let isMine: (m: T) => boolean;
+  if (lineId) {
+    const line = await getLine(companyId, lineId);
+    if (!line?.phone) return { items: [], hasMore: false };
+    isMine = (m) => samePhone(m.account, line.phone);
+  } else {
+    const phone = await getLinkedPhone(companyId);
+    if (!phone) return { items: [], hasMore: false };
+    isMine = (m) => m.account === phone;
+  }
 
   const BATCH = 100;
   const needed = targetPage * pageSize; // cuántos ítems filtrados necesitamos ver
@@ -512,7 +523,7 @@ async function fetchAndPaginate<T extends { account?: string | null }>(
   while (filtered.length < needed + pageSize) {
     const batch = await fetcher(apiPage, BATCH);
     if (!batch?.length) break;
-    filtered.push(...batch.filter((m) => m.account === phone));
+    filtered.push(...batch.filter(isMine));
     if (batch.length < BATCH) break; // último lote
     apiPage++;
   }
@@ -589,6 +600,14 @@ export async function setCallRejection(companyId: string, rechazar: boolean): Pr
   const res = await smsTools.callReject({ apiUrl: config.apiUrl, secret: config.secret }, config.account!, rechazar);
   if (res.reject !== rechazar) throw new AppError("SMS TOOLS no aplicó el cambio. Inténtalo de nuevo en un momento.", 502);
   await prisma.whatsappConfig.update({ where: { companyId }, data: { rejectCalls: rechazar } });
+  // El ajuste vale para todos los números del negocio: se aplica también a cada línea
+  // adicional vinculada. Si una falla, se reintenta sola al re-vincularla.
+  for (const line of await listLines(companyId)) {
+    if (!line.account || line.archivedAt) continue;
+    await smsTools.callReject({ apiUrl: config.apiUrl, secret: config.secret }, line.account, rechazar).catch((err) =>
+      console.warn(`[whatsapp] llamadas: no se aplicó en la línea ${line.id}:`, err instanceof Error ? err.message : err),
+    );
+  }
   return { rechazar, rechazarReal: res.reject, disponible: true, motivo: null };
 }
 

@@ -110,21 +110,21 @@ export async function getWhatsappLinkInfoController(req: Request, res: Response)
 export async function listWhatsappPendingController(req: Request, res: Response) {
   const page = Number(req.query.page ?? 1);
   const limit = Number(req.query.limit ?? 20);
-  const result = await listWhatsappPending(req.user!.companyId, page, limit);
+  const result = await listWhatsappPending(req.user!.companyId, page, limit, typeof req.query.lineId === "string" && req.query.lineId ? req.query.lineId : null);
   return res.json(result);
 }
 
 export async function listWhatsappSentController(req: Request, res: Response) {
   const page = Number(req.query.page ?? 1);
   const limit = Number(req.query.limit ?? 20);
-  const result = await listWhatsappSent(req.user!.companyId, page, limit);
+  const result = await listWhatsappSent(req.user!.companyId, page, limit, typeof req.query.lineId === "string" && req.query.lineId ? req.query.lineId : null);
   return res.json(result);
 }
 
 export async function listWhatsappReceivedController(req: Request, res: Response) {
   const page = Number(req.query.page ?? 1);
   const limit = Number(req.query.limit ?? 20);
-  const result = await listWhatsappReceived(req.user!.companyId, page, limit);
+  const result = await listWhatsappReceived(req.user!.companyId, page, limit, typeof req.query.lineId === "string" && req.query.lineId ? req.query.lineId : null);
   return res.json(result);
 }
 
