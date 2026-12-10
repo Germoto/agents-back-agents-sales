@@ -546,6 +546,7 @@ export async function handleInbound(inbound: InboundMessage): Promise<void> {
       companyId,
       customerId: convo.customerId,
       conversationId: convo.conversationId,
+      lineId: line?.id ?? null,
       adSourceId: inbound.adSourceId,
       adTitle: inbound.adTitle,
       ctwaClid: inbound.ctwaClid,

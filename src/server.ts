@@ -12,6 +12,7 @@ import { ensureSalesAgentBootTouchups } from "./modules/admin-console/sales-agen
 import { startDriveIndexWorker } from "./modules/drive/drive-index.worker";
 import { startCourierSyncWorker } from "./modules/shipping/courier-sync.worker";
 import { startWhatsappProvisionWorker } from "./modules/whatsapp-config/whatsapp-provision.worker";
+import { startLinesHealthWorker } from "./modules/whatsapp-lines/lines.health";
 import { startWhatsappGroupsWorker } from "./modules/whatsapp-groups/whatsapp-groups.worker";
 import { startExternalOrdersWorker } from "./modules/orders/external-orders.worker";
 import { startOutgoingWebhooksWorker } from "./modules/outgoing-webhooks/outgoing-webhooks.worker";
@@ -37,6 +38,8 @@ httpServer.listen(env.PORT, () => {
   startCourierSyncWorker();
   // Alta automática: completa el canal SMS Tools de las cuentas que nacieron con el proveedor caído.
   startWhatsappProvisionWorker();
+  // Líneas adicionales de WhatsApp: vigila su conexión y avisa al dueño si una cae.
+  startLinesHealthWorker();
   // Grupos de WhatsApp: despacha la cola de altas a grupos a ritmo de lote.
   startWhatsappGroupsWorker();
   startExternalOrdersWorker();

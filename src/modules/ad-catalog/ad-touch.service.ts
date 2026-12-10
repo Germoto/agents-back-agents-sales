@@ -18,6 +18,8 @@ export interface AdTouchInput {
   companyId: string;
   customerId: string;
   conversationId?: string | null;
+  /** Línea adicional de WhatsApp por la que entró el clic. Sin valor = línea principal. */
+  lineId?: string | null;
   adSourceId: string;
   adTitle?: string | null;
   ctwaClid?: string | null;
@@ -72,6 +74,7 @@ export async function recordAdTouch(input: AdTouchInput): Promise<AdTouchResult>
           companyId: input.companyId,
           customerId: input.customerId,
           conversationId: input.conversationId ?? null,
+          ...(input.lineId ? { lineId: input.lineId } : {}),
           adSourceId: input.adSourceId,
           adTitle,
           ctwaClid,
