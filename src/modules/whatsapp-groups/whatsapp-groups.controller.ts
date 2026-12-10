@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import { companyHasLines } from "../whatsapp-lines/lines.core";
 import {
   cancelPending,
   enqueueGroupAdd,
@@ -9,6 +10,7 @@ import {
   saveInviteLink,
   loadGroupPause,
   resumeAccount,
+  requireLane,
   DEFAULT_GROUP_PACING,
   GROUP_PACING_LIMITS,
   listAvailableGroups,
@@ -36,7 +38,7 @@ export async function listGroupsController(req: Request, res: Response) {
 }
 
 export async function listAvailableGroupsController(req: Request, res: Response) {
-  return res.json(await listAvailableGroups(req.user!.companyId));
+  return res.json(await listAvailableGroups(req.user!.companyId, laneId(req)));
 }
 
 export async function saveGroupController(req: Request, res: Response) {
@@ -82,13 +84,18 @@ export async function addToGroupController(req: Request, res: Response) {
   return res.json(result);
 }
 
-async function pacingPayload(companyId: string, pacing?: Awaited<ReturnType<typeof loadGroupPacing>>) {
+/** Línea adicional pedida en `?lineId=` (vacío = principal). */
+const laneId = (req: Request): string | null => (typeof req.query.lineId === "string" && req.query.lineId ? req.query.lineId : null);
+
+async function pacingPayload(companyId: string, lineId: string | null, pacing?: Awaited<ReturnType<typeof loadGroupPacing>>) {
+  const hasLines = await companyHasLines(companyId);
   const [current, usage, pause] = await Promise.all([
-    pacing ?? loadGroupPacing(companyId),
-    groupAddUsage(companyId),
-    loadGroupPause(companyId),
+    pacing ?? loadGroupPacing(companyId, lineId),
+    groupAddUsage(companyId, new Date(), hasLines ? { lineId } : undefined),
+    loadGroupPause(companyId, lineId),
   ]);
   return {
+    lineId,
     pacing: current,
     defaults: DEFAULT_GROUP_PACING,
     limits: GROUP_PACING_LIMITS,
@@ -98,18 +105,21 @@ async function pacingPayload(companyId: string, pacing?: Awaited<ReturnType<type
 }
 
 export async function getPacingController(req: Request, res: Response) {
-  return res.json(await pacingPayload(req.user!.companyId));
+  const companyId = req.user!.companyId;
+  return res.json(await pacingPayload(companyId, await requireLane(companyId, laneId(req))));
 }
 
 export async function savePacingController(req: Request, res: Response) {
   const companyId = req.user!.companyId;
-  return res.json(await pacingPayload(companyId, await saveGroupPacing(companyId, req.body)));
+  const lineId = await requireLane(companyId, laneId(req));
+  return res.json(await pacingPayload(companyId, lineId, await saveGroupPacing(companyId, req.body, lineId)));
 }
 
 export async function resumeAccountController(req: Request, res: Response) {
   const companyId = req.user!.companyId;
-  await resumeAccount(companyId);
-  return res.json(await pacingPayload(companyId));
+  const lineId = await requireLane(companyId, laneId(req));
+  await resumeAccount(companyId, lineId);
+  return res.json(await pacingPayload(companyId, lineId));
 }
 
 export async function saveInviteLinkController(req: Request, res: Response) {

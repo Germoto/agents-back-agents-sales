@@ -26,7 +26,8 @@ import { SOCKET_EVENTS, socketService } from "../../lib/socket";
 import { notifyOwner, recordMessage, sendHumanReply } from "../agent/conversation.service";
 import { GROUP_INVITE_SOURCE, inviteGroupOf } from "../agent/invite-delivery";
 import { applySpintax } from "../agent/reminder-templates";
-import { waChannelWhere } from "../../lib/wa-channel";
+import { WA_CHANNEL, lineChannel, waChannelWhere } from "../../lib/wa-channel";
+import { companyHasLines, getLine, lineCanSend, listLines } from "../whatsapp-lines/lines.core";
 import {
   BLOCK_PAUSE_MS,
   DEFAULT_GROUP_PACING,
@@ -47,7 +48,6 @@ import {
   type GroupPause,
   type GroupPauseKind,
 } from "./group-pacing";
-import { companyHasLines } from "../whatsapp-lines/lines.core";
 
 const TRANSIENT_RETRY_MS = 5 * 60_000;
 const STALE_CLAIM_MS = 10 * 60_000;
@@ -56,27 +56,50 @@ const STALE_CLAIM_MS = 10 * 60_000;
 const SETTLED: WhatsappGroupMemberStatus[] = ["AGREGADO", "INVITADO", "YA_ESTABA"];
 const IN_QUEUE: WhatsappGroupMemberStatus[] = ["PENDIENTE", "PROCESANDO"];
 
-/** Candado en memoria por negocio: una sola alta a la vez, sea del grupo que sea. */
+/** Candado en memoria por negocio (y por línea adicional): una sola alta a la vez por número. */
 const processing = new Set<string>();
 
 type Creds = { apiUrl: string; secret: string; account: string };
 
 /** Credenciales del gateway si el canal del negocio es SMS Tools y está completo. */
-export async function loadGroupCreds(companyId: string): Promise<Creds | null> {
+export async function loadGroupCreds(companyId: string, lineId?: string | null): Promise<Creds | null> {
   const wa = await prisma.whatsappConfig.findUnique({
     where: { companyId },
     select: { provider: true, apiUrl: true, secret: true, account: true, provisionPending: true },
   });
   if (!wa || wa.provider !== "SMSTOOLS" || wa.provisionPending || !wa.apiUrl || !wa.secret || !wa.account) return null;
+  if (lineId) {
+    // Grupo de una línea adicional: se opera con la cuenta de ESA línea, nunca con otra.
+    const line = await getLine(companyId, lineId);
+    return lineCanSend(line) ? { apiUrl: wa.apiUrl, secret: wa.secret, account: line!.account! } : null;
+  }
   return { apiUrl: wa.apiUrl, secret: wa.secret, account: wa.account };
 }
 
-export async function requireGroupCreds(companyId: string): Promise<Creds> {
-  const creds = await loadGroupCreds(companyId);
+export async function requireGroupCreds(companyId: string, lineId?: string | null): Promise<Creds> {
+  const creds = await loadGroupCreds(companyId, lineId);
   if (!creds) {
-    throw new AppError("Los grupos de WhatsApp solo funcionan con el canal SMS Tools conectado.", 400);
+    throw new AppError(
+      lineId && (await loadGroupCreds(companyId))
+        ? "La línea de este grupo no está vinculada o está apagada. Revísala en Canales → WhatsApp → Líneas."
+        : "Los grupos de WhatsApp solo funcionan con el canal SMS Tools conectado.",
+      400,
+    );
   }
   return creds;
+}
+
+/** Valida que la línea sea de este negocio. null/undefined = línea principal. */
+export async function requireLane(companyId: string, lineId: string | null | undefined): Promise<string | null> {
+  if (!lineId) return null;
+  const line = await getLine(companyId, lineId);
+  if (!line || line.archivedAt) throw new AppError("Línea no encontrada", 404);
+  return line.id;
+}
+
+/** Con líneas adicionales, cada número cuenta sus altas aparte; sin ellas no se filtra nada. */
+async function laneOf(companyId: string, lineId: string | null): Promise<{ lineId: string | null } | undefined> {
+  return (await companyHasLines(companyId)) ? { lineId } : undefined;
 }
 
 export async function groupsSupported(companyId: string): Promise<boolean> {
@@ -100,9 +123,12 @@ function rawPacingObj(raw: unknown): Record<string, unknown> {
 }
 
 /** Ritmo, pausa de la cuenta y zona horaria del negocio en una sola lectura. */
-async function loadQueueSettings(companyId: string, now = new Date()) {
+async function loadQueueSettings(companyId: string, now = new Date(), lineId: string | null = null) {
   const [wa, company] = await Promise.all([
-    prisma.whatsappConfig.findUnique({ where: { companyId }, select: { groupAddPacing: true } }),
+    // Una línea adicional guarda su propio ritmo y su propia pausa.
+    lineId
+      ? prisma.whatsappLine.findFirst({ where: { id: lineId, companyId }, select: { groupAddPacing: true } })
+      : prisma.whatsappConfig.findUnique({ where: { companyId }, select: { groupAddPacing: true } }),
     prisma.company.findUnique({ where: { id: companyId }, select: { timezone: true } }),
   ]);
   return {
@@ -113,21 +139,28 @@ async function loadQueueSettings(companyId: string, now = new Date()) {
   };
 }
 
-export async function loadGroupPacing(companyId: string): Promise<GroupPacing> {
-  return (await loadQueueSettings(companyId)).pacing;
+/** Guarda el ritmo (y la pausa) de la línea principal o de una adicional. */
+async function storePacing(companyId: string, lineId: string | null, value: Prisma.InputJsonValue): Promise<void> {
+  if (lineId) await prisma.whatsappLine.updateMany({ where: { id: lineId, companyId }, data: { groupAddPacing: value } });
+  else await prisma.whatsappConfig.update({ where: { companyId }, data: { groupAddPacing: value } });
+}
+
+export async function loadGroupPacing(companyId: string, lineId: string | null = null): Promise<GroupPacing> {
+  return (await loadQueueSettings(companyId, new Date(), lineId)).pacing;
 }
 
 /** Pausa vigente de las altas del negocio (bloqueo de 24 h o cuenta desconectada). */
-export async function loadGroupPause(companyId: string): Promise<GroupPause | null> {
-  return (await loadQueueSettings(companyId)).pause;
+export async function loadGroupPause(companyId: string, lineId: string | null = null): Promise<GroupPause | null> {
+  return (await loadQueueSettings(companyId, new Date(), lineId)).pause;
 }
 
 export async function saveGroupPacing(
   companyId: string,
   patch: { gapMinutes?: number; perDay?: number; hours?: Partial<GroupHours> },
+  lineId: string | null = null,
 ): Promise<GroupPacing> {
   await requireGroupCreds(companyId);
-  const { raw, pacing } = await loadQueueSettings(companyId);
+  const { raw, pacing } = await loadQueueSettings(companyId, new Date(), lineId);
   const next = normalizePacing({ ...pacing, ...patch, hours: { ...pacing.hours, ...(patch.hours ?? {}) } });
   // La pausa de la cuenta vive en el mismo JSON: guardar el ritmo no la borra.
   const keep = rawPacingObj(raw);
@@ -135,7 +168,7 @@ export async function saveGroupPacing(
     ...next,
     ...(typeof keep.pausedUntil === "string" ? { pausedUntil: keep.pausedUntil, pauseKind: keep.pauseKind, pauseReason: keep.pauseReason } : {}),
   };
-  await prisma.whatsappConfig.update({ where: { companyId }, data: { groupAddPacing: stored as Prisma.InputJsonValue } });
+  await storePacing(companyId, lineId, stored as Prisma.InputJsonValue);
   return next;
 }
 
@@ -144,43 +177,45 @@ export async function saveGroupPacing(
  * bloqueo de WhatsApp: se espera 24 h. La cola sigue aceptando pedidos y al terminar
  * retoma con el mismo espaciado. Avisa al dueño una sola vez por pausa.
  */
-async function pauseAccount(companyId: string, kind: GroupPauseKind, reason: string): Promise<void> {
+async function pauseAccount(companyId: string, kind: GroupPauseKind, reason: string, lineId: string | null = null): Promise<void> {
   const now = new Date();
-  const { raw, pacing } = await loadQueueSettings(companyId, now);
+  const { raw, pacing } = await loadQueueSettings(companyId, now, lineId);
   const prev = rawPacingObj(raw);
   // Reaviso solo si es una pausa nueva (la de «desconectado» se renueva cada 30 min en silencio).
   const prevUntil = typeof prev.pausedUntil === "string" ? new Date(prev.pausedUntil).getTime() : 0;
   const renewing = prev.pauseKind === kind && now.getTime() - prevUntil < 2 * DISCONNECTED_RECHECK_MS;
   const until = new Date(now.getTime() + (kind === "desconectado" ? DISCONNECTED_RECHECK_MS : BLOCK_PAUSE_MS));
-  await prisma.whatsappConfig.update({
-    where: { companyId },
-    data: { groupAddPacing: { ...pacing, pausedUntil: until.toISOString(), pauseKind: kind, pauseReason: reason } as Prisma.InputJsonValue },
-  });
+  await storePacing(companyId, lineId, { ...pacing, pausedUntil: until.toISOString(), pauseKind: kind, pauseReason: reason } as Prisma.InputJsonValue);
   socketService.emitToCompany(companyId, SOCKET_EVENTS.GROUP_UPDATED, { members: true });
   if (renewing) return;
+  // En una línea adicional el aviso dice cuál: las demás siguen con sus altas.
+  const lineLabel = lineId ? (await getLine(companyId, lineId))?.label ?? null : null;
+  const where = lineLabel ? ` (línea «${lineLabel}»)` : "";
   void notifyOwner(
     companyId,
     kind === "desconectado"
-      ? `⚠️ *Altas a grupos en espera*\nTu WhatsApp está desconectado. Vuelve a conectarlo en Canales → WhatsApp: las altas pendientes se retoman solas, espaciadas.`
-      : `⚠️ *Altas a grupos en pausa por 24 horas*\nWhatsApp rechazó un alta. ${reason}\nPara cuidar tu número no se agrega a nadie hasta mañana. Los pedidos nuevos quedan en cola y saldrán espaciados.`,
+      ? `⚠️ *Altas a grupos en espera${where}*\n${lineLabel ? "Esa línea de WhatsApp está desconectada" : "Tu WhatsApp está desconectado"}. Vuelve a conectarlo en Canales → WhatsApp: las altas pendientes se retoman solas, espaciadas.`
+      : `⚠️ *Altas a grupos en pausa por 24 horas${where}*\nWhatsApp rechazó un alta. ${reason}\nPara cuidar ${lineLabel ? "ese" : "tu"} número no se agrega a nadie hasta mañana. Los pedidos nuevos quedan en cola y saldrán espaciados.`,
   ).catch(() => undefined);
 }
 
 /** «Reanudar ahora»: quita la pausa de la cuenta. El hueco entre altas se sigue respetando. */
-export async function resumeAccount(companyId: string): Promise<{ pacing: GroupPacing; pause: null }> {
+export async function resumeAccount(companyId: string, lineId: string | null = null): Promise<{ pacing: GroupPacing; pause: null }> {
   await requireGroupCreds(companyId);
-  const { pacing } = await loadQueueSettings(companyId);
-  await prisma.whatsappConfig.update({ where: { companyId }, data: { groupAddPacing: pacing as Prisma.InputJsonValue } });
+  const { pacing } = await loadQueueSettings(companyId, new Date(), lineId);
+  await storePacing(companyId, lineId, pacing as Prisma.InputJsonValue);
   return { pacing, pause: null };
 }
 
 /** Altas enviadas al gateway por el negocio en la última hora y en las últimas 24 h. */
-export async function groupAddUsage(companyId: string, now = new Date()) {
+export async function groupAddUsage(companyId: string, now = new Date(), lane?: { lineId: string | null }) {
+  // `lane` solo llega en negocios con líneas adicionales: cuenta las altas de ese número.
+  const ofLane = lane ? { group: { lineId: lane.lineId } } : {};
   const [lastHour, lastDay, last] = await Promise.all([
-    prisma.whatsappGroupMember.count({ where: { companyId, claimedAt: { gt: new Date(now.getTime() - 60 * 60_000) } } }),
-    prisma.whatsappGroupMember.count({ where: { companyId, claimedAt: { gt: new Date(now.getTime() - 24 * 60 * 60_000) } } }),
+    prisma.whatsappGroupMember.count({ where: { companyId, ...ofLane, claimedAt: { gt: new Date(now.getTime() - 60 * 60_000) } } }),
+    prisma.whatsappGroupMember.count({ where: { companyId, ...ofLane, claimedAt: { gt: new Date(now.getTime() - 24 * 60 * 60_000) } } }),
     prisma.whatsappGroupMember.findFirst({
-      where: { companyId, claimedAt: { not: null } },
+      where: { companyId, ...ofLane, claimedAt: { not: null } },
       orderBy: { claimedAt: "desc" },
       select: { claimedAt: true },
     }),
@@ -207,12 +242,14 @@ function addCount(c: Counters, status: WhatsappGroupMemberStatus, n: number) {
 }
 
 export async function listSavedGroups(companyId: string) {
+  // Con líneas adicionales, lo de arriba (ritmo, uso, pausa, cola) es de la línea principal.
+  const mainLane = await laneOf(companyId, null);
   const [supported, groups, counts, settings, usage] = await Promise.all([
     groupsSupported(companyId),
     prisma.whatsappGroup.findMany({ where: { companyId }, orderBy: { createdAt: "asc" } }),
     prisma.whatsappGroupMember.groupBy({ by: ["groupId", "status"], where: { companyId }, _count: { _all: true } }),
     loadQueueSettings(companyId),
-    groupAddUsage(companyId),
+    groupAddUsage(companyId, new Date(), mainLane),
   ]);
   const pacing = settings.pacing;
   const byGroup = new Map<string, Counters>();
@@ -240,9 +277,31 @@ export async function listSavedGroups(companyId: string) {
         ),
       ),
   );
-  const totalPending = [...byGroup.values()].reduce((sum, c) => sum + c.pendientes, 0);
+  const pendingOf = (lineId: string | null | undefined) =>
+    groups.filter((g) => lineId === undefined || (g.lineId ?? null) === lineId).reduce((sum, g) => sum + (byGroup.get(g.id)?.pendientes ?? 0), 0);
+  const totalPending = pendingOf(mainLane ? null : undefined);
+  // Ritmo, uso y pausa de cada línea adicional (cada número cuida su propio límite).
+  const lanes = mainLane
+    ? await Promise.all(
+        (await listLines(companyId))
+          .filter((l) => !l.archivedAt)
+          .map(async (l) => {
+            const [s, u] = await Promise.all([loadQueueSettings(companyId, new Date(), l.id), groupAddUsage(companyId, new Date(), { lineId: l.id })]);
+            const pending = pendingOf(l.id);
+            return {
+              lineId: l.id,
+              label: l.label,
+              pacing: s.pacing,
+              usage: { lastHour: u.lastHour, lastDay: u.lastDay, lastAt: u.lastAt },
+              pause: s.pause ? { until: s.pause.until, kind: s.pause.kind, reason: s.pause.reason } : null,
+              queue: { pending, etaMinutes: estimateMinutes(pending, s.pacing) },
+            };
+          }),
+      )
+    : null;
   return {
     supported,
+    lanes,
     pacing,
     usage: { lastHour: usage.lastHour, lastDay: usage.lastDay, lastAt: usage.lastAt },
     // Pausa de la cuenta (bloqueo de 24 h o WhatsApp desconectado): la cola acepta pero no envía.
@@ -254,6 +313,7 @@ export async function listSavedGroups(companyId: string) {
         id: g.id,
         gid: g.gid,
         name: g.name,
+        lineId: g.lineId,
         pausedReason: g.pausedReason,
         pausedAt: g.pausedAt,
         nextBatchAt: g.nextBatchAt,
@@ -275,8 +335,8 @@ export async function listSavedGroups(companyId: string) {
 }
 
 /** Grupos de la cuenta en vivo, marcando cuáles ya están guardados. */
-export async function listAvailableGroups(companyId: string) {
-  const creds = await requireGroupCreds(companyId);
+export async function listAvailableGroups(companyId: string, lineId: string | null = null) {
+  const creds = await requireGroupCreds(companyId, await requireLane(companyId, lineId));
   const [live, saved] = await Promise.all([
     smsTools.getGroups(creds, creds.account),
     prisma.whatsappGroup.findMany({ where: { companyId }, select: { id: true, gid: true } }),
@@ -285,11 +345,14 @@ export async function listAvailableGroups(companyId: string) {
   return live.map((g) => ({ gid: g.gid, name: g.name, savedId: savedByGid.get(g.gid) ?? null }));
 }
 
-export async function saveGroup(companyId: string, data: { gid: string; name: string }) {
-  await requireGroupCreds(companyId);
+export async function saveGroup(companyId: string, data: { gid: string; name: string; lineId?: string | null }) {
+  // El grupo queda atado a la línea desde la que se guardó (vacío = principal). Un grupo
+  // ya guardado conserva su línea.
+  const lineId = await requireLane(companyId, data.lineId);
+  await requireGroupCreds(companyId, lineId);
   return prisma.whatsappGroup.upsert({
     where: { companyId_gid: { companyId, gid: data.gid } },
-    create: { companyId, gid: data.gid, name: data.name },
+    create: { companyId, gid: data.gid, name: data.name, lineId },
     update: { name: data.name },
   });
 }
@@ -298,7 +361,7 @@ export async function removeGroup(companyId: string, groupId: string) {
   const group = await requireGroup(companyId, groupId);
   if (group.chatEnabled) {
     // Deja de vigilar el grupo en el gateway; si falla, se quita igual.
-    const creds = await loadGroupCreds(companyId);
+    const creds = await loadGroupCreds(companyId, group.lineId);
     if (creds) await smsTools.watchGroup(creds, creds.account, group.gid, false).catch(() => undefined);
   }
   await prisma.whatsappGroup.delete({ where: { id: groupId } });
@@ -489,7 +552,7 @@ export async function refreshInvited(companyId: string, groupId: string) {
   const group = await requireGroup(companyId, groupId);
   // Primero lo que no depende del gateway: invitaciones por link que no se entregaron.
   const failed = await settleFailedInviteLinks(companyId, groupId).catch(() => 0);
-  const creds = await requireGroupCreds(companyId);
+  const creds = await requireGroupCreds(companyId, group.lineId);
   const info = await smsTools.getGroupInfo(creds, creds.account, group.gid);
   if (!info) throw new AppError("El proveedor no devolvió los datos del grupo.", 502);
   await prisma.whatsappGroup.update({ where: { id: groupId }, data: groupInfoData(info) });
@@ -715,6 +778,19 @@ function pauseReasonFor(status: number, message: string, detail = ""): string {
   return message || "El proveedor de WhatsApp rechazó la operación.";
 }
 
+/**
+ * Chat por el que se le escribe al cliente sobre un grupo. Con líneas adicionales es el
+ * chat de la MISMA línea del grupo; sin ellas, su chat de WhatsApp de siempre.
+ */
+async function chatForGroup(companyId: string, customerId: string, groupLineId: string | null | undefined) {
+  const scoped = groupLineId !== undefined && (await companyHasLines(companyId));
+  return prisma.conversation.findFirst({
+    where: { companyId, customerId, channel: scoped ? (groupLineId ? lineChannel(groupLineId) : WA_CHANNEL) : waChannelWhere() },
+    orderBy: { lastMessageAt: "desc" },
+    select: { id: true },
+  });
+}
+
 async function noteInChat(companyId: string, customerId: string, text: string, silent = false): Promise<void> {
   const conv = await prisma.conversation.findFirst({
     where: { companyId, customerId, channel: waChannelWhere() },
@@ -744,7 +820,7 @@ const INVITE_SOURCE = GROUP_INVITE_SOURCE;
 async function sendInviteMessage(
   companyId: string,
   customerId: string,
-  group: { name: string; inviteMessage: string | null },
+  group: { name: string; inviteMessage: string | null; lineId?: string | null },
 ): Promise<void> {
   const template = (group.inviteMessage ?? "").trim();
   if (!template) return;
@@ -754,11 +830,7 @@ async function sendInviteMessage(
       select: { name: true, optOutAt: true },
     });
     if (!customer || customer.optOutAt) return;
-    const conv = await prisma.conversation.findFirst({
-      where: { companyId, customerId, channel: waChannelWhere() },
-      orderBy: { lastMessageAt: "desc" },
-      select: { id: true },
-    });
+    const conv = await chatForGroup(companyId, customerId, group.lineId);
     if (!conv) return;
     const nombre = (customer.name ?? "").trim().split(/\s+/)[0] ?? "";
     const text = applySpintax(template)
@@ -784,18 +856,14 @@ async function sendInviteMessage(
 async function sendInviteLink(
   companyId: string,
   customerId: string,
-  group: { id: string; name: string; inviteMessage: string | null; inviteLink: string | null },
+  group: { id: string; name: string; inviteMessage: string | null; inviteLink: string | null; lineId?: string | null },
 ): Promise<typeof LINK_SENT | typeof NO_INVITE_LINK | typeof LINK_FAILED> {
   const link = (group.inviteLink ?? "").trim();
   if (!isInviteLink(link)) return NO_INVITE_LINK;
   try {
     const customer = await prisma.customer.findFirst({ where: { id: customerId, companyId }, select: { name: true, optOutAt: true } });
     if (!customer || customer.optOutAt) return LINK_FAILED;
-    const conv = await prisma.conversation.findFirst({
-      where: { companyId, customerId, channel: waChannelWhere() },
-      orderBy: { lastMessageAt: "desc" },
-      select: { id: true },
-    });
+    const conv = await chatForGroup(companyId, customerId, group.lineId);
     if (!conv) return LINK_FAILED;
     const nombre = (customer.name ?? "").trim().split(/\s+/)[0] ?? "";
     const text = buildLinkMessage(applySpintax(group.inviteMessage ?? ""), { nombre, grupo: group.name, link });
@@ -939,6 +1007,7 @@ async function precheckGroup(
   group: { id: string; companyId: string; name: string; gid: string },
   creds: Creds,
   checked: Set<string>,
+  lineId: string | null = null,
 ): Promise<boolean> {
   if (checked.has(group.id)) return true;
   let info: SmsToolsGroupInfo | null;
@@ -950,7 +1019,7 @@ async function precheckGroup(
     const detail = gatewayErrorOf(err);
     if (status === 500) {
       // Señal de bloqueo (o cuenta desconectada): se detiene TODO el negocio, no solo el grupo.
-      await pauseAccount(group.companyId, pauseKindFor(detail), pauseReasonFor(status, message, detail));
+      await pauseAccount(group.companyId, pauseKindFor(detail), pauseReasonFor(status, message, detail), lineId);
     } else if (status !== null && [401, 403, 404].includes(status)) {
       await pauseGroup(group, pauseReasonFor(status, message, detail));
     } else {
@@ -982,10 +1051,16 @@ async function precheckGroup(
  * Envía UN número al gateway: el siguiente pendiente del negocio (contactos sueltos
  * primero, luego el más antiguo). Devuelve true si la llamada salió bien.
  */
-async function dispatchNext(companyId: string, creds: Creds, checked: Set<string>): Promise<boolean> {
+async function dispatchNext(
+  companyId: string,
+  creds: Creds,
+  checked: Set<string>,
+  lineId: string | null = null,
+  lane?: { lineId: string | null },
+): Promise<boolean> {
   for (let guard = 0; guard < 10; guard += 1) {
     const now = new Date();
-    const next = await nextInQueue(companyId, now);
+    const next = await nextInQueue(companyId, now, lane);
     if (!next) return false;
     const group = next.group;
 
@@ -1018,9 +1093,9 @@ async function dispatchNext(companyId: string, creds: Creds, checked: Set<string
       return true;
     }
 
-    if (!(await precheckGroup(group, creds, checked))) {
+    if (!(await precheckGroup(group, creds, checked, lineId))) {
       // Si la consulta previa detuvo la cuenta entera, no se sigue con otro grupo.
-      if (await loadGroupPause(companyId)) return false;
+      if (await loadGroupPause(companyId, lineId)) return false;
       continue;
     }
 
@@ -1045,7 +1120,7 @@ async function dispatchNext(companyId: string, creds: Creds, checked: Set<string
         data: { status: "PENDIENTE", ...(hard || blocked ? {} : { nextAttemptAt: new Date(Date.now() + TRANSIENT_RETRY_MS) }) },
       });
       // 500 = WhatsApp rechazó (bloqueo) o cuenta desconectada: se detienen las altas del negocio.
-      if (blocked) await pauseAccount(companyId, pauseKindFor(detail), pauseReasonFor(500, message, detail));
+      if (blocked) await pauseAccount(companyId, pauseKindFor(detail), pauseReasonFor(500, message, detail), lineId);
       else if (hard) await pauseGroup(group, pauseReasonFor(status!, message, detail));
       // Caída o timeout: reintentar es seguro (quien ya entró responde already_in).
       else await backoffGroup(group.id);
@@ -1112,9 +1187,9 @@ async function dispatchNext(companyId: string, creds: Creds, checked: Set<string
  * Cuánto falta para que el ritmo del negocio permita otra alta: 0 = ya, null = tope
  * de la hora o del día alcanzado (se retoma solo cuando la ventana avanza).
  */
-async function quotaWaitMs(companyId: string): Promise<number | null> {
+async function quotaWaitMs(companyId: string, lineId: string | null = null, lane?: { lineId: string | null }): Promise<number | null> {
   const now = new Date();
-  const [settings, usage] = await Promise.all([loadQueueSettings(companyId, now), groupAddUsage(companyId, now)]);
+  const [settings, usage] = await Promise.all([loadQueueSettings(companyId, now, lineId), groupAddUsage(companyId, now, lane)]);
   return nextAddWaitMs({
     pacing: settings.pacing,
     now,
@@ -1127,7 +1202,7 @@ async function quotaWaitMs(companyId: string): Promise<number | null> {
 
 type QueueRow = Prisma.WhatsappGroupMemberGetPayload<{
   include: {
-    group: { select: { id: true; companyId: true; name: true; gid: true; inviteMessage: true; inviteLink: true } };
+    group: { select: { id: true; companyId: true; name: true; gid: true; inviteMessage: true; inviteLink: true; lineId: true } };
     customer: { select: { waIsLid: true } };
   };
 }>;
@@ -1137,7 +1212,7 @@ type QueueRow = Prisma.WhatsappGroupMemberGetPayload<{
  * cobro), luego presentación, agente y flujos, luego las altas a mano y al final el
  * lote del CRM. Dentro de cada nivel, el más antiguo.
  */
-async function nextInQueue(companyId: string, now: Date): Promise<QueueRow | null> {
+async function nextInQueue(companyId: string, now: Date, lane?: { lineId: string | null }): Promise<QueueRow | null> {
   for (const tier of SOURCE_TIERS) {
     const row = await prisma.whatsappGroupMember.findFirst({
       where: {
@@ -1145,11 +1220,11 @@ async function nextInQueue(companyId: string, now: Date): Promise<QueueRow | nul
         status: "PENDIENTE",
         source: { in: [...tier] as WhatsappGroupAddSource[] },
         nextAttemptAt: { lte: now },
-        group: { pausedReason: null, OR: [{ nextBatchAt: null }, { nextBatchAt: { lte: now } }] },
+        group: { pausedReason: null, ...(lane ? { lineId: lane.lineId } : {}), OR: [{ nextBatchAt: null }, { nextBatchAt: { lte: now } }] },
       },
       orderBy: { createdAt: "asc" },
       include: {
-        group: { select: { id: true, companyId: true, name: true, gid: true, inviteMessage: true, inviteLink: true } },
+        group: { select: { id: true, companyId: true, name: true, gid: true, inviteMessage: true, inviteLink: true, lineId: true } },
         customer: { select: { waIsLid: true } },
       },
     });
@@ -1188,19 +1263,32 @@ async function settleByLink(companyId: string, next: QueueRow, group: QueueRow["
  * y solo si ya se cumplieron los minutos de espera. Devuelve cuántas altas salieron.
  */
 export async function processCompanyQueue(companyId: string, opts?: { single?: boolean }): Promise<number> {
-  if (processing.has(companyId)) return 0;
-  processing.add(companyId);
+  void opts;
+  // Sin líneas adicionales: la cola única del negocio, como siempre.
+  if (!(await companyHasLines(companyId))) return processLane(companyId, null);
+  // Con líneas: cada número despacha los grupos que administra, con su propio ritmo.
+  let sent = await processLane(companyId, null, { lineId: null });
+  for (const line of await listLines(companyId)) {
+    if (lineCanSend(line)) sent += await processLane(companyId, line.id, { lineId: line.id });
+  }
+  return sent;
+}
+
+/** Una pasada de la cola de un número (principal o línea adicional). */
+async function processLane(companyId: string, lineId: string | null, lane?: { lineId: string | null }): Promise<number> {
+  const key = lineId ? `${companyId}:${lineId}` : companyId;
+  if (processing.has(key)) return 0;
+  processing.add(key);
   try {
-    const creds = await loadGroupCreds(companyId);
+    const creds = await loadGroupCreds(companyId, lineId);
     if (!creds) return 0;
     // UNA sola alta por pasada y solo si ya se cumplió el hueco, hay cupo del día, es
     // horario de altas y la cuenta no está en pausa. Nunca se espera dentro de la pasada.
-    void opts;
-    const wait = await quotaWaitMs(companyId);
+    const wait = await quotaWaitMs(companyId, lineId, lane);
     if (wait !== 0) return 0;
-    return (await dispatchNext(companyId, creds, new Set<string>())) ? 1 : 0;
+    return (await dispatchNext(companyId, creds, new Set<string>(), lineId, lane)) ? 1 : 0;
   } finally {
-    processing.delete(companyId);
+    processing.delete(key);
   }
 }
 

@@ -136,7 +136,7 @@ function infoData(info: SmsToolsGroupInfo): Prisma.WhatsappGroupUpdateInput {
 
 /** Recarga nombre, descripción, admin, solo-admins y participantes desde el gateway. */
 export async function syncGroupInfo(group: WhatsappGroup): Promise<WhatsappGroup> {
-  const creds = await requireGroupCreds(group.companyId);
+  const creds = await requireGroupCreds(group.companyId, group.lineId);
   const info = await smsTools.getGroupInfo(creds, creds.account, group.gid);
   if (!info) throw new AppError("El proveedor no devolvió los datos del grupo.", 502);
   return prisma.whatsappGroup.update({ where: { id: group.id }, data: infoData(info) });
@@ -149,7 +149,7 @@ export async function syncGroupInfo(group: WhatsappGroup): Promise<WhatsappGroup
  */
 export async function setGroupChat(companyId: string, groupId: string, on: boolean) {
   const group = await requireGroup(companyId, groupId);
-  const creds = await requireGroupCreds(companyId);
+  const creds = await requireGroupCreds(companyId, group.lineId);
   if (on) {
     const watched = await smsTools.watchGroup(creds, creds.account, group.gid, true);
     if (!watched) {
@@ -302,7 +302,8 @@ export async function sendGroupMessage(
   if (group.announce && group.isAdmin === false) {
     throw new AppError("En este grupo solo escriben los administradores y tu número no lo es.", 409);
   }
-  const sender = await loadWhatsappSender(companyId);
+  // El mensaje al grupo sale por el número que lo administra (su línea).
+  const sender = await loadWhatsappSender(companyId, group.lineId ? { lineId: group.lineId } : undefined);
   if (!sender || sender.provider !== "SMSTOOLS") {
     throw new AppError("El chat de grupos solo funciona con el canal SMS Tools conectado.", 422);
   }
@@ -409,7 +410,7 @@ async function touchGroup(group: Pick<WhatsappGroup, "id">, row: WhatsappGroupMe
 
 export async function removeParticipants(companyId: string, groupId: string, phones: string[]) {
   let group = await requireGroup(companyId, groupId);
-  const creds = await requireGroupCreds(companyId);
+  const creds = await requireGroupCreds(companyId, group.lineId);
   const targets = [...new Set(phones.map((p) => p.replace(/\D/g, "")).filter(Boolean))];
   if (!targets.length) throw new AppError("Indica a quién sacar del grupo.", 400);
   if (targets.length > 50) throw new AppError("Máximo 50 participantes por vez.", 400);
@@ -457,8 +458,10 @@ async function findGroupsForWebhook(gid: string, account: string | null): Promis
       where: { account, provider: "SMSTOOLS" },
       select: { companyId: true },
     });
-    if (cfg) {
-      const g = await prisma.whatsappGroup.findUnique({ where: { companyId_gid: { companyId: cfg.companyId, gid } } });
+    // La cuenta puede ser la principal de un negocio o una de sus líneas adicionales.
+    const owner = cfg ?? (await prisma.whatsappLine.findFirst({ where: { account, archivedAt: null }, select: { companyId: true } }));
+    if (owner) {
+      const g = await prisma.whatsappGroup.findUnique({ where: { companyId_gid: { companyId: owner.companyId, gid } } });
       return g ? [g] : [];
     }
   }
@@ -700,7 +703,7 @@ function scheduleInfoCheck(groupId: string, afterLeave: boolean) {
 async function checkGroupAfterEvent(groupId: string, afterLeave: boolean): Promise<void> {
   const group = await prisma.whatsappGroup.findUnique({ where: { id: groupId } });
   if (!group || !group.chatEnabled) return;
-  const creds = await loadGroupCreds(group.companyId);
+  const creds = await loadGroupCreds(group.companyId, group.lineId);
   if (!creds) return;
   let gone = false;
   try {

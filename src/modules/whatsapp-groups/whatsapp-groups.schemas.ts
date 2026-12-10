@@ -44,6 +44,8 @@ export const removeParticipantsSchema = z.object({
 export const saveGroupSchema = z.object({
   gid: z.string().trim().min(5).max(120).regex(/@g\.us$/, "Identificador de grupo inválido"),
   name: z.string().trim().min(1).max(120),
+  // Línea adicional que administra el grupo. Vacío = línea principal.
+  lineId: z.string().uuid().nullable().optional(),
 });
 
 export const listMembersQuery = z.object({
