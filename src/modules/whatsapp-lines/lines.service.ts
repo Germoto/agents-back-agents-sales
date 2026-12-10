@@ -27,6 +27,8 @@ export type LineView = {
   maxPerHour: number | null;
   chatsToday: number;
   sentToday: number;
+  /** Anuncios que entraron hoy por esta línea, del que más al que menos. */
+  adsToday: Array<{ title: string; leads: number }>;
 };
 
 /** ¿SMS Tools da la cuenta por conectada? Puro. */
@@ -85,6 +87,7 @@ export async function listLinesForPanel(companyId: string): Promise<{ quota: num
     if (lineId) sentByLine.set(lineId, (sentByLine.get(lineId) ?? 0) + s._count._all);
   }
   const chatsByLine = new Map(chats.map((c) => [c.lineId, c._count._all]));
+  const adsByLine = await adsByLineSince(companyId, ids, since);
   return {
     quota,
     used: rows.length,
@@ -99,8 +102,41 @@ export async function listLinesForPanel(companyId: string): Promise<{ quota: num
       maxPerHour: r.maxPerHour,
       chatsToday: chatsByLine.get(r.id) ?? 0,
       sentToday: sentByLine.get(r.id) ?? 0,
+      adsToday: adsByLine.get(r.id) ?? [],
     })),
   };
+}
+
+/**
+ * Anuncios que entraron por cada línea desde una fecha: nombre del catálogo (o el título
+ * del anuncio) y cuántos clientes distintos trajo. Es el «mapeo de anuncio por línea»:
+ * no se configura, sale de los clics que ya se registran.
+ */
+export async function adsByLineSince(companyId: string, lineIds: string[], since: Date): Promise<Map<string, Array<{ title: string; leads: number }>>> {
+  const out = new Map<string, Array<{ title: string; leads: number }>>();
+  if (!lineIds.length) return out;
+  const touches = await prisma.adTouch.findMany({
+    where: { companyId, lineId: { in: lineIds }, createdAt: { gte: since } },
+    select: { lineId: true, adSourceId: true, adTitle: true, entryId: true, customerId: true },
+  });
+  if (!touches.length) return out;
+  const entryIds = [...new Set(touches.map((t) => t.entryId).filter((x): x is string => !!x))];
+  const entries = entryIds.length ? await prisma.adCatalogEntry.findMany({ where: { companyId, id: { in: entryIds } }, select: { id: true, description: true } }) : [];
+  const nameOfEntry = new Map(entries.map((e) => [e.id, e.description]));
+  const acc = new Map<string, Map<string, { title: string; customers: Set<string> }>>();
+  for (const t of touches) {
+    if (!t.lineId) continue;
+    const byAd = acc.get(t.lineId) ?? new Map<string, { title: string; customers: Set<string> }>();
+    const title = (t.entryId ? nameOfEntry.get(t.entryId) : null)?.trim() || t.adTitle?.trim() || `Anuncio ${t.adSourceId.slice(-6)}`;
+    const row = byAd.get(t.adSourceId) ?? { title, customers: new Set<string>() };
+    row.customers.add(t.customerId);
+    byAd.set(t.adSourceId, row);
+    acc.set(t.lineId, byAd);
+  }
+  for (const [lineId, byAd] of acc) {
+    out.set(lineId, [...byAd.values()].map((r) => ({ title: r.title, leads: r.customers.size })).sort((a, b) => b.leads - a.leads));
+  }
+  return out;
 }
 
 /** Crea la línea (aún sin número). El siguiente paso es vincularla por QR. */

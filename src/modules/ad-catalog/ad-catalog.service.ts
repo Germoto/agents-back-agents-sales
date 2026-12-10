@@ -7,6 +7,7 @@
 
 import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
+import { companyHasLines } from "../whatsapp-lines/lines.core";
 
 const normalize = (s: string) => s.trim().toLowerCase();
 
@@ -18,11 +19,25 @@ async function ensureProduct(companyId: string, productId: string | null | undef
 }
 
 export async function listAdCatalog(companyId: string) {
-  return prisma.adCatalogEntry.findMany({
+  const entries = await prisma.adCatalogEntry.findMany({
     where: { companyId },
     include: { product: { select: { id: true, name: true } } },
     orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
   });
+  // Varias líneas de WhatsApp: por cuál(es) entra cada anuncio, según sus clics de los
+  // últimos 30 días ("main" = la principal). Sin líneas adicionales no se consulta nada.
+  if (!entries.length || !(await companyHasLines(companyId))) return entries;
+  const touches = await prisma.adTouch.groupBy({
+    by: ["entryId", "lineId"],
+    where: { companyId, entryId: { in: entries.map((e) => e.id) }, createdAt: { gte: new Date(Date.now() - 30 * 24 * 3600_000) } },
+    _count: { _all: true },
+  });
+  const linesOf = new Map<string, string[]>();
+  for (const t of touches) {
+    if (!t.entryId) continue;
+    linesOf.set(t.entryId, [...(linesOf.get(t.entryId) ?? []), t.lineId ?? "main"]);
+  }
+  return entries.map((e) => ({ ...e, entersBy: linesOf.get(e.id) ?? [] }));
 }
 
 /** Acciones CRM al llegar el lead (etiquetas + columna). crmId y crmColumnId van juntos. */
