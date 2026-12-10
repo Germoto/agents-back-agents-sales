@@ -8,6 +8,7 @@
  */
 
 import { prisma } from "../../lib/prisma";
+import { WA_CHANNEL, lineChannel } from "../../lib/wa-channel";
 
 export type LineRow = {
   id: string;
@@ -95,6 +96,16 @@ export async function lineQuota(companyId: string): Promise<number> {
  */
 export async function companyHasLines(companyId: string): Promise<boolean> {
   return (await load(companyId)).lines.length > 0;
+}
+
+/**
+ * Canales de chat del negocio para filtrar listas: WhatsApp (principal y líneas) y chat
+ * web. Para un negocio sin líneas adicionales es exactamente ["whatsapp", "web"], la
+ * misma lista fija que se usaba antes.
+ */
+export async function chatChannelsOf(companyId: string): Promise<string[]> {
+  const lines = (await load(companyId)).lines;
+  return [WA_CHANNEL, "web", ...lines.map((l) => lineChannel(l.id))];
 }
 
 /** Una línea del negocio por id (null si no existe o es de otro negocio). */

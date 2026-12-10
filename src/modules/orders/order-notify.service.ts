@@ -33,6 +33,7 @@ import {
 } from "../shipping/shipping-config";
 import { storeOrderUrl } from "../storefront/storefront-url";
 import { moneyOf } from "./order-money";
+import { chatChannelsOf } from "../whatsapp-lines/lines.core";
 
 export const ORDER_NOTICE_SOURCE = "order-notice";
 
@@ -145,7 +146,7 @@ export function noticeVarsFor(
 
 async function chatOf(companyId: string, customerId: string) {
   return prisma.conversation.findFirst({
-    where: { companyId, customerId, channel: { in: ["whatsapp", "web"] } },
+    where: { companyId, customerId, channel: { in: await chatChannelsOf(companyId) } },
     orderBy: { lastMessageAt: "desc" },
     select: { id: true, channel: true, botPaused: true, state: true, customer: { select: { name: true, optOutAt: true } } },
   });

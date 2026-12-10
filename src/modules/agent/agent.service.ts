@@ -83,6 +83,7 @@ import { extractInboundUsername } from "./inbound-username";
 import { enrichCustomerFromWhatsapp } from "../customers/lead-enrich.service";
 import { consumePendingAdTouch, recordAdTouch } from "../ad-catalog/ad-touch.service";
 import { applyCrmAndTagActions } from "../crm/crm.service";
+import { waChannelWhere, isWhatsappChannel } from "../../lib/wa-channel";
 
 interface FollowupConfig {
   abandonedCartHours?: number;
@@ -258,7 +259,7 @@ export async function handleTypingEvent(event: TypingEvent): Promise<void> {
     select: {
       id: true,
       companyId: true,
-      conversations: { where: { channel: "whatsapp" }, select: { id: true }, take: 1 },
+      conversations: { where: { channel: waChannelWhere() }, select: { id: true }, take: 1 },
     },
     take: 5,
   });
@@ -334,7 +335,7 @@ export async function handleCallEvent(event: CallEvent, attempt = 0): Promise<vo
   // La llamada sonó en el celular y nadie la atendió: ahora sí responde el agente.
   if (!callResultStartsTurn(msg.callStatus, event.status) || !msg.conversationId) return;
   const convo = await prisma.conversation.findUnique({ where: { id: msg.conversationId }, select: { botPaused: true, channel: true } });
-  if (!convo || convo.botPaused || convo.channel !== "whatsapp" || !customerPhone) return;
+  if (!convo || convo.botPaused || !isWhatsappChannel(convo.channel) || !customerPhone) return;
   scheduleTurn({
     companyId: msg.companyId,
     conversationId: msg.conversationId,

@@ -16,6 +16,7 @@ import { socketService, SOCKET_EVENTS } from "../../lib/socket";
 import { resolveAdDescriptions, adInfoFor } from "../ad-catalog/ad-catalog.service";
 import { normalizePhoneDigits } from "../../lib/identifier";
 import { waGroupsByCustomer, type CustomerWaGroup } from "../whatsapp-groups/customer-groups";
+import { chatChannelsOf } from "../whatsapp-lines/lines.core";
 
 function emitCrmUpdated(companyId: string, crmId?: string) {
   socketService.emitToCompany(companyId, SOCKET_EVENTS.CRM_UPDATED, { crmId: crmId ?? null });
@@ -221,7 +222,6 @@ interface LastMessageRow {
   createdAt: Date;
 }
 
-const BOARD_CHANNELS = ["whatsapp", "web"];
 /** Tamaño por defecto de la primera página del Inbox (el panel pide más con «Cargar más»). */
 export const INBOX_DEFAULT_LIMIT = 100;
 const INBOX_MAX_LIMIT = 500;
@@ -399,7 +399,7 @@ async function buildBoardCards(
 }
 
 /** Filtro del Inbox: conversaciones del negocio cuyo cliente NO está colocado en este CRM (+ búsqueda). */
-function inboxWhere(companyId: string, crmId: string, q?: string): Prisma.ConversationWhereInput {
+function inboxWhere(companyId: string, crmId: string, channels: string[], q?: string): Prisma.ConversationWhereInput {
   const term = (q ?? "").trim();
   const customer: Prisma.CustomerWhereInput = { crmCards: { none: { crmId } } };
   if (term) {
@@ -410,14 +410,14 @@ function inboxWhere(companyId: string, crmId: string, q?: string): Prisma.Conver
       ...(digits ? [{ phone: { contains: digits } }] : []),
     ];
   }
-  return { companyId, channel: { in: BOARD_CHANNELS }, customer };
+  return { companyId, channel: { in: channels }, customer };
 }
 
 async function queryInbox(companyId: string, crmId: string, opts: InboxQuery): Promise<InboxPage> {
   const limit = Math.max(1, Math.min(opts.limit ?? INBOX_DEFAULT_LIMIT, INBOX_MAX_LIMIT));
   const offset = Math.max(0, opts.offset ?? 0);
   const dir = opts.dir ?? "desc";
-  const where = inboxWhere(companyId, crmId, opts.q);
+  const where = inboxWhere(companyId, crmId, await chatChannelsOf(companyId), opts.q);
   const orderBy: Prisma.ConversationOrderByWithRelationInput[] =
     opts.sortBy === "openedAt" ? [{ openedAt: dir }, { id: "asc" }] : [{ lastMessageAt: dir }, { id: "asc" }];
 
@@ -485,7 +485,7 @@ export async function getBoard(
   const placedIds = placed.map((c) => c.customerId);
   const placedConvos = placedIds.length
     ? await prisma.conversation.findMany({
-        where: { companyId, channel: { in: BOARD_CHANNELS }, customerId: { in: placedIds } },
+        where: { companyId, channel: { in: await chatChannelsOf(companyId) }, customerId: { in: placedIds } },
         orderBy: { lastMessageAt: "desc" },
         select: boardConversationSelect,
       })

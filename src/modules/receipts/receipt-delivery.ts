@@ -18,6 +18,7 @@ import { CANCEL_REASON, cancelPendingReminders } from "../scheduler/scheduler.se
 import { markFollowupReset } from "../scheduler/smart-followup";
 import { clearMpLinkState } from "../agent/payment-methods";
 import { confirmOwnerReviewedPayment } from "../orders/order-notify.service";
+import { chatChannelsOf } from "../whatsapp-lines/lines.core";
 
 export type ApprovedReceiptDelivery = {
   /** true = se enviaron mensajes de entrega por el chat. */
@@ -77,7 +78,7 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
   if (!receipt.customerId) return skip("sin cliente asociado");
 
   const conversation = await prisma.conversation.findFirst({
-    where: { companyId, customerId: receipt.customerId, channel: { in: ["whatsapp", "web"] } },
+    where: { companyId, customerId: receipt.customerId, channel: { in: await chatChannelsOf(companyId) } },
     orderBy: { updatedAt: "desc" },
     select: { id: true },
   });

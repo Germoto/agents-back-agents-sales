@@ -219,6 +219,8 @@ import {
 import { onboardingScript, onboardingSuggestions, type OnboardingStep } from "./onboarding-script";
 import { getOnboarding } from "../onboarding/onboarding.service";
 import { isStickerGalleryUrl, isCompanyStickerUrl, STICKER_URL_ERROR } from "../stickers/sticker-url";
+import { waChannelWhere } from "../../lib/wa-channel";
+import { chatChannelsOf } from "../whatsapp-lines/lines.core";
 
 const MAX_ITERATIONS = 8;
 const HISTORY_LIMIT = 16;
@@ -3585,7 +3587,7 @@ async function resolveCampaignAudience(
     if (funnelStatus) {
       // La etapa vive en Conversation.state.status (JSON) → se filtra en memoria.
       const convos = await prisma.conversation.findMany({
-        where: { companyId, channel: "whatsapp", customer: customerWhere },
+        where: { companyId, channel: waChannelWhere(), customer: customerWhere },
         select: { state: true, customer: { select: { id: true, phone: true, name: true } } },
         take: 5000,
       });
@@ -3680,7 +3682,7 @@ async function findCustomerRef(companyId: string, ref: unknown) {
 async function findChatByRef(companyId: string, ref: unknown) {
   const customer = await findCustomerRef(companyId, ref);
   const convo = await prisma.conversation.findFirst({
-    where: { companyId, customerId: customer.id, channel: { in: ["whatsapp", "web"] } },
+    where: { companyId, customerId: customer.id, channel: { in: await chatChannelsOf(companyId) } },
     orderBy: { lastMessageAt: "desc" },
     select: { id: true, channel: true, botPaused: true, status: true, customer: { select: { optOutAt: true } } },
   });
@@ -5614,7 +5616,7 @@ export async function runCopilotTool(
       try {
         const ref = await findCustomerRef(companyId, args.cliente);
         const convo = await prisma.conversation.findFirst({
-          where: { companyId, customerId: ref.id, channel: { in: ["whatsapp", "web"] } },
+          where: { companyId, customerId: ref.id, channel: { in: await chatChannelsOf(companyId) } },
           orderBy: { lastMessageAt: "desc" },
           select: { id: true },
         });
@@ -5803,7 +5805,7 @@ export async function runCopilotTool(
         const sender = await loadWhatsappSender(companyId);
         if (!sender) return { result: JSON.stringify({ ok: false, error: "no hay una cuenta de WhatsApp activa para enviar (panel → WhatsApp API)" }), wrote: false };
         if (existing) {
-          const convo = await prisma.conversation.findFirst({ where: { companyId, customerId: existing.id, channel: "whatsapp" }, select: { id: true } });
+          const convo = await prisma.conversation.findFirst({ where: { companyId, customerId: existing.id, channel: waChannelWhere() }, select: { id: true } });
           if (convo) return { result: JSON.stringify({ ok: false, error: `${existing.name ?? phone} ya tiene conversación: usa enviar_mensaje_cliente` }), wrote: false };
         }
         // Número nuevo en META: nunca escribió → fuera de la ventana de 24 h (la compuerta lo rechaza).
@@ -7414,7 +7416,7 @@ export async function runCopilotTool(
         try {
           const c = await findCustomerRef(companyId, args.phone);
           customerId = c.id;
-          const convo = await prisma.conversation.findFirst({ where: { companyId, customerId: c.id, channel: { in: ["whatsapp", "web"] } }, orderBy: { lastMessageAt: "desc" }, select: { id: true } });
+          const convo = await prisma.conversation.findFirst({ where: { companyId, customerId: c.id, channel: { in: await chatChannelsOf(companyId) } }, orderBy: { lastMessageAt: "desc" }, select: { id: true } });
           conversationId = convo?.id ?? null;
         } catch (err) {
           return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "cliente no encontrado" }), wrote: false };

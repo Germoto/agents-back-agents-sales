@@ -26,6 +26,7 @@ import { SOCKET_EVENTS, socketService } from "../../lib/socket";
 import { notifyOwner, recordMessage, sendHumanReply } from "../agent/conversation.service";
 import { GROUP_INVITE_SOURCE, inviteGroupOf } from "../agent/invite-delivery";
 import { applySpintax } from "../agent/reminder-templates";
+import { waChannelWhere } from "../../lib/wa-channel";
 import {
   BLOCK_PAUSE_MS,
   DEFAULT_GROUP_PACING,
@@ -698,7 +699,7 @@ function pauseReasonFor(status: number, message: string, detail = ""): string {
 
 async function noteInChat(companyId: string, customerId: string, text: string, silent = false): Promise<void> {
   const conv = await prisma.conversation.findFirst({
-    where: { companyId, customerId, channel: "whatsapp" },
+    where: { companyId, customerId, channel: waChannelWhere() },
     orderBy: { lastMessageAt: "desc" },
     select: { id: true },
   });
@@ -736,7 +737,7 @@ async function sendInviteMessage(
     });
     if (!customer || customer.optOutAt) return;
     const conv = await prisma.conversation.findFirst({
-      where: { companyId, customerId, channel: "whatsapp" },
+      where: { companyId, customerId, channel: waChannelWhere() },
       orderBy: { lastMessageAt: "desc" },
       select: { id: true },
     });
@@ -773,7 +774,7 @@ async function sendInviteLink(
     const customer = await prisma.customer.findFirst({ where: { id: customerId, companyId }, select: { name: true, optOutAt: true } });
     if (!customer || customer.optOutAt) return LINK_FAILED;
     const conv = await prisma.conversation.findFirst({
-      where: { companyId, customerId, channel: "whatsapp" },
+      where: { companyId, customerId, channel: waChannelWhere() },
       orderBy: { lastMessageAt: "desc" },
       select: { id: true },
     });

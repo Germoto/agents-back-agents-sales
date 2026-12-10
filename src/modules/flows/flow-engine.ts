@@ -66,6 +66,8 @@ import { baseVars, contextVars, loadRunnableAction } from "../http-actions/http-
 import { autoGroupAdd } from "../whatsapp-groups/whatsapp-groups.service";
 import { mediaKindFromUrl, sendGroupMessage } from "../whatsapp-groups/whatsapp-group-chat.service";
 import { runHttpAction, toRunnableConnection, toRunnableRequest } from "../http-actions/http-action-runner";
+import { isWhatsappChannel } from "../../lib/wa-channel";
+import { chatChannelsOf } from "../whatsapp-lines/lines.core";
 
 // ---------------------------------------------------------------------------
 // Estado de sesión (namespace `flow` dentro de Conversation.state)
@@ -1412,7 +1414,7 @@ export async function resumeFlowOnTimeout(msg: ScheduledMessage): Promise<void> 
       customer: { select: { name: true, phone: true } },
     },
   });
-  if (!convo || convo.botPaused || (convo.channel !== "whatsapp" && convo.channel !== "web")) return;
+  if (!convo || convo.botPaused || (!isWhatsappChannel(convo.channel) && convo.channel !== "web")) return;
 
   const state = (convo.state as ConversationState) ?? {};
   const fs = flowStateOf(state);
@@ -1765,7 +1767,7 @@ export async function resumeFlowOnPaymentOutcome(opts: {
     let convoId = opts.conversationId ?? null;
     if (!convoId && opts.customerId) {
       const last = await prisma.conversation.findFirst({
-        where: { companyId: opts.companyId, customerId: opts.customerId, channel: { in: ["whatsapp", "web"] } },
+        where: { companyId: opts.companyId, customerId: opts.customerId, channel: { in: await chatChannelsOf(opts.companyId) } },
         orderBy: { lastMessageAt: "desc" },
         select: { id: true },
       });
@@ -1786,7 +1788,7 @@ export async function resumeFlowOnPaymentOutcome(opts: {
       },
     });
     if (!convo || convo.companyId !== opts.companyId) return;
-    if (convo.botPaused || (convo.channel !== "whatsapp" && convo.channel !== "web")) return;
+    if (convo.botPaused || (!isWhatsappChannel(convo.channel) && convo.channel !== "web")) return;
 
     const state = (convo.state as ConversationState) ?? {};
     const fs = flowStateOf(state);

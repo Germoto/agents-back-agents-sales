@@ -75,6 +75,15 @@ const ID = "11111111-2222-3333-4444-555555555555";
   t("con cupo: sin id", await L.getLine("c1", null), null);
   t("con cupo: una consulta de líneas (memoria)", lineQueries, 1);
 
+  // ---- Canales para las listas de chats
+  fake(0, lines);
+  t("sin cupo: canales = los de siempre", await L.chatChannelsOf("c1"), ["whatsapp", "web"]);
+  fake(3, []);
+  t("con cupo y sin líneas: canales = los de siempre", await L.chatChannelsOf("c1"), ["whatsapp", "web"]);
+  fake(3, lines);
+  t("con líneas: suma un canal por línea", await L.chatChannelsOf("c1"), ["whatsapp", "web", "whatsapp:a", "whatsapp:b", "whatsapp:c"]);
+  t("incluye líneas apagadas (sus chats se siguen viendo)", (await L.chatChannelsOf("c1")).includes("whatsapp:b"), true);
+
   // ---- Plataforma sin ninguna línea: la entrada no busca nada
   fake(3, []);
   t("plataforma sin líneas", await L.platformHasLines(), false);

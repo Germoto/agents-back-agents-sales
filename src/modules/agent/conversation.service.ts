@@ -11,7 +11,7 @@ import { emitBusinessEvent } from "../outgoing-webhooks/outgoing-webhooks.servic
 import { customerWaGroupsSelect, toCustomerWaGroups } from "../whatsapp-groups/customer-groups";
 import { Prisma, ConversationRole, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
-import { lineChannel } from "../../lib/wa-channel";
+import { lineChannel, waChannelWhere } from "../../lib/wa-channel";
 import { CANCEL_REASON, cancelPendingReminders, scheduleReminder } from "../scheduler/scheduler.service";
 import { env } from "../../config/env";
 import { AppError } from "../../lib/app-error";
@@ -26,6 +26,7 @@ import { resolveAiSettings } from "../../lib/ai-providers";
 import { transcribeAudio } from "./audio-transcribe";
 import { onMessageDeliveryFailed } from "./invite-delivery";
 import type { ChatMessage } from "../../lib/openai";
+import { chatChannelsOf } from "../whatsapp-lines/lines.core";
 
 /** Estado conversacional persistido en Conversation.state (equivalente al customer.* de n8n). */
 export interface ConversationState {
@@ -614,7 +615,6 @@ function serializeConversationSummary(c: ConversationSummaryRow, adMap: Map<stri
 
 export type ConversationSummary = ReturnType<typeof serializeConversationSummary>;
 
-const CONVERSATION_CHANNELS = ["whatsapp", "web"];
 const CONVERSATIONS_DEFAULT_LIMIT = 50;
 const CONVERSATIONS_MAX_LIMIT = 100;
 
@@ -641,8 +641,9 @@ export interface ConversationListPage {
   nextOffset: number;
 }
 
-function conversationListWhere(companyId: string, q: ConversationListQuery): Prisma.ConversationWhereInput {
-  const where: Prisma.ConversationWhereInput = { companyId, channel: { in: CONVERSATION_CHANNELS } };
+/** `channels` = canales de chat del negocio (chatChannelsOf): WhatsApp de todas sus líneas y web. */
+function conversationListWhere(companyId: string, q: ConversationListQuery, channels: string[]): Prisma.ConversationWhereInput {
+  const where: Prisma.ConversationWhereInput = { companyId, channel: { in: channels } };
   const customer: Prisma.CustomerWhereInput = {};
   const term = (q.q ?? "").trim();
   if (term) {
@@ -682,7 +683,7 @@ export async function listConversationsPage(companyId: string, opts: Conversatio
   const dir = opts.dir ?? "desc";
   const orderBy: Prisma.ConversationOrderByWithRelationInput[] =
     opts.sortBy === "opened" ? [{ openedAt: dir }, { id: "asc" }] : [{ lastMessageAt: dir }, { id: "asc" }];
-  const where = conversationListWhere(companyId, opts);
+  const where = conversationListWhere(companyId, opts, await chatChannelsOf(companyId));
   const filtered = hasListFilters(opts);
   const recentWhere: Prisma.ConversationWhereInput = filtered ? where : { ...where, pinnedAt: null };
 
@@ -808,7 +809,7 @@ export async function setCustomerOptOut(
     }).catch(() => 0);
     if (opts.pauseBot) {
       const convos = await prisma.conversation.findMany({
-        where: { companyId, customerId, channel: { in: ["whatsapp", "web"] } },
+        where: { companyId, customerId, channel: { in: await chatChannelsOf(companyId) } },
         select: { id: true, state: true, botPaused: true },
       });
       for (const c of convos) {
@@ -862,7 +863,7 @@ function serializeCustomerWithTags(
  */
 export async function getConversationSummary(companyId: string, conversationId: string) {
   const c = await prisma.conversation.findFirst({
-    where: { id: conversationId, companyId, channel: { in: ["whatsapp", "web"] } },
+    where: { id: conversationId, companyId, channel: { in: await chatChannelsOf(companyId) } },
     select: conversationSummarySelect,
   });
   if (!c) return null;
@@ -1265,7 +1266,7 @@ export async function findConversationByCustomerPhone(companyId: string, phone: 
   }
   if (!cust) return null;
   const convo = await prisma.conversation.findFirst({
-    where: { companyId, customerId: cust.id, channel: "whatsapp" },
+    where: { companyId, customerId: cust.id, channel: waChannelWhere() },
     select: { id: true, botPaused: true, status: true },
   });
   return convo

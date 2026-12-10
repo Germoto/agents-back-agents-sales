@@ -15,6 +15,7 @@ import { scheduleManualReminder, sendHumanMedia, sendHumanReply, setBotPaused, s
 import { cancelRemindersByIds } from "../scheduler/scheduler.service";
 import { getOrderDetail, updateOrderShipping, updateOrderStatus } from "../orders/orders.service";
 import { applyCrmAndTagActions } from "../crm/crm.service";
+import { chatChannelsOf } from "../whatsapp-lines/lines.core";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -59,7 +60,7 @@ export async function resolveCustomer(companyId: string, ref: ClienteRef) {
 export async function resolveChat(companyId: string, ref: ClienteRef) {
   const customer = await resolveCustomer(companyId, ref);
   const convo = await prisma.conversation.findFirst({
-    where: { companyId, customerId: customer.id, channel: { in: ["whatsapp", "web"] } },
+    where: { companyId, customerId: customer.id, channel: { in: await chatChannelsOf(companyId) } },
     orderBy: { lastMessageAt: "desc" },
     select: { id: true, channel: true, botPaused: true, status: true },
   });

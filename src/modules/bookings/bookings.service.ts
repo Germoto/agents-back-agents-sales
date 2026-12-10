@@ -16,6 +16,7 @@ import { AppError } from "../../lib/app-error";
 import { socketService, SOCKET_EVENTS } from "../../lib/socket";
 import { isSlotAvailable, formatSlotLabel, getAvailableSlots } from "./availability.service";
 import { afterBookingChanged, bookingCalendarLinks, meetingUrlOf } from "./calendar.service";
+import { chatChannelsOf } from "../whatsapp-lines/lines.core";
 
 /** Horas antes de la cita en que se avisa al cliente (config futura por tenant). */
 const REMINDER_HOURS = [24, 2];
@@ -62,7 +63,7 @@ export async function scheduleBookingReminders(bookingId: string): Promise<void>
   const meeting = meetingUrlOf(booking, booking.company);
   const locationLine = meeting ? `\n🎥 Videollamada: ${meeting}` : location ? `\n📍 ${location}` : "";
   const conversation = await prisma.conversation.findFirst({
-    where: { companyId: booking.companyId, customerId: booking.customerId, channel: { in: ["whatsapp", "web"] } },
+    where: { companyId: booking.companyId, customerId: booking.customerId, channel: { in: await chatChannelsOf(booking.companyId) } },
     orderBy: { lastMessageAt: "desc" },
     select: { id: true },
   });

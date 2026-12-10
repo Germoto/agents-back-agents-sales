@@ -14,6 +14,7 @@ import { recordSaleForMeta } from "../meta-capi/meta-sales.service";
 import { singleOpenOrderFor, applyOrderPayment } from "../orders/order-money";
 import { candidatesText, paymentCandidatesFor, pickPaymentOrder, reopenIfLateExpired, type PayCandidate } from "../orders/payment-target";
 import { afterOrderPaymentOutsideChat, resumeChatAfterOwnerReview } from "../orders/order-notify.service";
+import { waChannelWhere } from "../../lib/wa-channel";
 
 export interface ReceiptFilters {
   status?: string | null;
@@ -443,7 +444,7 @@ export async function deliverReceiptManually(
         })
       : receipt.customerId
         ? await prisma.conversation.findFirst({
-            where: { companyId, customerId: receipt.customerId, channel: "whatsapp" },
+            where: { companyId, customerId: receipt.customerId, channel: waChannelWhere() },
             select: { id: true, state: true },
           })
         : null;

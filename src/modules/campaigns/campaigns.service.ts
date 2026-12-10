@@ -15,6 +15,7 @@ import {
 } from "./campaigns.types";
 import { startDriver, stopDriver, resumeRunningCampaigns } from "./campaign-driver";
 import { runRecipientActions } from "./campaign-runner";
+import { waChannelWhere } from "../../lib/wa-channel";
 
 export { resumeRunningCampaigns };
 
@@ -227,7 +228,7 @@ export async function buildExclusionSets(companyId: string, excludeMuted: boolea
     }
   }
   const paused = await prisma.conversation.findMany({
-    where: { companyId, botPaused: true, channel: "whatsapp" },
+    where: { companyId, botPaused: true, channel: waChannelWhere() },
     select: { customer: { select: { phone: true } } },
   });
   for (const p of paused) muted.add(digitsOf(p.customer.phone));

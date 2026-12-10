@@ -14,6 +14,7 @@ import { resolveAdCatalog, adCatalogEntryFor } from "../ad-catalog/ad-catalog.se
 import { loadSales, saleAmountFor, saleHasProduct, saleUnitsFor, type Sale } from "./dashboard-sales";
 import { daysBetween, resolveRange } from "./dashboard-periods";
 import { adKeyOf, buildAdRows, collectAdCohort, countAdLeads, summarizeAds, type AdSaleRow } from "./dashboard-ads";
+import { waChannelWhere } from "../../lib/wa-channel";
 
 interface SeriesPoint {
   date: string; // "2026-06-12" (día) o "2026-06" (mes)
@@ -206,8 +207,8 @@ async function computeDashboard(params: DashboardParams) {
       // Clientes creados en [prevFrom, toDate] (ids para separar actual/anterior y
       // cruzar con quienes cerraron venta).
       prisma.customer.findMany({ where: { companyId, createdAt: { gte: prevFrom, lte: toDate } }, select: { id: true, createdAt: true, adSourceId: true } }),
-      prisma.conversation.count({ where: { companyId, channel: "whatsapp", createdAt: { gte: fromDate, lte: toDate } } }),
-      prisma.conversation.count({ where: { companyId, channel: "whatsapp", createdAt: { gte: prevFrom, lte: prevTo } } }),
+      prisma.conversation.count({ where: { companyId, channel: waChannelWhere(), createdAt: { gte: fromDate, lte: toDate } } }),
+      prisma.conversation.count({ where: { companyId, channel: waChannelWhere(), createdAt: { gte: prevFrom, lte: prevTo } } }),
       prisma.paymentReceipt.count({ where: { companyId, status: { in: ["PENDIENTE", "EN_REVISION"] }, createdAt: { gte: fromDate, lte: toDate }, ...productClause } }),
       prisma.scheduledMessage.count({ where: { companyId, status: "SENT", type: { in: FOLLOWUP_TYPES as any }, sentAt: { gte: fromDate, lte: toDate } } }),
       prisma.scheduledMessage.count({ where: { companyId, status: "SENT", type: { in: FOLLOWUP_TYPES as any }, sentAt: { gte: prevFrom, lte: prevTo } } }),
@@ -563,7 +564,7 @@ export async function getDashboardExportData(params: DashboardParams) {
       take: EXPORT_ROW_CAP,
     }),
     prisma.conversation.findMany({
-      where: { companyId, channel: "whatsapp", createdAt: { gte: fromDate, lte: toDate } },
+      where: { companyId, channel: waChannelWhere(), createdAt: { gte: fromDate, lte: toDate } },
       select: {
         createdAt: true,
         status: true,
