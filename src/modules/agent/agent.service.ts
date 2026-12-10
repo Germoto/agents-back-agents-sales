@@ -41,7 +41,7 @@ import { readReceiptImage } from "./receipt-vision";
 import { describeSticker } from "./sticker-vision";
 import { fulfillPendingDeliveryEmail } from "./email-delivery";
 import { NO_RETRY_SOURCES } from "./delivery-policy";
-import { runAgentTurn, isInternalNote, disownsPreviousMessage, stripDisownSentences, recordTurnLog } from "./agent-runtime";
+import { runAgentTurn, isInternalNote, stripAnswerLabel, disownsPreviousMessage, stripDisownSentences, recordTurnLog } from "./agent-runtime";
 import { deliver, flushOutbox, gapMsFor, sleep } from "./delivery";
 import { alertAiProviderFailure, notifyAiProviderRecovered } from "./ai-alerts";
 import { notifyHumanChatMessage } from "./human-chat-alert";
@@ -1023,6 +1023,8 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
 
   // Enviar y registrar el texto final (tras una pausa si ya se envió algo, para
   // que llegue DESPUÉS de la multimedia).
+  // Red final: una etiqueta «Respuesta:» con la nota del modelo arriba tampoco sale.
+  if (finalText) finalText = stripAnswerLabel(finalText);
   // Red final: un comentario interno del modelo NUNCA llega al cliente.
   if (finalText && isInternalNote(finalText)) {
     console.warn(`[agent] nota interna descartada (convo=${conversationId}): ${finalText.slice(0, 200)}`);

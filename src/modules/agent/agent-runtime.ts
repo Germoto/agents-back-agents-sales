@@ -466,13 +466,184 @@ export function finalReply(text: string | null | undefined): string {
   }
   // Variantes propias del modelo para "no digo nada": equivalen al token (sin reintento,
   // que solo provocaría un cierre repetido). Las líneas-nota sueltas se quitan del mensaje.
-  const t = stripNoteLines(stripHistoryTags(raw));
-  if (t !== raw) console.warn(`[agent] nota interna quitada del texto: ${raw.slice(0, 160)}`);
+  // Nota para sí mismo + etiqueta «Respuesta:» + mensaje: solo sale lo que va tras la etiqueta.
+  const unlabeled = stripAnswerLabel(stripHistoryTags(raw));
+  if (unlabeled !== stripHistoryTags(raw)) console.warn(`[agent] etiqueta de respuesta: se quitó lo de arriba y sale solo el mensaje: ${raw.slice(0, 160)}`);
+  const t = stripNoteLines(unlabeled);
+  if (t !== unlabeled) console.warn(`[agent] nota interna quitada del texto: ${raw.slice(0, 160)}`);
   if (isBareNote(t) || isEmptyPhrase(t)) {
     console.warn(`[agent] respuesta-nota tratada como sin respuesta: ${t.slice(0, 160)}`);
     return "";
   }
   return t;
+}
+
+const ANSWER_LABEL_NOUN = "(?:respuesta|mensaje)(?: final)?(?: (?:al|para el|para la|del) (?:cliente|clienta|usuario))?";
+/** Línea que es SOLO una etiqueta de respuesta: «Respuesta:», «**Mensaje al cliente:**». */
+const ANSWER_LABEL_LINE_RE = new RegExp(`^[\\s*_#>\\-]*${ANSWER_LABEL_NOUN}[\\s*_]*:[\\s*_]*$`, "i");
+/** Etiqueta y mensaje en la misma línea: «Respuesta: no como tal…». Un «Mensaje:» a secas no cuenta. */
+const ANSWER_LABEL_INLINE_RE = new RegExp(
+  "^[\\s*_#>\\-]*(?:respuesta(?: final)?(?: (?:al|para el|para la) (?:cliente|clienta|usuario))?|mensaje (?:final|(?:al|para el|para la) (?:cliente|clienta|usuario)))[*_]*:[*_]*\\s+(\\S.*)$",
+  "i",
+);
+
+/**
+ * El modelo a veces escribe su nota mental, luego una etiqueta («Respuesta:») y debajo el
+ * mensaje real (pasó en prod: «Ninguna búsqueda encontró… Lo honesto: no está en el pack.
+ * \n\nRespuesta:\n\nno como tal no trae…»). Regla de forma: un vendedor no le escribe a su
+ * cliente una línea que sea solo «Respuesta:», así que lo que va debajo es el mensaje y lo
+ * de arriba no sale. Si debajo no hay nada, el texto no se toca. Puro.
+ */
+export function stripAnswerLabel(text: string): string {
+  const lines = text.split("\n");
+  let textBefore = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (ANSWER_LABEL_LINE_RE.test(lines[i])) {
+      const rest = lines.slice(i + 1).join("\n").trim();
+      return rest ? rest : text;
+    }
+    if (textBefore) {
+      const inline = lines[i].match(ANSWER_LABEL_INLINE_RE);
+      if (inline) return [inline[1], ...lines.slice(i + 1)].join("\n").trim();
+    }
+    if (/\p{L}{2,}/u.test(lines[i])) textBefore = true;
+  }
+  return text;
+}
+
+const START_TOOL = "marcar_inicio";
+/** Tope de líneas que se revisan; un texto más largo no se consulta. */
+const REASONING_MAX_LINES = 40;
+/** Si la revisión demora más que esto, el texto sale como está. */
+const REASONING_TIMEOUT_MS = 8_000;
+/** Revisiones como máximo por turno (el turno puede reescribir su texto varias veces). */
+const REASONING_MAX_CHECKS = 3;
+
+/** Líneas con contenido del texto, en orden. Puro. */
+export function contentLines(text: string | null | undefined): string[] {
+  return (text ?? "").split("\n").filter((l) => /\S/.test(l));
+}
+
+/**
+ * ¿Vale la pena preguntarle a la IA dónde empieza el mensaje? Filtro por la forma, nunca
+ * por frases: solo los textos de dos o más líneas pueden traer una nota arriba y el
+ * mensaje abajo. Uno de una sola línea no se consulta. Puro.
+ */
+export function reasoningCheckApplies(text: string | null | undefined): boolean {
+  const n = contentLines(text).length;
+  return n >= 2 && n <= REASONING_MAX_LINES;
+}
+
+/**
+ * Lee lo que devolvió la revisión. SOLO vale la llamada a la herramienta: el texto que el
+ * modelo escriba se ignora por completo. Devuelve la primera línea que es para el cliente
+ * (2…total), 0 si ninguna lo es, o null si no hay nada que cambiar (1, dato inválido). Puro.
+ */
+export function parseMessageStart(
+  res: { content?: unknown; toolCalls?: Array<{ function: { name: string; arguments: string } }> } | null | undefined,
+  total: number,
+): number | null {
+  const call = (res?.toolCalls ?? []).find((c) => c.function.name === START_TOOL);
+  if (!call) return null;
+  let args: Record<string, unknown> = {};
+  try {
+    args = JSON.parse(call.function.arguments || "{}");
+  } catch {
+    return null;
+  }
+  const n = args.primera_linea_para_el_cliente;
+  if (typeof n !== "number" || !Number.isInteger(n)) return null;
+  if (n === 0) return 0;
+  if (n < 2 || n > total) return null;
+  return n;
+}
+
+/** El texto desde su línea con contenido número `start` (1 = todo). Puro. */
+export function cutFromLine(text: string, start: number): string {
+  const lines = text.split("\n");
+  let seen = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (!/\S/.test(lines[i])) continue;
+    seen++;
+    if (seen === start) return lines.slice(i).join("\n").trim();
+  }
+  return text;
+}
+
+type ReasoningCut = { kind: "same" } | { kind: "cut"; text: string; removed: string } | { kind: "all" };
+
+/**
+ * Nota mental arriba y mensaje abajo, sin etiqueta (pasó en prod: «Hay una pregunta
+ * pendiente: el cliente pregunta… Respondo brevemente.\n\nEso lo ves después de pagar…»).
+ * Consulta APARTE del turno (no comparte mensajes ni outbox con él): la IA solo señala
+ * desde qué línea empieza el mensaje para el cliente y el sistema corta lo de arriba. La
+ * IA nunca reescribe el mensaje. Ante error, demora o duda, el texto sale como está.
+ */
+export async function reasoningCut(ctx: TurnContext, text: string, customerText: string, budget: { used: number }): Promise<ReasoningCut> {
+  const apiKey = ctx.config.openai.apiKey;
+  if (!apiKey || !reasoningCheckApplies(text) || budget.used >= REASONING_MAX_CHECKS) return { kind: "same" };
+  budget.used++;
+  const lines = contentLines(text);
+  const numbered = lines.map((l, i) => `${i + 1}. ${l.trim().slice(0, 300)}`).join("\n");
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const res = await Promise.race([
+      chatCompletion({
+        apiKey,
+        model: ctx.config.openai.model,
+        baseUrl: ctx.config.openai.baseUrl,
+        temperature: 0,
+        maxTokens: 100,
+        messages: [
+          {
+            role: "system",
+            content:
+              `Revisas el texto que un vendedor está por enviarle a su cliente por WhatsApp, numerado por líneas. Tu única tarea es llamar a la herramienta ${START_TOOL}; no escribas texto. ` +
+              "A veces las primeras líneas NO son para el cliente: son notas del vendedor para sí mismo (resume lo que pidió el cliente o habla de él en tercera persona, cuenta qué buscó o qué no encontró, decide qué va a hacer o cómo va a responder). " +
+              "Indica el número de la PRIMERA línea que sí es parte del mensaje para el cliente. " +
+              "Si todo el texto es para el cliente, responde 1. Si ninguna línea es para el cliente, responde 0. Si tienes duda, responde 1. " +
+              "Un saludo, una explicación del producto, un precio, una lista o una pregunta al cliente SÍ son para el cliente.",
+          },
+          {
+            role: "user",
+            content: `Último mensaje del cliente: ${customerText.trim().slice(0, 400) || "(sin texto)"}\n\nTexto a enviar:\n${numbered}`,
+          },
+        ],
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: START_TOOL,
+              description: "Marca desde qué línea empieza el mensaje para el cliente.",
+              parameters: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  primera_linea_para_el_cliente: { type: "integer", description: `Entre 0 y ${lines.length}. 1 = todo es para el cliente; 0 = nada lo es.` },
+                },
+                required: ["primera_linea_para_el_cliente"],
+              },
+            },
+          },
+        ],
+        toolChoice: { type: "function", function: { name: START_TOOL } },
+      }),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), REASONING_TIMEOUT_MS);
+      }),
+    ]);
+    const start = parseMessageStart(res, lines.length);
+    if (start === null) return { kind: "same" };
+    if (start === 0) return { kind: "all" };
+    const kept = cutFromLine(text, start);
+    if (!/\p{L}{2,}/u.test(kept) || kept === text) return { kind: "same" };
+    return { kind: "cut", text: kept, removed: lines.slice(0, start - 1).join(" ").slice(0, 160) };
+  } catch (err) {
+    console.warn("[agent] revisión del texto final: falló (el texto sale como está):", err instanceof Error ? err.message : err);
+    return { kind: "same" };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**
@@ -906,6 +1077,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
   const pendingQuestion = trailingAssistant ? pendingCustomerQuestion(history) : null;
   let questionRetried = false;
   let internalNoteRetried = false;
+  const reasoningBudget = { used: 0 };
   let toolNameRetried = false;
   let disownRetried = false;
   // Alcance de acciones externas por anuncio: el anuncio de origen del cliente se carga
@@ -976,6 +1148,31 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
     // mensaje con el genérico "tuve un problema".
     let final = finalReply(res.content);
     const silent = choseSilence(res.content);
+    // Nota mental pegada al mensaje: primero la etiqueta «Respuesta:» (ya resuelta en
+    // finalReply) y luego la revisión aparte que marca dónde empieza el mensaje. Va antes
+    // de las demás guardias para que todas trabajen sobre el texto que de verdad saldría.
+    if (final && typeof res.content === "string" && stripAnswerLabel(res.content.trim()) !== res.content.trim()) {
+      (ctx.guardEvents ??= []).push("razonamiento quitado del texto: traía una etiqueta de respuesta y salió solo el mensaje");
+    }
+    if (final) {
+      const cut = await reasoningCut(ctx, final, inboundText, reasoningBudget);
+      if (cut.kind === "cut") {
+        (ctx.guardEvents ??= []).push(`razonamiento quitado del texto: «${cut.removed}»`);
+        console.warn(`[agent] razonamiento quitado del texto final convo=${ctx.conversationId}: ${cut.removed}`);
+        final = cut.text;
+      } else if (cut.kind === "all") {
+        // Nada del texto era para el cliente: mismo camino que un comentario interno.
+        if (!internalNoteRetried) {
+          internalNoteRetried = true;
+          (ctx.guardEvents ??= []).push(`comentario interno en el texto: no se envió y se le pidió al modelo reescribir («${final.slice(0, 160)}»)`);
+          console.warn(`[agent] texto final sin mensaje para el cliente (reintento) convo=${ctx.conversationId}: ${final.slice(0, 160)}`);
+          messages.push({ role: "user", content: INTERNAL_NOTE_RETRY });
+          continue;
+        }
+        console.warn(`[agent] texto final sin mensaje para el cliente descartado tras reintento convo=${ctx.conversationId}: ${final.slice(0, 160)}`);
+        return "";
+      }
+    }
     // Freno del cierre repetido: en el turno que corre porque el cliente escribió durante
     // la respuesta, un texto igual a uno que el bot ya envió no sale otra vez.
     if (trailingAssistant && final && repeatsRecentBotText(final, history)) {
@@ -1172,6 +1369,17 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
   }).catch(() => null);
 
   let closingText = finalReply(closing?.content);
+  if (closingText) {
+    const cut = await reasoningCut(ctx, closingText, inboundText, reasoningBudget);
+    if (cut.kind === "cut") {
+      (ctx.guardEvents ??= []).push(`razonamiento quitado del texto: «${cut.removed}»`);
+      console.warn(`[agent] razonamiento quitado del texto final (cierre) convo=${ctx.conversationId}: ${cut.removed}`);
+      closingText = cut.text;
+    } else if (cut.kind === "all") {
+      console.warn(`[agent] texto final sin mensaje para el cliente descartado en el cierre convo=${ctx.conversationId}: ${closingText.slice(0, 160)}`);
+      return "";
+    }
+  }
   const closingLeak = closingText ? leakedToolNames(closingText, toolNames) : [];
   if (closingLeak.length) {
     (ctx.guardEvents ??= []).push(`nombre interno descartado (${closingLeak.join(", ")}): se quitó la frase`);
