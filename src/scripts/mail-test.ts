@@ -5,6 +5,7 @@
  * Primero conecta y se autentica; luego envía un correo. Nunca imprime la contraseña.
  */
 import { mailerInfo, sendMail, verifyMailer } from "../lib/mailer";
+import { flushSentCopies, sentCopyInfo } from "../lib/mail-sent-copy";
 
 async function main() {
   const to = (process.argv[2] ?? "").trim();
@@ -19,6 +20,8 @@ async function main() {
   console.log(`  contraseña ${info.claveDefinida ? "definida" : "NO definida"}`);
   console.log(`  remitente  ${info.remitente || "(vacío)"}`);
   console.log(`  replyTo    ${info.replyTo ?? "(ninguno)"}`);
+  const copy = sentCopyInfo();
+  console.log(`  enviados   ${copy.enabled ? `copia por IMAP en ${copy.host}:${copy.port}, carpeta ${copy.carpeta}` : "sin copia (MAIL_SAVE_SENT apagado)"}`);
 
   console.log("\n1/2 Conexión y autenticación…");
   await verifyMailer();
@@ -33,6 +36,11 @@ async function main() {
     text: `Este es un correo de prueba de FlowApp. Si lo recibiste, el envío por ${info.host} funciona. Enviado ${when}`,
   });
   console.log("    OK: el servidor aceptó el correo. Revisa la bandeja (y spam) del destino.");
+  if (copy.enabled) {
+    // La copia va aparte del envío: aquí se espera para no cortar el proceso antes.
+    await flushSentCopies();
+    console.log(`    Copia en enviados: carpeta ${sentCopyInfo().carpeta}. Si falló, el motivo sale arriba como aviso de [mailer].`);
+  }
 }
 
 main().then(

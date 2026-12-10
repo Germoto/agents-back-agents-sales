@@ -12,7 +12,10 @@
  */
 
 import nodemailer, { type Transporter } from "nodemailer";
+import MailComposer from "nodemailer/lib/mail-composer";
+import type Mail from "nodemailer/lib/mailer";
 import { env } from "../config/env";
+import { queueSentCopy, sentCopyEnabled } from "./mail-sent-copy";
 
 /** Si el servidor de correo no responde, se corta rápido en vez de colgar el flujo que envía. */
 const TIMEOUT_MS = 10_000;
@@ -109,7 +112,7 @@ export async function sendMail(opts: {
   if (!mailerEnabled()) return { skipped: true };
   const base = platformFrom();
   const name = opts.fromName || base.name;
-  await getTransport().sendMail({
+  const mail = {
     from: name ? { name, address: base.address } : base.address,
     to: opts.to,
     subject: opts.subject,
@@ -118,6 +121,34 @@ export async function sendMail(opts: {
     replyTo: opts.replyTo || env.SMTP_REPLY_TO || undefined,
     attachments: opts.attachments,
     icalEvent: opts.icalEvent ? { method: opts.icalEvent.method, content: opts.icalEvent.content } : undefined,
-  });
+  };
+
+  // Con copia en «Enviados»: el mensaje se arma una sola vez y esos mismos bytes son
+  // los que salen por SMTP y los que se suben al buzón. Si armarlo falla, se envía
+  // como siempre y sin copia.
+  const composed = sentCopyEnabled() ? await composeRaw(mail) : null;
+  if (!composed) {
+    await getTransport().sendMail(mail);
+    return { skipped: false };
+  }
+  await getTransport().sendMail({ envelope: composed.envelope, raw: composed.raw });
+  // Aparte del envío: no espera ni puede hacerlo fallar.
+  queueSentCopy(composed.raw);
   return { skipped: false };
+}
+
+/** Mensaje RFC822 completo y su sobre (remitente y destinatarios). null si no se pudo armar. */
+async function composeRaw(mail: Mail.Options): Promise<{ raw: Buffer; envelope: { from: string; to: string[] } } | null> {
+  try {
+    const node = new MailComposer(mail).compile();
+    const env0 = node.getEnvelope();
+    const raw = await node.build();
+    const from = typeof env0.from === "string" ? env0.from : "";
+    const to = (env0.to ?? []).filter(Boolean);
+    if (!from || !to.length || !raw.length) return null;
+    return { raw, envelope: { from, to } };
+  } catch (err) {
+    console.warn("[mailer] no se pudo preparar la copia en enviados; el correo se envía igual:", err instanceof Error ? err.message : err);
+    return null;
+  }
 }

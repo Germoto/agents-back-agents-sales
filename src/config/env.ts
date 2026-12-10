@@ -92,6 +92,14 @@ const envSchema = z.object({
   MAIL_FROM: z.string().optional().default(""),
   // A dónde van las respuestas (opcional). Nunca se cambia el From para esto.
   SMTP_REPLY_TO: z.string().optional().default(""),
+  // Copia en «Enviados» del buzón por IMAP tras cada envío ("1" la enciende). Usa el
+  // usuario y la clave del SMTP. IMAP_HOST vacío = SMTP_HOST. IMAP_SENT_FOLDER vacío =
+  // se detecta la carpeta que el servidor marca como enviados.
+  MAIL_SAVE_SENT: z.string().default("0"),
+  IMAP_HOST: z.string().optional().default(""),
+  IMAP_PORT: z.coerce.number().int().positive().default(993),
+  IMAP_SECURE: z.string().default("1"),
+  IMAP_SENT_FOLDER: z.string().optional().default(""),
   // URL pública del panel (para botones en correos, ej. "Iniciar sesión").
   // Vacío = los correos van sin botón.
   FRONTEND_URL: z.string().optional().default(""),
