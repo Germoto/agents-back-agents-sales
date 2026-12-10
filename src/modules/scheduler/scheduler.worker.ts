@@ -9,6 +9,7 @@ import { Prisma, ScheduledMessageStatus, ScheduledMessageType } from "@prisma/cl
 import { prisma } from "../../lib/prisma";
 import { setCartUnitPrice } from "../agent/cart.service";
 import { loadWhatsappSender, sendText, sendMedia, mediaKindFor } from "../agent/outbound";
+import { companyHasLines, getLine, lineCanSend } from "../whatsapp-lines/lines.core";
 import { applyFirma } from "../agent/firma";
 import { recordMessage } from "../agent/conversation.service";
 import { NO_RETRY_SOURCES } from "../agent/delivery-policy";
@@ -146,6 +147,45 @@ type CompanyPace = {
   capSlotMs: number;
 };
 
+/** Cuánto se pospone un recordatorio cuya línea está caída o apagada, antes de volver a mirar. */
+const LINE_HOLD_MS = 10 * 60_000;
+
+/**
+ * Ritmo de UNA línea en un negocio con varias: cada número lleva su propia cuenta de la
+ * última hora (así entre todos se ponen al día). `lineId` null = la línea principal.
+ * Las campañas salen por la principal, así que el ritmo ×2 solo aplica ahí.
+ */
+async function getLinePace(companyId: string, lineId: string | null, key: string, now: Date, cache: Map<string, CompanyPace>): Promise<CompanyPace> {
+  const hit = cache.get(key);
+  if (hit) return hit;
+  const hourAgo = new Date(now.getTime() - 60 * 60_000);
+  const ofLine = lineId === null ? Prisma.sql`c."lineId" IS NULL` : Prisma.sql`c."lineId" = ${lineId}::uuid`;
+  const [rows, campaign] = await Promise.all([
+    prisma.$queryRaw<Array<{ n: bigint; oldest: Date | null }>>(Prisma.sql`
+      SELECT count(*) AS n, min(s."sentAt") AS oldest
+      FROM "ScheduledMessage" s
+      LEFT JOIN "Conversation" c ON c.id = s."conversationId"
+      WHERE s."companyId" = ${companyId}::uuid AND s.status = 'SENT' AND s."sentAt" >= ${hourAgo}
+        AND s.type NOT IN ('FLOW_TIMEOUT', 'PAYMENT_RECHECK') AND ${ofLine}`),
+    lineId === null
+      ? prisma.campaign.findFirst({
+          where: { companyId, status: "RUNNING", nextSendAt: { gte: new Date(now.getTime() - CAMPAIGN_ACTIVE_WINDOW_MS) } },
+          select: { id: true },
+        })
+      : Promise.resolve(null),
+  ]);
+  const oldest = rows[0]?.oldest ?? null;
+  const capResetMs = oldest ? new Date(oldest).getTime() + 60 * 60_000 : now.getTime() + 5 * 60_000;
+  const pace: CompanyPace = {
+    nextSlotMs: 0,
+    sentLastHour: Number(rows[0]?.n ?? 0),
+    campaignActive: Boolean(campaign),
+    capSlotMs: Math.max(capResetMs, now.getTime() + 60_000),
+  };
+  cache.set(key, pace);
+  return pace;
+}
+
 async function getCompanyPace(companyId: string, now: Date, cache: Map<string, CompanyPace>): Promise<CompanyPace> {
   const hit = cache.get(companyId);
   if (hit) return hit;
@@ -258,7 +298,18 @@ export async function processDue(): Promise<void> {
   const sentToCustomer = new Set<string>();
   // Revisiones con IA usadas hoy por empresa (se carga una vez por pasada y se va sumando).
   const aiReviewUsage = new Map<string, number>();
-  const stats = { sent: 0, paced: 0, capped: 0, spread: 0, cancelled: 0, failed: 0, collapsed: 0, expired: 0, aiSkipped: 0 };
+  const stats = { sent: 0, paced: 0, capped: 0, spread: 0, cancelled: 0, failed: 0, collapsed: 0, expired: 0, aiSkipped: 0, held: 0 };
+  // Varias líneas: línea de cada chat (se consulta una vez por pasada). En un negocio
+  // sin líneas adicionales esto devuelve null sin consultar nada y todo sigue como siempre.
+  const lineOfConvo = new Map<string, string | null>();
+  const lineIdOf = async (m: { companyId: string; conversationId: string | null }): Promise<string | null> => {
+    if (!m.conversationId || !(await companyHasLines(m.companyId))) return null;
+    if (!lineOfConvo.has(m.conversationId)) {
+      const c = await prisma.conversation.findUnique({ where: { id: m.conversationId }, select: { lineId: true } });
+      lineOfConvo.set(m.conversationId, c?.lineId ?? null);
+    }
+    return lineOfConvo.get(m.conversationId) ?? null;
+  };
 
   for (const msg of due) {
     const isInternal =
@@ -365,6 +416,33 @@ export async function processDue(): Promise<void> {
       }
     }
 
+    // Chat de una línea adicional: su recordatorio sale por esa línea o espera.
+    const lineId = await lineIdOf(msg);
+    const line = lineId ? await getLine(msg.companyId, lineId) : null;
+    // Clave de ritmo y de remitente: la empresa (como siempre) o la empresa + su línea.
+    const paceKey = lineId ? `${msg.companyId}:${lineId}` : msg.companyId;
+    if (!isInternal && lineId) {
+      if (!line || line.archivedAt) {
+        // La línea fue quitada: ya no hay por dónde escribirle a este chat.
+        await prisma.scheduledMessage.updateMany({
+          where: { id: msg.id, status: ScheduledMessageStatus.PENDING },
+          data: { status: ScheduledMessageStatus.CANCELLED, failureReason: "la línea de WhatsApp de este chat fue quitada" },
+        });
+        stats.cancelled += 1;
+        continue;
+      }
+      if (!lineCanSend(line) || !line.connected) {
+        // Línea caída o apagada: el recordatorio ESPERA. No sale por otro número y no se
+        // cancela; al reconectar la línea vuelve a salir con su propio ritmo.
+        await prisma.scheduledMessage.updateMany({
+          where: { id: msg.id, status: ScheduledMessageStatus.PENDING },
+          data: { sendAt: new Date(now.getTime() + LINE_HOLD_MS) },
+        });
+        stats.held += 1;
+        continue;
+      }
+    }
+
     // Anti-spam: si este cliente ya recibió un recordatorio visible en esta misma
     // pasada, no encimar el siguiente; reprogramarlo MIN_GAP_MS más tarde (sin
     // reclamarlo). En un tick posterior se reevalúa y vuelve a espaciarse si hace
@@ -385,8 +463,12 @@ export async function processDue(): Promise<void> {
     let pace: CompanyPace | null = null;
     if (!keepExactTime) {
       const qc = await getQuietConfig(msg.companyId, quietCache);
-      pace = await getCompanyPace(msg.companyId, now, paceCache);
-      if (pace.sentLastHour >= qc.pacing.maxPerHour) {
+      // Con varias líneas cada número lleva su cuenta y su tope; sin ellas, la de la empresa.
+      pace = (await companyHasLines(msg.companyId))
+        ? await getLinePace(msg.companyId, lineId, paceKey, now, paceCache)
+        : await getCompanyPace(msg.companyId, now, paceCache);
+      const maxPerHour = line?.maxPerHour ?? qc.pacing.maxPerHour;
+      if (pace.sentLastHour >= maxPerHour) {
         // Tope alcanzado: a slots SECUENCIALES desde que se libera la hora (antes
         // era +5-15 min al azar y la cola perdía el orden).
         await prisma.scheduledMessage.updateMany({
@@ -461,10 +543,10 @@ export async function processDue(): Promise<void> {
         }
       }
 
-      if (!senderCache.has(msg.companyId)) {
-        senderCache.set(msg.companyId, await loadWhatsappSender(msg.companyId));
+      if (!senderCache.has(paceKey)) {
+        senderCache.set(paceKey, await loadWhatsappSender(msg.companyId, lineId ? { lineId } : undefined));
       }
-      const sender = senderCache.get(msg.companyId);
+      const sender = senderCache.get(paceKey);
       if (!sender) throw new Error("empresa sin WhatsappConfig activa");
 
       const to = msg.customer.phone.replace(/\D/g, "");
@@ -635,9 +717,9 @@ export async function processDue(): Promise<void> {
     }
   }
 
-  if (stats.sent || stats.paced || stats.capped || stats.spread || stats.failed || stats.collapsed || stats.expired || stats.aiSkipped) {
+  if (stats.sent || stats.paced || stats.capped || stats.spread || stats.failed || stats.collapsed || stats.expired || stats.aiSkipped || stats.held) {
     console.log(
-      `[scheduler] pasada due=${due.length} enviados=${stats.sent} pacing=${stats.paced} tope=${stats.capped} dispersados=${stats.spread} cancelados=${stats.cancelled} colapsados=${stats.collapsed} vencidos=${stats.expired} omitidosIA=${stats.aiSkipped} fallidos=${stats.failed}`,
+      `[scheduler] pasada due=${due.length} enviados=${stats.sent}${stats.held ? ` en-espera-por-linea=${stats.held}` : ""} pacing=${stats.paced} tope=${stats.capped} dispersados=${stats.spread} cancelados=${stats.cancelled} colapsados=${stats.collapsed} vencidos=${stats.expired} omitidosIA=${stats.aiSkipped} fallidos=${stats.failed}`,
     );
   }
 
