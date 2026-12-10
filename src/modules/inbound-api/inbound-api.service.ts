@@ -15,7 +15,7 @@ import { scheduleManualReminder, sendHumanMedia, sendHumanReply, setBotPaused, s
 import { cancelRemindersByIds } from "../scheduler/scheduler.service";
 import { getOrderDetail, updateOrderShipping, updateOrderStatus } from "../orders/orders.service";
 import { applyCrmAndTagActions } from "../crm/crm.service";
-import { chatChannelsOf } from "../whatsapp-lines/lines.core";
+import { channelForLineRef, chatChannelsOf, companyHasLines, listLines } from "../whatsapp-lines/lines.core";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -57,10 +57,18 @@ export async function resolveCustomer(companyId: string, ref: ClienteRef) {
 }
 
 /** Cliente + su conversación más reciente (WhatsApp o chat web). */
-export async function resolveChat(companyId: string, ref: ClienteRef) {
+export async function resolveChat(companyId: string, ref: ClienteRef, linea?: string | null) {
   const customer = await resolveCustomer(companyId, ref);
+  // `linea` (nombre, id o «principal») elige entre los chats del cliente cuando el negocio
+  // tiene varias líneas. Sin ella, o sin líneas adicionales, su chat más reciente.
+  let channels = await chatChannelsOf(companyId);
+  if (linea?.trim() && (await companyHasLines(companyId))) {
+    const channel = channelForLineRef(await listLines(companyId), linea);
+    if (!channel) throw new AppError("No existe una línea de WhatsApp con ese nombre. Usa el nombre de la línea o «principal».", 422);
+    channels = [channel];
+  }
   const convo = await prisma.conversation.findFirst({
-    where: { companyId, customerId: customer.id, channel: { in: await chatChannelsOf(companyId) } },
+    where: { companyId, customerId: customer.id, channel: { in: channels } },
     orderBy: { lastMessageAt: "desc" },
     select: { id: true, channel: true, botPaused: true, status: true },
   });
@@ -86,6 +94,8 @@ const mediaUrlSchema = z.string().trim().max(1000).regex(/^https:\/\/\S+$/i, "me
 export const sendMessageSchema = z
   .object({
     cliente: clienteRefSchema,
+    /** Línea de WhatsApp (nombre o «principal») cuando el cliente tiene chat en varias. */
+    linea: z.string().trim().max(80).optional(),
     texto: z.string().trim().max(3500).optional(),
     mediaUrl: mediaUrlSchema,
     nombreArchivo: z.string().trim().max(120).optional(),
@@ -95,7 +105,7 @@ export const sendMessageSchema = z
   .refine((v) => Boolean(v.texto || v.mediaUrl), "Indica texto y/o mediaUrl");
 
 export async function apiSendMessage(companyId: string, input: z.infer<typeof sendMessageSchema>) {
-  const { customer, convo } = await resolveChat(companyId, input.cliente);
+  const { customer, convo } = await resolveChat(companyId, input.cliente, input.linea);
   if (convo.status === "CLOSED") throw new AppError("La conversación está cerrada", 409);
   const provider = convo.channel === "web" ? ("WEB" as const) : (await loadWhatsappSender(companyId))?.provider ?? null;
   if (!provider) throw new AppError("El negocio no tiene un WhatsApp activo para enviar", 409);

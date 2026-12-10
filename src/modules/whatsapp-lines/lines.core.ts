@@ -8,7 +8,7 @@
  */
 
 import { prisma } from "../../lib/prisma";
-import { WA_CHANNEL, lineChannel } from "../../lib/wa-channel";
+import { WA_CHANNEL, isWhatsappChannel, lineChannel, lineIdOfChannel } from "../../lib/wa-channel";
 
 export type LineRow = {
   id: string;
@@ -119,6 +119,33 @@ export async function chatChannelsOf(companyId: string): Promise<string[]> {
 export async function getLine(companyId: string, lineId: string | null | undefined): Promise<LineRow | null> {
   if (!lineId) return null;
   return (await load(companyId)).lines.find((l) => l.id === lineId) ?? null;
+}
+
+/** Nombre de la línea principal en textos e integraciones. */
+export const MAIN_LINE_LABEL = "Principal";
+
+/**
+ * Nombre y número de la línea de un chat, para integraciones y avisos. null cuando el
+ * negocio no usa líneas adicionales o el chat no es de WhatsApp: ahí no hay nada que decir.
+ */
+export async function lineInfoOfChannel(companyId: string, channel: string | null | undefined): Promise<{ label: string; phone: string | null } | null> {
+  if (!isWhatsappChannel(channel) || !(await companyHasLines(companyId))) return null;
+  const lineId = lineIdOfChannel(channel);
+  if (!lineId) return { label: MAIN_LINE_LABEL, phone: null };
+  const line = await getLine(companyId, lineId);
+  return { label: line?.label ?? "Línea quitada", phone: line?.phone ?? null };
+}
+
+/**
+ * Línea que nombra un sistema externo o el Copiloto: por id, por nombre (sin distinguir
+ * mayúsculas) o «principal». Devuelve el canal del chat, o null si no existe. Puro.
+ */
+export function channelForLineRef(lines: LineRow[], ref: string): string | null {
+  const wanted = ref.trim().toLowerCase();
+  if (!wanted) return null;
+  if (wanted === "principal" || wanted === "main") return WA_CHANNEL;
+  const line = lines.find((l) => !l.archivedAt && (l.id === wanted || l.label.trim().toLowerCase() === wanted));
+  return line ? lineChannel(line.id) : null;
 }
 
 /**

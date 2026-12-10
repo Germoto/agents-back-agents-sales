@@ -1,4 +1,6 @@
 import crypto from "crypto";
+import { publicChannel } from "../../lib/wa-channel";
+import { lineInfoOfChannel } from "../whatsapp-lines/lines.core";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
@@ -520,6 +522,8 @@ export function contextVarsFrom(input: {
   messageId?: string | null;
   phone?: string | null;
   waIsLid?: boolean | null;
+  /** Línea de WhatsApp del chat (solo en negocios con líneas adicionales). */
+  line?: { label: string; phone: string | null } | null;
   now?: Date;
 }): FlatVars {
   const tz = input.timezone?.trim() || "America/Lima";
@@ -529,7 +533,10 @@ export function contextVarsFrom(input: {
   return {
     mensajeId: input.messageId ?? "",
     negocioId: input.companyId ?? "",
-    canal: input.channel?.trim() || "whatsapp",
+    canal: publicChannel(input.channel),
+    // Línea de WhatsApp por la que habla el cliente; vacío si el negocio tiene un solo número.
+    linea: input.line?.label ?? "",
+    lineaNumero: input.line?.phone ?? "",
     telefonoE164: valid ? `+${digits}` : "",
     telefonoValido: valid ? "true" : "false",
     fechaHoy: date,
@@ -555,6 +562,7 @@ export async function contextVars(input: { companyId: string; conversationId?: s
       companyId: input.companyId,
       timezone: input.timezone ?? company?.timezone ?? null,
       channel: convo?.channel ?? null,
+      line: convo ? await lineInfoOfChannel(input.companyId, convo.channel) : null,
       messageId: convo?.lastInboundId ?? null,
       phone: customer?.phone ?? null,
       waIsLid: customer?.waIsLid ?? null,

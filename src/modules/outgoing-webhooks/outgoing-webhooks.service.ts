@@ -16,6 +16,8 @@
  *  - El id del evento se repite en cada reintento (idempotencia en el destino).
  *  - Anti-bucles: una acción ejecutada por un evento no vuelve a emitir eventos.
  */
+import { publicChannel } from "../../lib/wa-channel";
+import { lineInfoOfChannel } from "../whatsapp-lines/lines.core";
 import crypto from "crypto";
 import { AsyncLocalStorage } from "async_hooks";
 import { Prisma } from "@prisma/client";
@@ -167,7 +169,11 @@ async function buildPayload(companyId: string, eventId: string, event: WebhookEv
       origen: receipt.source ?? null,
     };
   }
-  if (convo) payload.chat = { conversacionId: convo.id, canal: convo.channel };
+  if (convo) {
+    // Con líneas adicionales se agrega por qué número habló el cliente (campos nuevos).
+    const line = await lineInfoOfChannel(companyId, convo.channel);
+    payload.chat = { conversacionId: convo.id, canal: publicChannel(convo.channel), ...(line ? { linea: line.label, lineaNumero: line.phone } : {}) };
+  }
   if (refs.extra && Object.keys(refs.extra).length) payload.datos = refs.extra;
   return payload;
 }

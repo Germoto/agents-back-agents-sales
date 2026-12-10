@@ -29,6 +29,14 @@ export function lineIdOfChannel(channel: string | null | undefined): string | nu
 }
 
 /**
+ * Canal tal como se muestra hacia afuera (webhooks, variables, API): un chat de una
+ * línea adicional sigue siendo "whatsapp"; el identificador interno no sale. Puro.
+ */
+export function publicChannel(channel: string | null | undefined): string {
+  return isWhatsappChannel(channel) ? WA_CHANNEL : (channel ?? "").trim() || WA_CHANNEL;
+}
+
+/**
  * Filtro de Prisma para «chats de WhatsApp de cualquier línea». Reemplaza a
  * `channel: "whatsapp"` en las consultas que deben ver todas las líneas.
  */
