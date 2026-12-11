@@ -328,6 +328,10 @@ export async function buildBotConfig(companyId: string, account?: string) {
       advanceChargeMessage: paymentConfig.advanceChargeMessage,
       receiptReviewMode: paymentConfig.receiptReviewMode === "OWNER" ? "OWNER" : "AUTO",
       receiptReviewMessage: paymentConfig.receiptReviewMessage,
+      // Modo ausente (apagado por defecto): ver awayModeActive en payment-methods.ts.
+      awayMode: paymentConfig.awayMode,
+      awayMessage: paymentConfig.awayMessage,
+      awayUntil: paymentConfig.awayUntil,
       // Mercado Pago: el token viaja CIFRADO tal como está en BD; se descifra
       // recién al crear la preference (agent-tools) para no exponerlo en logs.
       mp: {

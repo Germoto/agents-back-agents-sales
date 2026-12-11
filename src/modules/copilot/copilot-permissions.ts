@@ -79,6 +79,9 @@ export function isReadCall(name: string, args: Args): boolean {
     case "configurar_llamadas_whatsapp":
       // Sin `rechazar` solo muestra el ajuste.
       return typeof args.rechazar !== "boolean";
+    case "modo_ausente_pagos":
+      // Sin argumentos solo muestra el estado.
+      return typeof args.activar !== "boolean" && args.mensaje === undefined && args.hasta === undefined;
     case "precio_especial_cliente":
       // Sin `precio` ni `quitar` solo muestra el vigente.
       return args.quitar !== true && (args.precio === undefined || args.precio === null);

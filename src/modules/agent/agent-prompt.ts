@@ -16,7 +16,7 @@ import { SPOKEN_RULE, pronunciationsLine } from "../voice/voice-speech";
 import { emailDeliveryAvailable, crmToolAvailable, groupToolAvailable, stickerToolAvailable, voiceToolAvailable, driveSearchAvailable, productsWithDrive, agentHttpActionsOf, postponeAvailable, shippingOf, agencySearchAvailable, type AgentHttpAction } from "./agent-tools";
 import { describeShippingConfig, type ShippingConfig } from "../shipping/shipping-config";
 import { activePostpone, formatPostponeDate } from "../scheduler/smart-followup";
-import { mpChatOn, mpLinkOnRequest, ownerReviewsPayments } from "./payment-methods";
+import { awayModeActive, awayPaymentWaiting, mpChatOn, mpLinkOnRequest, ownerReviewsPayments } from "./payment-methods";
 import { deliveryDriveRefs, driveSearchEnabled } from "../../lib/google-drive";
 import { symbolFor } from "../../lib/currency";
 
@@ -555,19 +555,23 @@ const AUTO_VALIDATION_RULES = [
 const OWNER_REVIEW_RULE =
   "- PAGOS REVISADOS POR EL DUEÑO (este negocio NO valida pagos automáticamente): cuando el cliente confirme que quiere comprar, usa enviar_metodos_pago (esa herramienta ya le envía el monto y los datos de pago). Cuando el cliente AFIRME que ya pagó (ya pagué, ya te yapeé, ya hice la transferencia) o mande su comprobante, llama a reportar_pago UNA sola vez: la herramienta le responde al cliente, avisa al dueño y pasa el chat a un asesor; deja tu texto final VACÍO. NUNCA pidas el nombre del titular, un código ni otra captura, y NUNCA digas que el pago está validado, aprobado o confirmado: eso lo confirma el dueño. La herramienta validar_pago NO existe en este negocio: donde otra regla diga validar_pago o 'valida el pago', usa reportar_pago. Que el cliente diga que pagará MÁS TARDE o suelte un ok/listo de simple acuse NO es un pago: no llames a reportar_pago; respóndele en una línea y queda atento. Entrega (entregar_producto) solo cuando el estado sea PAGADO.";
 
-/** «La reviso yo»: cambia las reglas de validación automática por la de reportar el pago al dueño. */
-function ownerReviewPrompt(prompt: string): string {
+/** Regla del modo ausente: el pago se registra y espera; el agente sigue atendiendo y nunca entrega. */
+export const AWAY_REVIEW_RULE =
+  "- MODO AUSENTE (el dueño está de viaje o sin conexión y HOY no se pueden validar pagos): sigue vendiendo normal; cuando el cliente confirme que quiere comprar, usa enviar_metodos_pago. Cuando el cliente AFIRME que ya pagó o mande su comprobante, llama a reportar_pago UNA sola vez: la herramienta registra el pago y le envía al cliente el mensaje de ausencia; deja tu texto final VACÍO. NUNCA pidas el nombre del titular, un código ni otra captura, NUNCA digas que el pago está validado, aprobado o confirmado, y NUNCA entregues ni prometas una hora exacta de entrega: el acceso se entrega solo cuando el pago quede validado. Si después el cliente pregunta por su acceso o se impacienta, respóndele corto y con calma: su pago ya quedó registrado, se confirma apenas vuelva la conexión y el acceso le llega por este mismo chat; no pases el chat a un asesor por ese motivo. La herramienta validar_pago NO está disponible ahora: donde otra regla diga validar_pago o 'valida el pago', usa reportar_pago. Que el cliente diga que pagará MÁS TARDE o suelte un ok/listo de simple acuse NO es un pago.";
+
+/** «La reviso yo» y modo ausente: cambian las reglas de validación automática por la de reportar el pago. */
+function ownerReviewPrompt(prompt: string, rule: string = OWNER_REVIEW_RULE): string {
   let placed = false;
   const out: string[] = [];
   for (const line of prompt.split("\n")) {
     if (AUTO_VALIDATION_RULES.some((prefix) => line.startsWith(prefix))) {
-      if (!placed) out.push(OWNER_REVIEW_RULE);
+      if (!placed) out.push(rule);
       placed = true;
       continue;
     }
     out.push(line);
   }
-  if (!placed) out.push(OWNER_REVIEW_RULE);
+  if (!placed) out.push(rule);
   return out.join("\n");
 }
 
@@ -946,5 +950,15 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
         ]
       : []),
   ].join("\n");
-  return ownerReviewsPayments(config.payment) ? ownerReviewPrompt(prompt) : prompt;
+  const withRule = awayModeActive(config.payment)
+    ? ownerReviewPrompt(prompt, AWAY_REVIEW_RULE)
+    : ownerReviewsPayments(config.payment)
+      ? ownerReviewPrompt(prompt)
+      : prompt;
+  // Este cliente pagó con el modo ausente y su pago sigue sin validar.
+  return awayPaymentWaiting(state) ? `${withRule}\n${AWAY_WAITING_NOTE}` : withRule;
 }
+
+/** Nota del chat cuyo pago quedó en espera por el modo ausente. */
+export const AWAY_WAITING_NOTE =
+  "- PAGO EN ESPERA DE ESTE CLIENTE: ya avisó de su pago mientras el dueño estaba ausente y quedó REGISTRADO, pero todavía NO está validado. No le ofrezcas comprar de nuevo ni le insistas con la venta. No entregues nada hasta que el estado sea PAGADO. Si pregunta, dile que su pago está registrado y que el acceso le llega por este chat apenas se confirme.";

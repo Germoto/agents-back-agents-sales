@@ -6,6 +6,7 @@
  * Reemplaza por completo el workflow de n8n.
  */
 
+import { awayPaymentWaiting } from "./payment-methods";
 import { PERSON_OFFER_SOURCES, noteAdvisorMessage } from "./advisor-offer";
 import { Prisma, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
@@ -1183,12 +1184,16 @@ async function getCustomerName(customerId: string): Promise<string> {
  * asesor humano (pausa el bot, avisa al admin con la imagen) y tranquiliza al
  * cliente. Best-effort: nunca lanza.
  */
-export async function recheckPayment(msg: {
-  companyId: string;
-  customerId: string;
-  conversationId: string | null;
-  metadata: unknown;
-}): Promise<void> {
+export async function recheckPayment(
+  msg: {
+    companyId: string;
+    customerId: string;
+    conversationId: string | null;
+    metadata: unknown;
+  },
+  /** `onMiss: "wait"` (modo ausente): si el pago no aparece no se deriva ni se toca nada. */
+  opts: { onMiss?: "handoff" | "wait" } = {},
+): Promise<void> {
   try {
     if (!msg.conversationId) return;
     const conversationId = msg.conversationId;
@@ -1363,6 +1368,8 @@ export async function recheckPayment(msg: {
       return;
     }
 
+    // Conciliación del modo ausente: sin coincidencia el chat queda como estaba, en espera.
+    if (opts.onMiss === "wait") return;
     // Sin match tras 1 min → derivar a un asesor humano y tranquilizar al cliente.
     await setBotPaused(msg.companyId, conversationId, true);
     state.pendingRecheckAt = null;
@@ -1936,6 +1943,8 @@ async function scheduleAutoReminders(
   state: ConversationState,
   config: Awaited<ReturnType<typeof buildBotConfig>>,
 ): Promise<void> {
+  // Modo ausente: quien ya pagó y espera la validación no recibe recordatorios de venta.
+  if (awayPaymentWaiting(state)) return;
   const cart = await summarizeCart(companyId, customerId);
   const pid = cart.items[0]?.productId ?? state.selectedProductId ?? null;
   const product = pid ? config.products.find((p) => p.id === pid || p.slug === pid) : undefined;

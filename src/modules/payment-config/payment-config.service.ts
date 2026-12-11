@@ -1,4 +1,5 @@
 import { prisma } from "../../lib/prisma";
+import { DEFAULT_AWAY_MESSAGE, awayModeActive } from "../agent/payment-methods";
 import { AppError } from "../../lib/app-error";
 import { encryptCredential, decryptCredential } from "../../lib/credentials-crypto";
 import { mpGetMe } from "../../lib/mercadopago-client";
@@ -117,7 +118,48 @@ function mapPaymentConfig(config: {
     defaultChargeMessage: DEFAULT_CHARGE_MESSAGE,
     defaultAdvanceChargeMessage: DEFAULT_ADVANCE_CHARGE_MESSAGE,
     defaultReceiptReviewMessage: DEFAULT_RECEIPT_REVIEW_MESSAGE,
+    // Modo ausente: texto de fábrica y si está activo ahora (interruptor + hora de regreso).
+    defaultAwayMessage: DEFAULT_AWAY_MESSAGE,
+    awayActive: awayModeActive(config as { awayMode?: boolean | null; awayUntil?: Date | null }),
   };
+}
+
+/**
+ * Modo ausente (Pagos): interruptor, mensaje para el cliente que paga y hora de regreso.
+ * Va aparte del guardado general de Pagos para poder encenderlo sin reenviar todo.
+ * Al apagarlo se intenta conciliar de una vez lo que quedó en espera.
+ */
+export async function updateAwayMode(
+  companyId: string,
+  data: { awayMode?: boolean; awayMessage?: string | null; awayUntil?: string | Date | null },
+) {
+  const existing = await prisma.paymentConfig.findUnique({ where: { companyId }, select: { id: true, awayMode: true } });
+  if (!existing) throw new AppError("Primero configura tus medios de pago.", 400);
+  let until: Date | null | undefined;
+  if (data.awayUntil !== undefined) {
+    until = data.awayUntil ? new Date(data.awayUntil) : null;
+    if (until && Number.isNaN(until.getTime())) throw new AppError("La hora de regreso no es válida.", 400);
+  }
+  const turningOn = data.awayMode === true && !existing.awayMode;
+  if (until && (data.awayMode ?? existing.awayMode) && until.getTime() <= Date.now()) {
+    throw new AppError("La hora de regreso ya pasó: elige una hora futura o déjala vacía.", 400);
+  }
+  const updated = await prisma.paymentConfig.update({
+    where: { companyId },
+    data: {
+      ...(data.awayMode !== undefined ? { awayMode: data.awayMode } : {}),
+      ...(data.awayMessage !== undefined ? { awayMessage: data.awayMessage?.trim() || null } : {}),
+      ...(until !== undefined ? { awayUntil: until } : {}),
+    },
+    select: { awayMode: true, awayMessage: true, awayUntil: true },
+  });
+  if (turningOn) console.log(`[modo ausente] ENCENDIDO company=${companyId} hasta=${updated.awayUntil?.toISOString() ?? "sin fecha"}`);
+  if (data.awayMode === false && existing.awayMode) {
+    console.log(`[modo ausente] APAGADO company=${companyId}`);
+    void import("../agent/away-payments").then((m) => m.settleAwayPayments(companyId)).catch(() => undefined);
+  }
+  const { countAwayWaiting } = await import("../agent/away-payments");
+  return { ...updated, awayActive: awayModeActive(updated), defaultAwayMessage: DEFAULT_AWAY_MESSAGE, awayWaiting: await countAwayWaiting(companyId).catch(() => 0) };
 }
 
 export async function getPaymentConfig(companyId: string) {
@@ -131,7 +173,12 @@ export async function getPaymentConfig(companyId: string) {
   });
 
   const mapped = mapPaymentConfig(config);
-  return mapped ? { ...mapped, mp: mapMpConfig(config) } : { mp: mapMpConfig(null) };
+  if (!mapped) return { mp: mapMpConfig(null) };
+  // Pagos del modo ausente que siguen en espera (solo se consulta si el modo se usó).
+  const awayWaiting = config?.awayMode || config?.awayUntil
+    ? await import("../agent/away-payments").then((m) => m.countAwayWaiting(companyId)).catch(() => 0)
+    : 0;
+  return { ...mapped, awayWaiting, mp: mapMpConfig(config) };
 }
 
 /**

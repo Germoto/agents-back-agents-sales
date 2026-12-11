@@ -70,6 +70,9 @@ import {
   ownerReviewsPayments,
   DEFAULT_RECEIPT_REVIEW_MESSAGE,
   OWNER_REVIEW_HANDOFF,
+  AWAY_WAIT_MS,
+  DEFAULT_AWAY_MESSAGE,
+  awayModeActive,
   type ChargeInfo,
 } from "./payment-methods";
 import { mpCreatePreference, mpLinkAmount } from "../../lib/mercadopago-client";
@@ -1352,10 +1355,17 @@ export async function reportPaymentForReview(ctx: TurnContext): Promise<{ report
   const receipt = ctx.state.lastReceipt;
   const receiptFresh = !!receipt?.at && now - new Date(receipt.at).getTime() < 30 * 60_000;
   const receiptAt = receiptFresh ? (receipt?.at ?? null) : null;
+  // Modo ausente: mismo registro, pero el cliente recibe el mensaje de ausencia y el
+  // chat NO pasa a un asesor (no hay nadie): el agente sigue atendiendo.
+  const away = awayModeActive(ctx.config.payment);
   const prev = ctx.state.paymentReview;
-  const prevFresh = !!prev?.at && now - new Date(prev.at).getTime() < 24 * 60 * 60_000;
+  const prevFresh = !!prev?.at && now - new Date(prev.at).getTime() < (prev.away ? AWAY_WAIT_MS : 24 * 60 * 60_000);
   // Mismo pago ya reportado (misma captura, o un «ya pagué» repetido sin captura nueva).
   if (prev && prevFresh && (!receiptAt || prev.receiptAt === receiptAt)) {
+    if (prev.away) {
+      // No se cierra el turno: el cliente pregunta por su acceso y el agente le responde.
+      return { reported: false, note: "Ese pago ya está registrado y el cliente ya recibió el mensaje de ausencia: no lo repitas. Respóndele en una línea que su pago quedó registrado y que se confirma cuando el dueño vuelva; no prometas hora ni digas que está validado." };
+    }
     ctx.turnClosed = "el pago ya estaba reportado al dueño";
     return { reported: false, note: "Ya avisaste al dueño de este pago y el cliente ya tiene la respuesta: no repitas el aviso. Deja tu texto final vacío." };
   }
@@ -1410,22 +1420,43 @@ export async function reportPaymentForReview(ctx: TurnContext): Promise<{ report
       amount: read ?? expected,
       receipt: receiptAt ? receipt : null,
       key: receiptAt ?? reviewAt,
-      meta: { orderCode: due?.orderCode ?? null, expectedAmount: expected ?? null, readAmount: read ?? null },
+      meta: { orderCode: due?.orderCode ?? null, expectedAmount: expected ?? null, readAmount: read ?? null, ...(away ? { away: true } : {}) },
     });
   }
 
-  const template = (ctx.config.payment as { receiptReviewMessage?: string | null }).receiptReviewMessage?.trim() || DEFAULT_RECEIPT_REVIEW_MESSAGE;
+  const payCfg = ctx.config.payment as { receiptReviewMessage?: string | null; awayMessage?: string | null };
+  const template = away
+    ? payCfg.awayMessage?.trim() || DEFAULT_AWAY_MESSAGE
+    : payCfg.receiptReviewMessage?.trim() || DEFAULT_RECEIPT_REVIEW_MESSAGE;
   const text = (customerName
     ? applySpintax(template).replace(/\{nombre\}/gi, () => customerName)
     : applySpintax(template).replace(/[^\S\n]*\{nombre\}/gi, "")
   )
     .replace(/[^\S\n]{2,}/g, " ")
     .trim();
-  ctx.outbox.push({ kind: "text", text: text || DEFAULT_RECEIPT_REVIEW_MESSAGE });
+  ctx.outbox.push({ kind: "text", text: text || (away ? DEFAULT_AWAY_MESSAGE : DEFAULT_RECEIPT_REVIEW_MESSAGE) });
 
-  ctx.state.paymentReview = { at: reviewAt, receiptAt };
+  ctx.state.paymentReview = { at: reviewAt, receiptAt, ...(away ? { away: true } : {}) };
   if (receipt?.at) ctx.state.receiptAutoHandledAt = receipt.at;
   ctx.state.pendingRecheckAt = null;
+  if (away) {
+    // Ya pagó: no le llegan recordatorios de venta mientras espera la validación.
+    if (!ctx.simulate) {
+      await cancelPendingReminders(ctx.companyId, ctx.customerId, [
+        ScheduledMessageType.ABANDONED_CART,
+        ScheduledMessageType.LEFT_ON_READ,
+        ScheduledMessageType.OFFER_COUNTDOWN,
+      ], { reason: CANCEL_REASON.purchased }).catch(() => 0);
+    }
+    console.log(`[agent] modo ausente: pago registrado en espera (${detail}) convo=${ctx.conversationId}`);
+    ctx.turnClosed = "modo ausente: pago registrado, el cliente ya tiene el mensaje de ausencia";
+    return {
+      reported: true,
+      note: ctx.simulate
+        ? "(simulación) Modo ausente: el pago quedó registrado en revisión y el cliente recibió el mensaje de ausencia. Deja tu texto final vacío."
+        : "Listo: el pago quedó registrado y el cliente ya recibió el mensaje de ausencia. NO agregues texto ni digas que el pago está aprobado; deja tu texto final vacío.",
+    };
+  }
   markHandoff(ctx, `${OWNER_REVIEW_HANDOFF}: ${detail}`);
   ctx.turnClosed = "pago reportado al dueño, el cliente ya tiene la respuesta";
   return {

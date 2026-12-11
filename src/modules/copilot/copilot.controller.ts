@@ -68,6 +68,9 @@ import {
   DEFAULT_ADVANCE_CHARGE_MESSAGE,
   DEFAULT_CHARGE_MESSAGE,
   DEFAULT_RECEIPT_REVIEW_MESSAGE,
+  DEFAULT_AWAY_MESSAGE,
+  AWAY_MESSAGE_MAX,
+  awayModeActive,
   RECEIPT_REVIEW_MESSAGE_MAX,
   DEFAULT_MP_LINK_MESSAGE,
   MP_LINK_MESSAGE_MAX,
@@ -101,6 +104,7 @@ import { getBillingMe } from "../billing/billing.service";
 import { getLivePlansPromptSection } from "../admin-console/sales-agent.service";
 import { getDashboardStats } from "../dashboard/dashboard.service";
 import { clearSpecialPrice, noteAdvisorMessage, setSpecialPrice, specialPriceView } from "../agent/advisor-offer";
+import { updateAwayMode } from "../payment-config/payment-config.service";
 import type { ConversationState } from "../agent/conversation.service";
 import { approveReceipt, associateReceiptProduct, ignoreReceipt, listReceipts, rejectReceipt } from "../receipts/receipts.service";
 import { paymentCandidatesFor } from "../orders/payment-target";
@@ -962,6 +966,23 @@ export const TOOLS: ToolDefinition[] = [
         properties: {
           data: { type: "object", description: "Solo los campos a cambiar" },
           reemplazarMetodos: { type: "boolean", description: "true = methods enviados REEMPLAZAN la lista completa" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "modo_ausente_pagos",
+      description:
+        "MODO AUSENTE de los pagos (Pagos → «Modo ausente»; apagado por defecto): para cuando el dueño NO puede recibir ni revisar pagos (viaje, celular apagado, sin señal: ValidPay no reporta nada). Con el modo ACTIVO el agente sigue vendiendo y atendiendo, pero cuando un cliente paga o manda su captura NO valida, NO pide el titular ni otra captura y NO pasa el chat a un asesor: deja el pago registrado «En revisión» y le envía UNA vez el mensaje de ausencia. NADA se entrega sin validar. A quien ya pagó no le llegan recordatorios de venta. AL VOLVER: cuando entran los avisos de ValidPay (aunque lleguen horas tarde) el sistema busca solo a los clientes en espera y, si el código de la captura coincide, aprueba y ENTREGA; lo que no coincide queda en Comprobantes → En revisión para aprobar a mano (aprobar_comprobante entrega por el chat). Sin argumentos MUESTRA el estado (activo, mensaje, hora de regreso, pagos en espera). Para cambiar: activar (true/false), mensaje (texto para el cliente que paga; admite {nombre}; null = el de fábrica) y hasta (fecha y hora ISO de regreso con zona, p. ej. 2026-12-12T18:00:00-05:00; a esa hora se apaga solo; null = hasta apagarlo a mano). No cambia el modo de validación normal: al apagarse todo vuelve a como estaba. Cambiar SOLO tras confirmación del dueño.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          activar: { type: "boolean", description: "true = encender, false = apagar" },
+          mensaje: { type: ["string", "null"], description: "mensaje para el cliente que paga (máx. 400 caracteres); null = el de fábrica" },
+          hasta: { type: ["string", "null"], description: "fecha y hora ISO de regreso (se apaga solo); null = sin hora" },
         },
       },
     },
@@ -3437,6 +3458,23 @@ function describeChargeMessages(payment: { chargeMessage: string | null; advance
 }
 
 /** Validación de comprobantes: quién confirma los pagos y qué hace el agente. */
+/** Modo ausente de los pagos, para ver_configuracion y modo_ausente_pagos. */
+function describeAwayMode(payment: { awayMode?: boolean | null; awayMessage?: string | null; awayUntil?: Date | string | null } | null, enEspera?: number) {
+  const active = awayModeActive(payment);
+  const text = payment?.awayMessage?.trim() || null;
+  return {
+    activo: active,
+    ...(payment?.awayMode && !active ? { nota: "Estaba encendido, pero ya pasó la hora de regreso: se considera apagado." } : {}),
+    hasta: payment?.awayUntil ? new Date(payment.awayUntil).toISOString() : null,
+    mensajeAlCliente: { personalizado: Boolean(text), texto: text ?? DEFAULT_AWAY_MESSAGE },
+    ...(enEspera !== undefined ? { pagosEnEspera: enEspera } : {}),
+    queHace: active
+      ? "El agente NO valida pagos: registra cada pago «En revisión», envía el mensaje de ausencia y sigue atendiendo. Nada se entrega sin validar. Al entrar los avisos de ValidPay se aprueba y entrega solo a quien coincida."
+      : "Apagado: los pagos se validan como siempre.",
+    comoCambiar: "modo_ausente_pagos {activar, mensaje, hasta}",
+  };
+}
+
 function describeReceiptReview(payment: { receiptReviewMode?: string | null; receiptReviewMessage?: string | null } | null) {
   const owner = payment?.receiptReviewMode === "OWNER";
   const text = payment?.receiptReviewMessage?.trim() || null;
@@ -4412,6 +4450,7 @@ export async function runCopilotTool(
                 mensajeCobro: describeChargeMessages(payment),
                 // Quién confirma los pagos: el agente (automática) o el dueño.
                 validacionComprobantes: describeReceiptReview(payment),
+                modoAusente: describeAwayMode(payment),
                 mercadoPago: {
                   conectado: Boolean(payment.mpAccessToken),
                   activo: payment.mpEnabled,
@@ -7157,6 +7196,38 @@ export async function runCopilotTool(
         return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "No se pudo cambiar el ajuste de llamadas" }), wrote: false };
       }
     }
+    case "modo_ausente_pagos": {
+      try {
+        const { countAwayWaiting } = await import("../agent/away-payments");
+        const wantsChange = typeof args.activar === "boolean" || args.mensaje !== undefined || args.hasta !== undefined;
+        if (!wantsChange) {
+          const row = await prisma.paymentConfig.findUnique({ where: { companyId }, select: { awayMode: true, awayMessage: true, awayUntil: true } });
+          return { result: JSON.stringify({ ok: true, modoAusente: describeAwayMode(row, await countAwayWaiting(companyId).catch(() => 0)) }), wrote: false };
+        }
+        const data: { awayMode?: boolean; awayMessage?: string | null; awayUntil?: string | null } = {};
+        if (typeof args.activar === "boolean") data.awayMode = args.activar;
+        if (args.mensaje !== undefined) {
+          if (args.mensaje !== null && typeof args.mensaje !== "string") return { result: JSON.stringify({ ok: false, error: "mensaje debe ser un texto, o null para volver al de fábrica" }), wrote: false };
+          const text = typeof args.mensaje === "string" ? args.mensaje.trim() || null : null;
+          if (text && text.length > AWAY_MESSAGE_MAX) return { result: JSON.stringify({ ok: false, error: `mensaje: máximo ${AWAY_MESSAGE_MAX} caracteres` }), wrote: false };
+          data.awayMessage = text;
+        }
+        if (args.hasta !== undefined) {
+          if (args.hasta !== null && (typeof args.hasta !== "string" || Number.isNaN(new Date(args.hasta).getTime()))) {
+            return { result: JSON.stringify({ ok: false, error: "hasta debe ser una fecha y hora ISO (p. ej. 2026-12-12T18:00:00-05:00), o null" }), wrote: false };
+          }
+          data.awayUntil = args.hasta === null ? null : new Date(String(args.hasta)).toISOString();
+        }
+        const saved = await updateAwayMode(companyId, data);
+        return {
+          result: JSON.stringify({ ok: true, modoAusente: describeAwayMode(saved, saved.awayWaiting), nota: saved.awayActive ? "Activo: los pagos quedan registrados en espera y nada se entrega sin validar. Recuerda apagarlo al volver (o pon la hora de regreso)." : "Apagado: los pagos se validan como siempre. Lo que quedó en espera se intenta conciliar ahora y con cada aviso de ValidPay." }),
+          wrote: true,
+        };
+      } catch (err) {
+        return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "no se pudo cambiar el modo ausente" }), wrote: false };
+      }
+    }
+
     case "configurar_ritmo_grupos": {
       try {
         const actual = await loadGroupPacing(companyId);
@@ -8586,6 +8657,7 @@ const SYSTEM_GUIDE = [
   "- CONVERSACIONES (/conversaciones): la lista del panel busca y filtra en TODO el historial del negocio (nombre, teléfono, etapa, etiqueta, anuncio) con scroll infinito, y los mensajes de cada chat se cargan por tramos (los más recientes primero, «Cargar anteriores» arriba). En móvil: lista → chat (atrás vuelve a la lista) → herramientas en hoja inferior (Contacto, Respuestas, Notas, Destacados, Recursos); el menú ⋯ del chat tiene Mensajes destacados, Fijar, Marcar favorito, Etiquetas, Recordatorio, No contactar, Fondo, Reiniciar y Eliminar; escribir en un chat con el bot activo toma el control automáticamente.\n" +
   "- BÚSQUEDA EN GOOGLE DRIVE (entrega): si la entrega de un producto digital (digitalDelivery.instructions / followupMessages) trae links de carpetas públicas de Drive, el servidor arma un ÍNDICE EN MEMORIA por producto (nombres, rutas, tamaños; nada en la base; se rehace al reiniciar, cada 12 h y cuando cambian los links; tope 30 000 entradas: packs enormes quedan 'parcial' y lo que falta se busca en vivo). El agente busca en TODOS los niveles con búsqueda aproximada (tool buscar_en_drive: mayúsculas, tildes, orden y errores pequeños no importan), lista carpetas paginadas (carpetaId + offset), saca UNA muestra directa (obtener_muestra: un archivo suelto, nunca carpeta; clasifica la coincidencia exacta/parcial/débil con `puntaje` 0-1 y NO da por encontrado lo débil —solo parecido de letras, ej. 'metallica' ≈ 'medallita'—: responde encontrado:false con `sugerencias` de carpetas/categorías cercanas; `minCoincidencia` ajusta el umbral, default parcial) y adjunta archivos pequeños (enviar_archivo_drive). Qué comparte antes/después del pago lo escribe el dueño en el PROMPT del agente (Agente → prompt/reglas o configurar_agente), sin reglas fijas; PERO el SISTEMA, por su cuenta, retira cualquier link de CARPETA de la entrega que el bot intente mandar a un cliente que no compró (deja nota 🔒 en el chat); si VARIOS productos comparten carpetas (el mismo contenido vendido con distinto ángulo), basta con haber comprado UNO para que esas carpetas pasen; las carpetas de muestra que el dueño puso en la ficha, FAQs, objeciones o recordatorios del producto siempre pasan, y los links de archivos sueltos no se tocan. Con resultados de Drive en el turno, el agente NO deriva por CONSULTA. Requiere carpetas 'cualquiera con el enlace' y la API key de Google de la plataforma (ver_configuracion → driveBusqueda muestra el estado del índice por producto; no la configura el dueño). El dueño prueba aquí con buscar_en_drive / obtener_muestra (reindexar=true fuerza el índice). Comillas: el sistema decodifica entidades HTML (&quot;) en mensajes entrantes y salientes. ADJUNTOS DE DRIVE, dos reglas del sistema: (1) antes de adjuntar un .mp4/.m4v/.3gp/.m4a revisa su formato REAL (no solo la extensión): si el video no es MP4 con H.264 (ej. un MOV o un HEVC/H.265 renombrado a .mp4, que muchos celulares y el panel no reproducen) o el audio no es AAC, NO lo adjunta y el agente lo manda por link; la solución de fondo es volver a exportar ese archivo en MP4 H.264. (2) Un mismo archivo de Drive no se adjunta dos veces al mismo cliente: si el agente lo vuelve a pedir (ej. el cliente dice 'no carga'), el sistema manda el link del archivo en su lugar.",
   "- PRECIO ESPECIAL DE UN CLIENTE (rebaja acordada en el chat): cada chat puede tener un precio PERSONAL. Con él el agente IA ofrece, cobra y VALIDA el pago con ese monto en vez del precio de lista, solo para ese cliente. Llega de tres formas: (1) SOLO: cuando el dueño o un asesor le escribe la rebaja al cliente («te lo dejo en 9 soles») desde el panel, con enviar_mensaje_cliente o con el comando por WhatsApp, el sistema lee ese mensaje con IA y lo guarda; (2) a mano en Conversaciones → pestaña Contacto → «Precio especial»; (3) con precio_especial_cliente. Siempre queda una nota interna 🏷️ en el chat (el cliente no la ve) y se ve en la pestaña Contacto, donde se cambia o se quita. REGLAS de la detección sola: solo mensajes escritos por personas (nunca los del agente ni los automáticos); solo si es una rebaja real (mayor que cero y menor al precio de lista); si no se sabe a qué producto aplica, si el producto se vende por planes o si el cliente tiene varios productos o unidades en su pedido, NO se guarda solo y la nota pide fijarlo a mano; ante duda no guarda nada. Se BORRA solo al aprobarse el pago. No cambia el precio del producto para otros clientes (para eso: offerPrice del producto) ni es la oferta escalonada de los recordatorios, aunque usa el mismo lugar. Si un cliente pagó el monto rebajado y la validación no coincidió, revisa con precio_especial_cliente si el chat tenía el precio guardado. leer_conversacion devuelve `precioEspecial` cuando existe.",
+  "- MODO AUSENTE DE LOS PAGOS (Pagos → «Modo ausente»; modo_ausente_pagos; apagado por defecto): para cuando el dueño no puede recibir ni revisar pagos (viaje, celular apagado: ValidPay lee los pagos desde ese celular y no reporta nada). Sin este modo, el agente no encuentra el pago, le pide datos al cliente, reintenta una vez y pasa el chat a un asesor que no está. CON EL MODO ACTIVO: el agente sigue vendiendo y respondiendo; cuando el cliente paga o manda su captura NO valida, no pide titular ni otra captura y NO pasa el chat a un asesor: registra el pago «En revisión» (Comprobantes) y envía UNA vez el mensaje de ausencia (uno solo para todos los productos, editable, admite {nombre}). NADA SE ENTREGA SIN VALIDAR, en ningún caso. Si el cliente pregunta por su acceso, el agente le dice que su pago quedó registrado y que se confirma al volver la conexión. A quien ya pagó no le llegan recordatorios de venta. No se avisa al dueño por cada pago. AL VOLVER: cada aviso de ValidPay que entra (aunque llegue horas tarde) hace que el sistema revise los chats en espera (hasta 72 h) y, si el código de seguridad de la captura coincide con un pago, aprueba y ENTREGA solo; lo que no coincide (sin código legible, Plin u otros) queda «En revisión» para aprobar a mano (aprobar_comprobante entrega por el chat). No es seguro que el celular entregue las notificaciones atrasadas al prenderse: si no llegan, se aprueba a mano. Se apaga a mano o a la hora de regreso (`hasta`); no cambia el modo de validación normal (automática o «La reviso yo»). ver_configuracion lo muestra en pagos.modoAusente.",
   "- LLAMADAS DE WHATSAPP (solo SMS Tools): por defecto toda llamada entrante se rechaza sola y queda en el chat como evento 📞. El dueño puede apagar el rechazo (configurar_llamadas_whatsapp {rechazar:false} o Canales → WhatsApp → SMS Tools → Llamadas) para que la llamada suene en su celular. Cada llamada guarda su resultado (contestada, perdida, rechazada desde el celular, rechazada sola). El agente nunca atiende llamadas: con el rechazo prendido responde por chat sabiendo que el cliente intentó llamar; con el rechazo apagado espera el resultado y solo escribe si nadie contestó. Qué decirle a quien llama (ej. «por aquí te atiendo más rápido») va en el prompt del agente, no hay texto fijo. No se conoce la duración de la llamada.",
   "- GRUPOS DE WHATSAPP (Canales → WhatsApp → Grupos; solo con SMS Tools, con Meta o chat web aparece bloqueado): FlowApp AGREGA clientes a grupos que el dueño ya tiene y, si se enciende el «Chat del grupo», permite LEER y ESCRIBIR en ellos (no crea grupos, no cambia nombre/foto, no nombra admins). Primero se GUARDA el grupo (ver_grupos_whatsapp traerDeLaCuenta=true + guardar_grupo_whatsapp). Formas de agregar: automática por producto (grupoWhatsapp: alComprar / alPresentar / alCobrar), manual DE A UN cliente desde Conversaciones (menú ⋯ o pestaña Contacto; en el CRM, con el botón 👥 de cada tarjeta o «+ Grupo» en la selección múltiple, hasta 100 por vez, que entran al final de la cola) o con agregar_a_grupo_whatsapp, bloque de flujo «Agregar a grupo» (wa-group-add, salidas éxito/error) y la tool opcional del agente (configurar_agente grupoTool). YA NO EXISTE NINGÚN ALTA EN LOTE (ni selección múltiple del CRM, ni etiquetas, ni columna, ni compradores antiguos): se quitó porque WhatsApp suspendía el grupo; a mano se agrega lead por lead y la cola igual los espacia aunque el dueño agregue varios seguidos. REGLAS: la cuenta de WhatsApp debe ser ADMIN del grupo; antes de cada alta FlowApp consulta el grupo y, si WhatsApp lo suspendió, si la cuenta no es admin o si WhatsApp está desconectado, la cola de ese grupo se PAUSA con la causa exacta y se avisa al dueño una vez (tras corregirlo se reanuda); quien ya es participante se marca «ya estaba» sin gastar cupo; nunca se agrega a visitantes web ni a clientes en «No contactar»; nadie se duplica; quien salió del grupo no se vuelve a agregar solo. RITMO (clave para que WhatsApp no bloquee el número ni suspenda el grupo): hay UNA cola por negocio que agrega DE A UN número y NUNCA dos seguidos. Se configura en Canales → WhatsApp → Grupos → «Ritmo de altas» o con configurar_ritmo_grupos: MINUTOS ENTRE ALTAS (de fábrica 30, mínimo 15), tope por día (30) y horario de altas (8 a 21). Con 1 alta por minuto WhatsApp bloqueó el número tras 6 a 8 altas; con 30 minutos nunca. TODAS las vías pasan por esa cola y lo acumulado nunca sale de golpe (tampoco al abrir el horario o al terminar una pausa). PRIORIDAD: primero lo que se va vendiendo (venta y cobro), luego presentación, agente y flujos, luego las altas a mano y al final el lote del CRM. Un lote de 100 tarda varios días: es el costo de cuidar el número. PAUSA DE LA CUENTA: si WhatsApp rechaza un alta (error 500), las altas de TODO el negocio se detienen 24 h (ver_grupos_whatsapp → altasEnPausa) y luego retoman espaciadas; si el motivo es que el WhatsApp está desconectado, se espera a que lo vuelva a conectar. El dueño puede usar «Reanudar ahora» en el panel, bajo su riesgo. ver_grupos_whatsapp muestra el ritmo, lo usado y el tiempo estimado. En CRM y Conversaciones cada cliente muestra con 👥 los grupos en los que está (invitado se ve atenuado). NÚMERO NUEVO: si el dueño cambia de número de WhatsApp, los grupos guardados eran del número anterior; debe entrar al grupo con el número nuevo, ser admin y volver a guardarlo. INVITACIONES: por la privacidad del cliente muchos reciben una invitación en vez de entrar directo; cuenta como hecho y no se sabe si aceptó hasta 'actualizar_invitados' (ver_miembros_grupo), que solo lee los participantes del grupo. La invitación NO aparece como mensaje en Conversaciones (la envía WhatsApp, no FlowApp): en el chat del cliente queda una nota 👥 «Invitación al grupo enviada» y otra cuando acepta. El texto de esa tarjeta NO se puede personalizar; lo que sí se puede es un MENSAJE PROPIO por grupo que FlowApp envía por el chat justo después (configurar_mensaje_invitacion_grupo o la tarjeta del grupo en el panel; apagado de fábrica; variables {nombre} y {grupo}; solo a invitados, una vez). Un fallo NO se reintenta solo: queda FALLIDO con «Reintentar» a mano. Quien SALIÓ del grupo no se vuelve a agregar por ninguna vía. NÚMERO OCULTO: no se puede agregar directo; se le envía por el chat el mensaje de invitación con el LINK del grupo (el dueño lo guarda en la tarjeta del grupo o con configurar_mensaje_invitacion_grupo link) y queda Invitado; sin link guardado queda FALLIDO con ese motivo. Si WhatsApp no ENTREGA ese mensaje (sale con aviso de no entregado en el chat), el cliente pasa solo a FALLIDO «link_failed» con una nota 👥 en su chat y NO se reenvía solo: el dueño lo reintenta con ver_miembros_grupo accion='reintentar' o el botón «Reintentar», y vuelve a la cola respetando el ritmo. Lo mismo si WhatsApp no pudo ni agregar ni enviar su tarjeta. En modo simulación no se agrega a nadie.",
   "- CHAT DE GRUPOS (Conversaciones → selector «Chats | Grupos»; solo SMS Tools): cada grupo guardado tiene un interruptor «Chat del grupo», APAGADO por defecto (guardar_grupo_whatsapp chat=true o Canales → WhatsApp → Grupos). Encendido: FlowApp recibe y guarda los mensajes del grupo desde ese momento (SIN historial anterior) y el dueño puede responder, citar, mencionar con @, mandar adjuntos y encuestas, ver participantes y sacar gente (si la cuenta es admin). Tools: ver_grupos_whatsapp (chat, último mensaje, sin leer), ver_info_grupo (participantes, admin, solo-admins), leer_chat_grupo, enviar_mensaje_grupo y sacar_de_grupo. REGLAS: un mensaje de grupo NO es un lead (no crea cliente ni gasta cuota) y el agente IA y los flujos JAMÁS responden en un grupo; lo único automático es el bloque de flujo «Enviar al grupo» (wa-group-send), que publica cuando el flujo de un cliente llega a ese paso. Tope de seguridad: 12 mensajes automáticos por grupo y hora (flujos + Copiloto); el asesor en el panel no tiene tope. Grupo «solo admins»: solo se puede escribir si la cuenta es admin. LÍMITES de WhatsApp vía SMS Tools: se VEN las reacciones de los participantes pero no se puede reaccionar; hay un solo ✓✓/visto por mensaje (el primero de cualquier participante), no por persona; un participante puede aparecer con un identificador en vez de su número (privacidad). Si la cuenta sale del grupo, el chat se apaga solo y se avisa al dueño.",

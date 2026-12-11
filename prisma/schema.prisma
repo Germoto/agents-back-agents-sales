@@ -567,6 +567,13 @@ model PaymentConfig {
   receiptReviewMode    String  @default("AUTO")
   // Respuesta al cliente cuando el dueño revisa el pago (null = la de fábrica).
   receiptReviewMessage String?
+  // Modo ausente: el dueño no puede recibir ni revisar pagos. Los pagos quedan en
+  // revisión con un mensaje propio, el agente sigue activo y nada se entrega sin validar.
+  awayMode             Boolean   @default(false)
+  // Mensaje para el cliente que paga con el modo ausente (null = el de fábrica).
+  awayMessage          String?
+  // Hora de regreso: pasada esa hora el modo se da por apagado (null = hasta apagarlo a mano).
+  awayUntil            DateTime?
   createdAt            DateTime        @default(now())
   updatedAt            DateTime        @updatedAt
   company              Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)

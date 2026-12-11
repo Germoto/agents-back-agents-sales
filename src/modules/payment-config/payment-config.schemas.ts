@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { CHARGE_MESSAGE_MAX, RECEIPT_REVIEW_MESSAGE_MAX, chargeTemplateError } from "../agent/payment-methods";
+import { AWAY_MESSAGE_MAX, CHARGE_MESSAGE_MAX, RECEIPT_REVIEW_MESSAGE_MAX, chargeTemplateError } from "../agent/payment-methods";
 
 // Mensaje de cobro propio (omitido = no cambia; null o vacío = el de fábrica).
 // Con texto, debe llevar {monto} y {metodos}.
@@ -56,4 +56,11 @@ export const updateMercadoPagoSchema = z.object({
   chatLinkMessage: z.string().trim().max(600).nullable().optional(),
   // Vigencia del link del chat en días (omitido = no cambia; null = no vence).
   chatLinkExpiryDays: z.number().int().min(1).max(30).nullable().optional(),
+});
+
+// Modo ausente (omitidos = no cambian). awayUntil: fecha y hora ISO, o null para quitarla.
+export const updateAwayModeSchema = z.object({
+  awayMode: z.boolean().optional(),
+  awayMessage: z.string().trim().max(AWAY_MESSAGE_MAX).nullable().optional(),
+  awayUntil: z.string().datetime({ offset: true }).nullable().optional(),
 });

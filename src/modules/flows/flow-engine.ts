@@ -56,7 +56,7 @@ import {
 } from "./flow-types";
 import { applyCrmAndTagActions } from "../crm/crm.service";
 import { getEntitlements } from "../billing/entitlements";
-import { composePaymentMethodsMessage, ownerReviewsPayments } from "../agent/payment-methods";
+import { awayModeActive, composePaymentMethodsMessage, ownerReviewsPayments } from "../agent/payment-methods";
 import { schedulePaymentRecheck } from "../scheduler/scheduler.service";
 import { getAvailableSlots, isSlotAvailable, formatSlotLabel } from "../bookings/availability.service";
 import { calendarLinksMessage } from "../bookings/calendar.service";
@@ -1641,9 +1641,9 @@ async function resumePaymentAwaiting(flow: LoadedFlow, node: FlowNode, io: FlowI
       amount: Number.isFinite(read) && read > 0 ? read : expected,
       receipt: receiptAt ? lastReceipt : null,
       key: receiptAt ?? reviewAt,
-      meta: { flowId: flow.id, expectedAmount: expected ?? null },
+      meta: { flowId: flow.id, expectedAmount: expected ?? null, ...(awayModeActive(config.payment) ? { away: true } : {}) },
     });
-    io.state.paymentReview = { at: reviewAt, receiptAt };
+    io.state.paymentReview = { at: reviewAt, receiptAt, ...(awayModeActive(config.payment) ? { away: true } : {}) };
     return goPaymentReview(flow, node, io, { ownerReview: true });
   }
   const result = await tryApprovePayment({

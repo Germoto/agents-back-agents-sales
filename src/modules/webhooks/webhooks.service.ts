@@ -167,6 +167,12 @@ export async function processWebhook(
       payerName: result.receipt.payerName,
     });
 
+    // Modo ausente: un pago que entra (aunque llegue tarde) puede ser el de un cliente que
+    // quedó en espera. Va aparte y sin bloquear: el aviso ya quedó registrado como siempre.
+    void import("../agent/away-payments")
+      .then((m) => m.settleAwayPayments(companyId))
+      .catch(() => undefined);
+
     return {
       eventId: result.event.id,
       status: "PROCESSED",
