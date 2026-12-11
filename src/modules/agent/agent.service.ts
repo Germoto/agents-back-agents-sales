@@ -6,6 +6,7 @@
  * Reemplaza por completo el workflow de n8n.
  */
 
+import { PERSON_OFFER_SOURCES, noteAdvisorMessage } from "./advisor-offer";
 import { Prisma, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { env } from "../../config/env";
@@ -358,6 +359,17 @@ async function warnMissingTranscriptionKey(companyId: string): Promise<void> {
     companyId,
     "🎙️ Un cliente mandó un audio y no se pudo transcribir: configura la key de OpenAI para audios en Agente IA → Modelo. Mientras tanto el agente le pide que lo escriba.",
   ).catch(() => undefined);
+}
+
+/**
+ * Monto esperado en el reintento de validación. Con un precio especial puesto por una
+ * persona se devuelve undefined para que la validación lo calcule de nuevo (carrito ya
+ * repreciado o precio especial). Con un pedido con saldo manda el pedido. Puro.
+ */
+export function recheckExpected(state: Pick<ConversationState, "activeOffer">, stored: number | null | undefined, hasOrderDue: boolean): number | undefined {
+  const offer = state.activeOffer;
+  if (!hasOrderDue && offer?.priceText && PERSON_OFFER_SOURCES.has(offer.source ?? "")) return undefined;
+  return stored ?? undefined;
 }
 
 export async function handleInbound(inbound: InboundMessage): Promise<void> {
@@ -1235,7 +1247,9 @@ export async function recheckPayment(msg: {
       state,
       payerName: md.payerName ?? undefined,
       codes,
-      expected: md.expectedAmount ?? undefined,
+      // Si una persona le dejó un precio especial después de que falló la primera
+      // validación, manda ese precio y no el monto que se esperaba entonces.
+      expected: recheckExpected(state, md.expectedAmount, Boolean(orderDue)),
       deliver: true,
       orderDue,
     });
@@ -2178,7 +2192,10 @@ async function handleOwnerCommand(
     }
     if (["HUMANO", "PAUSAR", "ASESOR"].includes(cmd)) {
       await setBotPaused(companyId, convo.id, true);
-      if (rest) await sendHumanReply(companyId, convo.id, rest);
+      if (rest) {
+        await sendHumanReply(companyId, convo.id, rest);
+        void noteAdvisorMessage(companyId, convo.id, rest);
+      }
       await reply(
         `✅ Tomaste el control de ${num}. El bot quedó pausado.\n` +
           `Respóndele con: *${num} tu mensaje*\nReactivar el bot: *BOT ${num}*`,
@@ -2208,6 +2225,7 @@ async function handleOwnerCommand(
     }
     if (!convo.botPaused) await setBotPaused(companyId, convo.id, true);
     await sendHumanReply(companyId, convo.id, msg);
+    void noteAdvisorMessage(companyId, convo.id, msg);
     return true;
   }
 

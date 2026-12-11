@@ -585,6 +585,23 @@ function voiceSpeechLine(tool: { speechStyle?: string; pronunciations?: string; 
   );
 }
 
+/** Orígenes del precio personal que puso una persona del negocio (ver advisor-offer.ts). */
+const PERSON_OFFER = new Set(["asesor", "manual", "copiloto"]);
+
+/** Encabezado del precio personal según quién lo puso. Puro. */
+export function personalOfferIntro(source: string | null | undefined): string {
+  return PERSON_OFFER.has(source ?? "")
+    ? "PRECIO ESPECIAL ACORDADO CON ESTE CLIENTE (se lo dejó una persona del equipo en este chat; es PERSONAL, no aplica a otros)"
+    : "OFERTA ACTIVA PARA ESTE CLIENTE (se le ofreció por recordatorio — es PERSONAL, no aplica a otros)";
+}
+
+/** Regla extra cuando el precio lo acordó una persona: es el vigente y no se discute. Puro. */
+export function personalOfferRule(source: string | null | undefined): string {
+  return PERSON_OFFER.has(source ?? "")
+    ? " Ese acuerdo es válido y ya se lo dijeron al cliente: NO lo corrijas, no digas que fue un error ni vuelvas al precio de lista, aunque tus reglas digan que no hay rebajas."
+    : "";
+}
+
 export function buildSystemPrompt(config: BotConfig, state: ConversationState, extra?: PromptExtras): string {
   const flowVarsText = extra?.flowVars
     ? Object.entries(extra.flowVars)
@@ -840,14 +857,14 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
           "",
         ]
       : []),
-    // Oferta escalonada activada por recordatorio: precio PERSONAL de este cliente.
+    // Precio PERSONAL de este cliente: oferta de recordatorio o precio acordado por un asesor.
     ...(state.activeOffer?.priceText
       ? [
-          `OFERTA ACTIVA PARA ESTE CLIENTE (se le ofreció por recordatorio — es PERSONAL, no aplica a otros): ${
+          `${personalOfferIntro(state.activeOffer.source)}: ${
             (state.activeOffer.productId &&
               config.products.find((p) => p.id === state.activeOffer!.productId)?.name) ||
             "el producto de su interés"
-          } a ${state.activeOffer.priceText}. Este precio MANDA sobre el del catálogo para este cliente: ofrécelo, cóbralo (enviar_metodos_pago) y valida el pago con ESTE monto. Si pregunta el precio, es este.`,
+          } a ${state.activeOffer.priceText}. Este precio MANDA sobre el del catálogo para este cliente: ofrécelo, cóbralo (enviar_metodos_pago) y valida el pago con ESTE monto. Si pregunta el precio, es este.${personalOfferRule(state.activeOffer.source)}`,
           "",
         ]
       : []),

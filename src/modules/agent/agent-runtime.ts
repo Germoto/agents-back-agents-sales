@@ -629,6 +629,7 @@ export async function reasoningCut(ctx: TurnContext, text: string, customerText:
             content:
               `Revisas el texto que un vendedor está por enviarle a su cliente por WhatsApp, numerado por líneas. Tu única tarea es llamar a la herramienta ${START_TOOL}; no escribas texto. ` +
               "A veces las primeras líneas NO son para el cliente: son notas del vendedor para sí mismo (resume lo que pidió el cliente o habla de él en tercera persona, cuenta qué buscó o qué no encontró, decide qué va a hacer o cómo va a responder). " +
+              "Tampoco es para el cliente una línea que comenta, corrige o desautoriza un mensaje anterior del negocio, o que habla del «asistente», del «sistema» o de «un mensaje previo» como de otra persona: es una nota interna aunque mencione un precio o un dato del producto. " +
               "Indica el número de la PRIMERA línea que sí es parte del mensaje para el cliente. " +
               "Si todo el texto es para el cliente, responde 1. Si ninguna línea es para el cliente, responde 0. Si tienes duda, responde 1. " +
               "Un saludo, una explicación del producto, un precio, una lista o una pregunta al cliente SÍ son para el cliente.",
@@ -661,6 +662,7 @@ export async function reasoningCut(ctx: TurnContext, text: string, customerText:
         timer = setTimeout(() => resolve(null), REASONING_TIMEOUT_MS);
       }),
     ]);
+    if (res === null) console.warn(`[agent] revisión del texto final: no respondió a tiempo (el texto sale como está) convo=${ctx.conversationId}`);
     const start = parseMessageStart(res, lines.length);
     if (start === null) return { kind: "same" };
     if (start === 0) return { kind: "all" };

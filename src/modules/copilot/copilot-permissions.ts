@@ -79,6 +79,9 @@ export function isReadCall(name: string, args: Args): boolean {
     case "configurar_llamadas_whatsapp":
       // Sin `rechazar` solo muestra el ajuste.
       return typeof args.rechazar !== "boolean";
+    case "precio_especial_cliente":
+      // Sin `precio` ni `quitar` solo muestra el vigente.
+      return args.quitar !== true && (args.precio === undefined || args.precio === null);
     case "configurar_ritmo_grupos":
       return args.restablecer !== true && args.porMinuto === undefined && args.porHora === undefined && args.porDia === undefined;
     case "ver_miembros_grupo":

@@ -28,6 +28,7 @@ import {
 } from "./conversation.service";
 import { CANCEL_REASON, cancelPendingReminders } from "../scheduler/scheduler.service";
 import { touchStickerByUrl } from "../stickers/stickers.service";
+import { clearSpecialPrice, noteAdvisorMessage, setSpecialPrice } from "./advisor-offer";
 
 export const listConversationsController = asyncHandler(async (req: Request, res: Response) => {
   const companyId = req.user!.companyId;
@@ -182,6 +183,8 @@ export const replyConversationController = asyncHandler(async (req: Request, res
       quoteMessageId: req.body?.quoteMessageId ? String(req.body.quoteMessageId) : null,
     });
   }
+  // Si el asesor le dejó un precio al cliente, queda como precio especial del chat (aparte del envío).
+  if (message) void noteAdvisorMessage(companyId, String(req.params.id), message);
   res.json({ success: true });
 });
 
@@ -246,4 +249,21 @@ export const resetConversationController = asyncHandler(async (req: Request, res
     ScheduledMessageType.CUSTOM,
   ], { reason: CANCEL_REASON.reset });
   res.json({ success: true });
+});
+
+/** Precio especial del chat: lo pone o lo quita el dueño desde la pestaña Contacto. */
+export const specialPriceController = asyncHandler(async (req: Request, res: Response) => {
+  const companyId = req.user!.companyId;
+  const conversationId = String(req.params.id);
+  const price = req.body?.price;
+  if (price === null || price === undefined || price === "") {
+    await clearSpecialPrice(companyId, conversationId);
+    res.json({ success: true, data: null });
+    return;
+  }
+  const productId = String(req.body?.productId ?? "");
+  if (!/^[0-9a-f-]{36}$/i.test(productId)) throw new AppError("Elige el producto del precio especial", 400);
+  const amount = Number(String(price).replace(",", "."));
+  const data = await setSpecialPrice(companyId, conversationId, { productId, amount, source: "manual" });
+  res.json({ success: true, data });
 });

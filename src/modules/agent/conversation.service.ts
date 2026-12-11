@@ -37,9 +37,11 @@ export interface ConversationState {
   pendingOrderId?: string | null;
   /** Resumen del carrito REAL, refrescado en cada turno (rubros de carrito). */
   cartText?: string | null;
-  // Oferta ESCALONADA activada por recordatorio: precio personal de ESTE cliente
-  // (el agente lo ofrece/cobra/valida). La escribe el scheduler.worker al enviar
-  // un step con offerPrice; se limpia al aprobar el pago.
+  // Precio personal de ESTE cliente (el agente lo ofrece/cobra/valida). Lo escribe el
+  // scheduler.worker al enviar un recordatorio con offerPrice (source «reminder») o una
+  // persona del negocio: leído de su mensaje en el chat («asesor»), puesto en la pestaña
+  // Contacto («manual») o por el Copiloto («copiloto»); ver advisor-offer.ts. Se limpia
+  // al aprobar el pago.
   activeOffer?: { productId?: string | null; priceText: string; at?: string; source?: string } | null;
   lastPaymentPromptAt?: string | null;
   pendingAction?: string | null;
@@ -587,6 +589,13 @@ const conversationSummarySelect = {
   },
 } satisfies Prisma.ConversationSelect;
 
+/** Precio personal vigente del chat, para el panel. null = no tiene. Puro. */
+export function specialPriceOf(state: ConversationState | null | undefined): { productId: string | null; priceText: string; source: string; at: string | null } | null {
+  const o = state?.activeOffer;
+  if (!o?.priceText || !/\d/.test(o.priceText)) return null;
+  return { productId: o.productId ?? null, priceText: o.priceText, source: o.source ?? "reminder", at: o.at ?? null };
+}
+
 type ConversationSummaryRow = Prisma.ConversationGetPayload<{ select: typeof conversationSummarySelect }>;
 
 function serializeConversationSummary(c: ConversationSummaryRow, adMap: Map<string, string>) {
@@ -600,6 +609,8 @@ function serializeConversationSummary(c: ConversationSummaryRow, adMap: Map<stri
     // Etapa del embudo (state.status). Distinto de `status` (OPEN/HUMAN/CLOSED).
     funnelStatus: ((c.state as ConversationState) ?? {}).status ?? null,
     humanReason: humanReasonOf(c.state as ConversationState, c.botPaused),
+    // Precio personal de este cliente (oferta de recordatorio o precio acordado por un asesor).
+    specialPrice: specialPriceOf(c.state as ConversationState),
     lastMessageAt: c.lastMessageAt,
     openedAt: c.openedAt,
     customer: serializeCustomerWithTags(c.customer, adMap),
