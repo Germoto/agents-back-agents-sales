@@ -2484,6 +2484,15 @@ async function approveOrderPayment(
   };
 }
 
+/** Lo que lee el modelo cuando intenta cobrar sin nada que cobrar. */
+export const NO_PRODUCT_TO_CHARGE =
+  "Todavía no hay un producto elegido en este chat, así que no hay monto que cobrar: NO se envió nada al cliente. Identifica primero qué producto quiere (buscar_producto con lo que pidió, o enviar_ficha si aún no se lo presentaste): eso deja el producto en foco. Después vuelve a llamar a enviar_metodos_pago. No escribas el monto ni los datos de pago a mano. Si no queda claro cuál producto quiere, pregúntaselo en una línea.";
+
+/** ¿Es un monto que se puede cobrar? Mayor que cero y finito. Puro. */
+export function chargeAmountOk(amount: number | null | undefined): boolean {
+  return typeof amount === "number" && Number.isFinite(amount) && amount > 0;
+}
+
 /**
  * Oferta ESCALONADA activa de la conversación (escrita por el scheduler al
  * enviar un recordatorio con offerPrice). Aplica si no tiene producto asociado
@@ -4109,6 +4118,19 @@ export async function executeTool(
           }
         }
       }
+      // Sin pedido, sin carrito y sin producto en foco no hay NADA que cobrar: el mensaje
+      // saldría con el total de un carrito vacío («son S/ 0.00», pasó en prod el
+      // 11-dic-2026 con un anuncio cuyo texto no coincidía con ningún producto). Con un
+      // solo producto en el catálogo se cobra ese; si hay varios, el modelo debe dejar
+      // primero el producto en foco.
+      if (!orderDue && !cart.items.length && !ctx.state.selectedProductId) {
+        const only = ctx.config.products.length === 1 ? ctx.config.products[0] : null;
+        if (only && isPlainAmount(only.priceText ?? only.price) && !planOptions(only.verticalData, only.priceText ?? only.price).length) {
+          ctx.state.selectedProductId = only.id;
+        } else {
+          return JSON.stringify({ ok: false, error: NO_PRODUCT_TO_CHARGE });
+        }
+      }
       let amountText = cart.totalText;
       let amountNum = cart.total;
       let mpTitle = "Compra";
@@ -4127,6 +4149,12 @@ export async function executeTool(
         mpTitle = cart.items[0].name;
       } else if (cart.items.length > 1) {
         mpTitle = `Pedido (${cart.items.length} productos)`;
+      }
+
+      // Última barrera: un cobro sin monto no sale nunca.
+      if (!chargeAmountOk(amountNum)) {
+        console.warn(`[agent] cobro sin monto bloqueado (monto=${amountNum}) convo=${ctx.conversationId}`);
+        return JSON.stringify({ ok: false, error: NO_PRODUCT_TO_CHARGE });
       }
 
       // soloLink: el cliente pidió pagar por el link de Mercado Pago (solo si está activo en el chat).
