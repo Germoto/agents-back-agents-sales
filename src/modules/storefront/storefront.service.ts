@@ -3383,6 +3383,13 @@ export async function getPublicStoreLink(slug: string, token: string, sessionId?
     const digits = realPhoneDigits(c?.phone);
     if (c) prefill = { phone: digits ? `+${digits}` : null, email: maskEmail(c.email), name: c.name ?? null };
   }
+  // Link de un carrito abandonado: el checkout completa ESE pedido pendiente (no crea otro).
+  let draft: { draftId: string; token: string } | null = null;
+  const pendingId = ((link.metadata ?? {}) as { storeOrderId?: string }).storeOrderId;
+  if (prefill && pendingId) {
+    const row = await prisma.storeOrder.findFirst({ where: { id: pendingId, companyId: company.id, status: "PENDIENTE" }, select: { id: true, accessToken: true, metadata: true } });
+    if (row && ((row.metadata ?? {}) as { draft?: boolean }).draft) draft = { draftId: row.id, token: row.accessToken };
+  }
   await prisma.storeLink.update({ where: { id: link.id }, data: { opens: { increment: 1 } } }).catch(() => undefined);
   const sid = (sessionId ?? "").trim().slice(0, 64) || `link:${link.id}`;
   await prisma.storeEvent.create({ data: { companyId: company.id, type: "LINK_OPEN", productId: product.id, linkId: link.id, sessionId: sid } }).catch(() => undefined);
@@ -3403,5 +3410,6 @@ export async function getPublicStoreLink(slug: string, token: string, sessionId?
     expiresAt: state === "ok" ? link.expiresAt : null,
     quedan: state === "ok" && link.kind === "GENERAL" && link.maxUses !== null ? Math.max(0, link.maxUses - link.uses) : null,
     prefill,
+    draft,
   };
 }
