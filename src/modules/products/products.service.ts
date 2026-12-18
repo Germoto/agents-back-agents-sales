@@ -1,3 +1,4 @@
+import { randomUUID } from "crypto";
 import { Prisma } from "@prisma/client";
 import fs from "fs/promises";
 import path from "path";
@@ -44,7 +45,7 @@ type ProductPayload = {
   benefits: Array<{ value: string; sortOrder: number }>;
   includes: Array<{ value: string; sortOrder: number }>;
   bonuses: Array<{ value: string; sortOrder: number }>;
-  faqs: Array<{ question: string; answer: string; sortOrder: number }>;
+  faqs: Array<{ id?: string; question: string; answer: string; sortOrder: number }>;
   objections: Array<{ question: string; answer: string; sortOrder: number }>;
   files: Array<{
     id?: string;
@@ -241,7 +242,38 @@ async function syncProductFiles(
   }
 }
 
+const faqKey = (q: string) => q.replace(/\s+/g, " ").trim().toLowerCase();
+
+/**
+ * Ids de las preguntas frecuentes al guardar: cada una conserva el suyo. Vale el id que
+ * llega (si es de este producto) o, si no llega (Copiloto, importaciones), el de la
+ * pregunta existente con el mismo texto. Solo las preguntas nuevas estrenan id. Antes se
+ * recreaban todas y la tienda «olvidaba» cuáles estaban ocultas (landing.faqHiddenIds). Puro.
+ */
+export function keepFaqIds<T extends { id?: string; question: string }>(
+  existing: Array<{ id: string; question: string }>,
+  incoming: T[],
+  newId: () => string = randomUUID,
+): Array<T & { id: string }> {
+  const free = new Map(existing.map((f) => [f.id, f]));
+  const out: Array<(T & { id: string }) | null> = incoming.map((item) => {
+    if (item.id && free.has(item.id)) {
+      free.delete(item.id);
+      return { ...item, id: item.id };
+    }
+    return null;
+  });
+  incoming.forEach((item, i) => {
+    if (out[i]) return;
+    const match = [...free.values()].find((f) => faqKey(f.question) === faqKey(item.question));
+    if (match) free.delete(match.id);
+    out[i] = { ...item, id: match?.id ?? newId() };
+  });
+  return out as Array<T & { id: string }>;
+}
+
 async function writeProductGraph(tx: Prisma.TransactionClient, productId: string, payload: ProductPayload) {
+  const prevFaqs = await tx.productFaq.findMany({ where: { productId }, select: { id: true, question: true } });
   await tx.productAlias.deleteMany({ where: { productId } });
   await tx.productBenefit.deleteMany({ where: { productId } });
   await tx.productInclude.deleteMany({ where: { productId } });
@@ -278,7 +310,7 @@ async function writeProductGraph(tx: Prisma.TransactionClient, productId: string
 
   if (payload.faqs.length) {
     await tx.productFaq.createMany({
-      data: payload.faqs.map((item) => ({ productId, question: item.question, answer: item.answer, sortOrder: item.sortOrder })),
+      data: keepFaqIds(prevFaqs, payload.faqs).map((item) => ({ id: item.id, productId, question: item.question, answer: item.answer, sortOrder: item.sortOrder })),
     });
   }
 

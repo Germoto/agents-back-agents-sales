@@ -78,6 +78,7 @@ import {
 import { mpCreatePreference, mpLinkAmount } from "../../lib/mercadopago-client";
 import { getEntitlements } from "../billing/entitlements";
 import { publicStoreUrlIfLive } from "../storefront/storefront-public-url";
+import { noteDelivery, noteEmptyDelivery, repurchaseNeedsHuman } from "./repurchase";
 import {
   matchPayments,
   claimPayment,
@@ -1558,9 +1559,9 @@ function pushCrossSell(
   p: BotProduct,
   dd: NonNullable<BotProduct["digitalDelivery"]>,
   find: (id: string) => BotProduct | undefined,
-  shouldPauseHuman: boolean,
+  skip: boolean,
 ): string | null {
-  const crossId = shouldPauseHuman ? null : dd.crossSellProductId ?? null;
+  const crossId = skip ? null : dd.crossSellProductId ?? null;
   if (!crossId) return null;
   const cross = find(crossId);
   if (!cross || cross.id === p.id) return null;
@@ -1702,7 +1703,10 @@ export async function assignAndBuildDelivery(
       console.warn(`[agent] invitación a la tienda activa en "${storeInviteProduct.name}" pero la tienda no está publicada (slug/activación/plan): se omite`);
     }
   }
-  const skipCrossSell = shouldPauseHuman || Boolean(storeInviteUrl);
+  // El cross-sell sale también cuando el producto pasa a atención humana tras vender:
+  // primero la oferta y recién después la pausa (antes nunca se enviaba). La invitación
+  // a la tienda lo sigue reemplazando.
+  const skipCrossSell = Boolean(storeInviteUrl);
 
   for (const id of productIds) {
     const p = find(id);
@@ -2061,6 +2065,7 @@ export async function approveExternalPayment(opts: {
   });
   if (del.delivered.length || del.manualNeeded.length) {
     state.status = del.delivered.length ? "ENTREGADO" : "PAGADO";
+    if (del.delivered.length) noteDelivery(state);
     markPurchased(state, productIds);
     if (del.offeredCrossSellId) state.offeredCrossSellProductId = del.offeredCrossSellId;
     await registerStreamingSubscriptions({
@@ -2215,6 +2220,7 @@ export async function tryApprovePayment(opts: {
       if (del.delivered.length || del.manualNeeded.length) {
         const needsHandoff = del.manualNeeded.length > 0;
         state.status = del.delivered.length ? "ENTREGADO" : "PAGADO";
+        if (del.delivered.length) noteDelivery(state);
         markPurchased(state, productIds);
         if (del.offeredCrossSellId) state.offeredCrossSellProductId = del.offeredCrossSellId;
         // Suscripciones de vencimiento (solo productos STREAMER con duración).
@@ -4284,6 +4290,23 @@ export async function executeTool(
         (lastReceipt.operationNumber || lastReceipt.amountText || lastReceipt.securityCode)
       );
 
+      // Recompra en un chat ya cerrado (repurchase.ts): llegó otra captura. Si no se
+      // puede saber qué producto pagó, no se confirma a ciegas: lo ve un asesor.
+      if (ctx.state.saleReopenedAt && ctx.state.saleReopenedAt === lastReceipt?.at) {
+        const ev = "compra nueva: el chat ya tenía una venta cerrada y llegó otro comprobante";
+        if (!(ctx.guardEvents ??= []).includes(ev)) ctx.guardEvents.push(ev);
+      }
+      if (!ctx.simulate && repurchaseNeedsHuman(ctx.state)) {
+        ctx.state.repurchaseUnknownAt = null;
+        markHandoff(ctx, "HUMAN[PAGO]: el cliente ya había comprado y envió un comprobante nuevo; no se pudo saber qué producto pagó");
+        ctx.outbox.push({
+          kind: "text",
+          text: "Recibí tu comprobante 🙏 Un asesor confirma tu pago y te envía tu acceso en un momentito.",
+        });
+        ctx.turnClosed = "pago nuevo de un cliente que ya compró, derivado a un asesor; el cliente ya tiene el aviso";
+        return JSON.stringify({ ok: true, approved: false, derived: true, note: "Pago nuevo de un cliente que ya había comprado: quedó derivado a un asesor porque no se sabe qué producto pagó. NO lo des por confirmado ni entregues. Deja tu texto final vacío." });
+      }
+
       // Guard de secuencia: no se puede validar si nunca se enviaron los métodos de
       // pago al cliente (no tendría cómo pagar). EXCEPCIÓN: con un comprobante real
       // y fresco, el cliente evidentemente ya tenía los datos y pagó por su cuenta
@@ -4544,8 +4567,31 @@ export async function executeTool(
       let approvedReceiptId: string | null = null;
       // Idempotencia: si ya se entregó (p.ej. la auto-validación de la imagen ya
       // entregó), no volver a enviar el acceso.
+      // No se reenvía, pero tampoco se responde «éxito»: en este turno NO salió nada.
+      // (Pasó en prod: el bot insistió siete veces «ya se te envió» a un cliente que
+      // había pagado otra compra y no había recibido nada.)
       if (!ctx.simulate && ctx.state.status === "ENTREGADO") {
-        return JSON.stringify({ ok: true, alreadyDelivered: true, note: "El acceso YA se entregó. NO lo reenvíes. Si el cliente tiene una duda, respóndela con naturalidad." });
+        const empties = noteEmptyDelivery(ctx.state);
+        const last = ctx.state.lastDeliveryAt
+          ? ` La última entrega de este chat fue el ${new Date(ctx.state.lastDeliveryAt).toLocaleString("es-PE", { timeZone: ctx.config.business.timezone || "America/Lima", dateStyle: "short", timeStyle: "short" })}.`
+          : "";
+        if (empties >= 2) {
+          markHandoff(ctx, "HUMAN[RECLAMO]: el cliente insiste en que no recibió su acceso y no hay ninguna entrega pendiente que enviar");
+          ctx.state.emptyDeliveries = null;
+          ctx.outbox.push({ kind: "text", text: "Voy a pasar tu caso a un asesor para revisarlo ahora mismo 🙏 En un momentito te escribe." });
+          ctx.turnClosed = "reclamo de entrega derivado a un asesor, el cliente ya tiene el aviso";
+          return JSON.stringify({ ok: false, sent: 0, derived: true, note: "No se envió nada: no hay una entrega pendiente. Ya derivé el chat a un asesor y le avisé al cliente. Deja tu texto final vacío." });
+        }
+        return JSON.stringify({
+          ok: false,
+          sent: 0,
+          error:
+            "NO se envió NADA en este turno: no hay ninguna venta aprobada pendiente de entregar en este chat." +
+            last +
+            " PROHIBIDO decirle al cliente que «ya se le envió» o «revisa arriba» si tú no ves el acceso en el historial de ESTA compra. " +
+            "Si el cliente pagó otra compra, pídele la captura del comprobante para validarla. " +
+            "Si dice que no le llegó su acceso, llama a derivar_humano (motivo RECLAMO) en vez de insistir.",
+        });
       }
       // En SIMULACIÓN no hay PaymentReceipt real: entregar según carrito/seleccionado.
       let ids: string[];
@@ -4619,6 +4665,7 @@ export async function executeTool(
       const needsHandoff = manualNeeded.length > 0;
       // Si todo quedó manual (nada entregado automático), el estado no es ENTREGADO.
       ctx.state.status = delivered.length ? "ENTREGADO" : "PAGADO";
+      if (delivered.length) noteDelivery(ctx.state);
       markPurchased(ctx.state, ids);
 
       // Aviso al dueño por cada venta automática (entrega por inventario).
@@ -4667,7 +4714,11 @@ export async function executeTool(
       const notaEntrega = needsHandoff
         ? "Le confirmé el pago y avisé que un asesor le enviará el acceso pendiente en breve. El chat pasa a atención humana: NO ofrezcas nada más ni agregues cierre. Deja tu texto final VACÍO."
         : shouldPauseHuman
-        ? (offeredStore ? "Ya entregué el acceso y los mensajes configurados, y como ÚLTIMO mensaje invité al cliente a visitar la tienda web con su link. " : "Ya entregué el acceso y los mensajes configurados. ") +
+        ? (offeredStore
+            ? "Ya entregué el acceso y los mensajes configurados, y como ÚLTIMO mensaje invité al cliente a visitar la tienda web con su link. "
+            : offeredCrossSell
+            ? "Ya entregué el acceso y los mensajes configurados, y al final le ofrecí el producto relacionado. "
+            : "Ya entregué el acceso y los mensajes configurados. ") +
           "Este producto pasa a atención humana tras la venta: NO ofrezcas más productos ni el catálogo, NO repitas ni inventes el link, NO agregues cierre ni 'gracias por tu compra'. Deja tu texto final VACÍO; un asesor humano continúa desde aquí."
         : offeredCrossSell
         ? "Ya entregué el acceso, los mensajes adicionales y al final ofrecí otro producto con una pregunta abierta ('¿Te cuento más?'). NO agregues ningún cierre ni 'gracias por tu compra': deja tu texto final VACÍO para que la conversación quede ABIERTA en esa oferta y el cliente pueda responder."

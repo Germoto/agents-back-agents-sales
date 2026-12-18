@@ -65,6 +65,7 @@ import { orderDueFor } from "../orders/order-money";
 import { recordSaleForMeta } from "../meta-capi/meta-sales.service";
 import { blockedFolderIdsFor, stripBlockedFolderLinks } from "../drive/drive-guard";
 import { summarizeCart } from "./cart.service";
+import { reopenSaleForNewReceipt } from "./repurchase";
 import { resolveCompanyIdByPhone } from "../public-payments/public-payments.service";
 import { getLinkedPhone } from "../whatsapp-config/whatsapp-config.service";
 import {
@@ -1737,6 +1738,7 @@ async function handleInboundImage(
 
   // CASO A — comprobante: guardar lo leído (aunque sea parcial / nulo) para que el AGENTE
   // lo use en su turno y decida: con código valida solo; sin código pedirá el titular.
+  const prevReceipt = convo.state.lastReceipt ?? null;
   convo.state.lastReceipt = {
     amountText: receipt?.amountText ?? null,
     time: receipt?.time ?? null,
@@ -1745,6 +1747,16 @@ async function handleInboundImage(
     mediaUrl: imageUrl,
     at: new Date().toISOString(),
   };
+  // Recompra: el chat ya tenía una venta cerrada y llega OTRA captura. Se reabre la
+  // venta para que se valide como cualquier compra (antes respondía «ya está confirmado»
+  // sin buscar el comprobante nuevo). Ver repurchase.ts.
+  if (convo.state.status === "PAGADO" || convo.state.status === "ENTREGADO") {
+    const cartNow = await summarizeCart(companyId, convo.customerId).catch(() => null);
+    const reopened = reopenSaleForNewReceipt(convo.state, prevReceipt, cartNow?.productIds ?? []);
+    if (reopened !== "no") {
+      console.log(`[agent] compra nueva en chat cerrado (${reopened}) convo=${convo.conversationId}`);
+    }
+  }
   // Contexto de pago implícito: si nunca se enviaron los métodos por herramienta
   // (cliente recurrente que paga directo, o el dato salió en texto libre), un
   // comprobante con datos prueba que el cliente ya los tenía. Así el turno arranca

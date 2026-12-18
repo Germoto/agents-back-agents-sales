@@ -17,6 +17,7 @@ import { getConversationRuntime, recordMessage, saveState, type ConversationStat
 import { CANCEL_REASON, cancelPendingReminders } from "../scheduler/scheduler.service";
 import { markFollowupReset } from "../scheduler/smart-followup";
 import { clearMpLinkState } from "../agent/payment-methods";
+import { noteDelivery } from "../agent/repurchase";
 import { confirmOwnerReviewedPayment } from "../orders/order-notify.service";
 
 export type ApprovedReceiptDelivery = {
@@ -48,6 +49,15 @@ export function deliveredByHand(links: string[], sentMessages: Array<string | nu
 /** Cuánto atrás se busca una entrega hecha a mano en el chat. */
 const HAND_DELIVERY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
+/** Margen antes de la llegada del comprobante en el que una entrega a mano aún es de esta venta. */
+const HAND_DELIVERY_MARGIN_MS = 10 * 60 * 1000;
+
+/** Desde cuándo se busca la entrega a mano de un comprobante. Puro. */
+export function handDeliverySince(receiptCreatedAt: Date, now: Date = new Date()): Date {
+  const windowStart = now.getTime() - HAND_DELIVERY_WINDOW_MS;
+  return new Date(Math.max(windowStart, receiptCreatedAt.getTime() - HAND_DELIVERY_MARGIN_MS));
+}
+
 const skip = (reason: string): ApprovedReceiptDelivery => ({ delivered: false, sent: 0, reason, manualNeeded: [], outOfStock: [] });
 
 export async function deliverApprovedReceipt(companyId: string, receiptId: string): Promise<ApprovedReceiptDelivery> {
@@ -69,7 +79,7 @@ export async function deliverApprovedReceipt(companyId: string, receiptId: strin
 async function deliverReceipt(companyId: string, receiptId: string): Promise<ApprovedReceiptDelivery> {
   const receipt = await prisma.paymentReceipt.findFirst({
     where: { id: receiptId, companyId },
-    select: { id: true, status: true, productId: true, customerId: true, digitalSaleId: true, customer: { select: { phone: true } } },
+    select: { id: true, status: true, productId: true, customerId: true, digitalSaleId: true, createdAt: true, customer: { select: { phone: true } } },
   });
   if (!receipt) return skip("comprobante no encontrado");
   if (receipt.status !== "APROBADO") return skip(`comprobante ${receipt.status}, no aprobado`);
@@ -102,7 +112,9 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
       where: {
         conversationId: conversation.id,
         role: { in: ["ASSISTANT", "ADMIN"] },
-        createdAt: { gte: new Date(Date.now() - HAND_DELIVERY_WINDOW_MS) },
+        // Solo cuenta lo enviado desde que llegó ESTE comprobante (con un margen): la
+        // entrega de una compra anterior con el mismo link no es la de esta venta.
+        createdAt: { gte: handDeliverySince(receipt.createdAt) },
         OR: links.map((l) => ({ message: { contains: l } })),
       },
       select: { message: true },
@@ -110,6 +122,7 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
     });
     if (deliveredByHand(links, sent.map((m) => m.message))) {
       state.status = "ENTREGADO";
+      noteDelivery(state);
       state.purchasedProductIds = Array.from(new Set([...purchased, receipt.productId]));
       state.activeOffer = null;
       state.pendingRecheckAt = null;
@@ -168,6 +181,7 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
 
   // Mismo estado que deja el agente al entregar.
   state.status = "ENTREGADO";
+  noteDelivery(state);
   state.purchasedProductIds = Array.from(new Set([...purchased, receipt.productId]));
   state.activeOffer = null;
   state.pendingRecheckAt = null;

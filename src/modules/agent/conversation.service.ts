@@ -79,6 +79,14 @@ export interface ConversationState {
     mediaUrl?: string | null;
     at?: string;
   } | null;
+  /** Recompra (repurchase.ts): `at` de la captura que reabrió una venta ya cerrada. */
+  saleReopenedAt?: string | null;
+  /** Recompra: `at` de la captura que reabrió la venta sin poder saber qué producto pagó. */
+  repurchaseUnknownAt?: string | null;
+  /** Última entrega real hecha en este chat. */
+  lastDeliveryAt?: string | null;
+  /** Llamadas a entregar_producto que no enviaron nada desde la última entrega real. */
+  emptyDeliveries?: { count: number; since: string } | null;
   /** Si hay un reintento de validación de pago agendado (evita duplicar el PAYMENT_RECHECK). */
   pendingRecheckAt?: string | null;
   /** «La reviso yo»: pago ya reportado al dueño (hora del aviso y de la captura que lo originó). */
