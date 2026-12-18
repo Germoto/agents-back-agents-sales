@@ -11,7 +11,7 @@ import { ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { buildBotConfig } from "../bot/bot.service";
 import { loadWhatsappSender, sendText, webSender } from "../agent/outbound";
-import { assignAndBuildDelivery, autoSaleNotice, muteCustomerToHuman } from "../agent/agent-tools";
+import { applyLinkOffers, assignAndBuildDelivery, autoSaleNotice, muteCustomerToHuman, settleWebPurchaseByChat } from "../agent/agent-tools";
 import { flushOutbox, gapMsFor } from "../agent/delivery";
 import { getConversationRuntime, recordMessage, saveState, type ConversationState } from "../agent/conversation.service";
 import { CANCEL_REASON, cancelPendingReminders } from "../scheduler/scheduler.service";
@@ -189,6 +189,9 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
   markFollowupReset(state);
   clearMpLinkState(state);
   if (del.offeredCrossSellId) state.offeredCrossSellProductId = del.offeredCrossSellId;
+  applyLinkOffers(state, del);
+  // Aprobado a mano: si esa compra también estaba pendiente en la tienda web, se cierra.
+  await settleWebPurchaseByChat(companyId, receipt.customerId, state, [receipt.productId]);
   await saveState(conversation.id, state);
   if (receipt.digitalSaleId) {
     await prisma.digitalSale.update({ where: { id: receipt.digitalSaleId }, data: { status: "ENTREGADO", deliveredAt: new Date() } }).catch(() => undefined);
@@ -285,12 +288,13 @@ export async function resendProductDelivery(
 
   const ids = { companyId, customerId: conversation.customerId, conversationId: conversation.id };
   const r = await flushOutbox(sender, to, all, ids, gapMsFor(config.business));
-  if (del.offeredCrossSellId) {
-    // Mismo contexto que tras una entrega: el agente sabe qué producto se ofreció.
+  if (del.offeredCrossSellId || del.linkOffers?.length) {
+    // Mismo contexto que tras una entrega: el agente sabe qué producto se ofreció y a qué precio.
     const runtime = await getConversationRuntime(conversation.id);
     if (runtime) {
       const state = (runtime.state ?? {}) as ConversationState;
-      state.offeredCrossSellProductId = del.offeredCrossSellId;
+      if (del.offeredCrossSellId) state.offeredCrossSellProductId = del.offeredCrossSellId;
+      applyLinkOffers(state, del);
       await saveState(conversation.id, state);
     }
   }

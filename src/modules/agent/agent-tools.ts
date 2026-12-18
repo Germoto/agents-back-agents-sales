@@ -80,7 +80,7 @@ import { getEntitlements } from "../billing/entitlements";
 import { publicStoreUrlIfLive } from "../storefront/storefront-public-url";
 import { noteDelivery, noteEmptyDelivery, repurchaseNeedsHuman } from "./repurchase";
 import { closeWebCart } from "../storefront/store-recovery.service";
-import { consumePersonalLinksPaidByChat } from "../storefront/store-links.service";
+import { consumePersonalLinksPaidByChat, hasLinkVar, linkPrice, renderLinkVars, replaceLinkVars } from "../storefront/store-links.service";
 import {
   matchPayments,
   claimPayment,
@@ -1642,6 +1642,18 @@ export interface AssignedDeliveryResult {
   storeInvite: OutboxMessage | null;
   offeredStore: boolean;
   shouldPauseHuman: boolean;
+  /** Links de compra personales con descuento que salieron en esta entrega ({link_oferta}). */
+  linkOffers?: Array<{ productId: string; priceText: string }>;
+}
+
+/**
+ * La entrega le dejó al cliente un link personal con descuento: el agente respeta ESE
+ * mismo precio si el cliente prefiere pagar por el chat (mecanismo de precio personal).
+ */
+export function applyLinkOffers(state: ConversationState, del: { linkOffers?: Array<{ productId: string; priceText: string }> }): void {
+  const offer = del.linkOffers?.[0];
+  if (!offer) return;
+  state.activeOffer = { productId: offer.productId, priceText: offer.priceText, at: new Date().toISOString(), source: "link" };
 }
 
 export const DEFAULT_STORE_INVITE_TEXT = "🛍️ Tenemos más productos que te pueden interesar. Visita nuestra tienda: {tienda}";
@@ -1913,7 +1925,33 @@ export async function assignAndBuildDelivery(
     }
   }
 
-  return { outbox, delivered, manualNeeded, outOfStock, autoSales, offeredCrossSellId, offeredCatalog, storeInvite, offeredStore, shouldPauseHuman };
+  // {link_oferta}: cada comprador recibe SU link de compra personal. Sin código apunta al
+  // producto ofrecido en el cross-sell; {link_oferta:CODIGO} usa la plantilla del panel.
+  const linkOffers: Array<{ productId: string; priceText: string }> = [];
+  const textOf = (m: OutboxMessage): string => (m.kind === "text" ? (m.text ?? "") : m.kind === "media" ? (m.caption ?? "") : "");
+  const withVars = [...outbox, ...(storeInvite ? [storeInvite] : [])].filter((m) => hasLinkVar(textOf(m)));
+  for (const m of withVars) {
+    let text: string = textOf(m) ?? "";
+    if (opts.simulate) {
+      text = replaceLinkVars(text, new Proxy({}, { get: () => "https://tu-tienda.flowapp.pe/l/ejemplo" }) as Record<string, string>);
+    } else {
+      const r = await renderLinkVars(text, {
+        companyId: opts.companyId,
+        customerId: opts.customerId,
+        offer: offeredCrossSellId ? { productId: offeredCrossSellId, origin: "oferta_post_venta" } : null,
+      });
+      text = r.text;
+      for (const l of r.issued) {
+        const list = parseAmountNumber(findProductPrice(config, l.productId));
+        const priced = list ? linkPrice(list, l.discountType, l.discountValue) : null;
+        if (priced && priced.discount > 0) linkOffers.push({ productId: l.productId, priceText: priced.final.toFixed(2) });
+      }
+    }
+    if (m.kind === "text") m.text = text;
+    else if (m.kind === "media") m.caption = text || undefined;
+  }
+
+  return { outbox, delivered, manualNeeded, outOfStock, autoSales, offeredCrossSellId, offeredCatalog, storeInvite, offeredStore, shouldPauseHuman, linkOffers };
 }
 
 /** Formatea el aviso al dueño de una venta automática (entrega por inventario). */
@@ -2113,6 +2151,7 @@ export async function approveExternalPayment(opts: {
     if (del.delivered.length) noteDelivery(state);
     markPurchased(state, productIds);
     if (del.offeredCrossSellId) state.offeredCrossSellProductId = del.offeredCrossSellId;
+    applyLinkOffers(state, del);
     await registerStreamingSubscriptions({
       config,
       companyId,
@@ -2269,6 +2308,7 @@ export async function tryApprovePayment(opts: {
         if (del.delivered.length) noteDelivery(state);
         markPurchased(state, productIds);
         if (del.offeredCrossSellId) state.offeredCrossSellProductId = del.offeredCrossSellId;
+    applyLinkOffers(state, del);
         // Suscripciones de vencimiento (solo productos STREAMER con duración).
         await registerStreamingSubscriptions({
           config,
@@ -4705,6 +4745,7 @@ export async function executeTool(
         // Contexto para el siguiente turno: el agente sabe qué producto ofreció.
         ctx.state.offeredCrossSellProductId = del.offeredCrossSellId;
       }
+      applyLinkOffers(ctx.state, del);
       if (!delivered.length && !manualNeeded.length) {
         return JSON.stringify({ ok: false, error: "No se encontró entrega digital configurada para el producto pagado." });
       }

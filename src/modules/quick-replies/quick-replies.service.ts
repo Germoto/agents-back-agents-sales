@@ -7,6 +7,7 @@
  */
 
 import { Prisma } from "@prisma/client";
+import { hasLinkVar, renderLinkVars } from "../storefront/store-links.service";
 import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
 import { loadWhatsappSender, sendText, sendMedia } from "../agent/outbound";
@@ -242,7 +243,9 @@ export async function sendQuickReply(
   for (let i = 0; !skipMessages && sender && i < messages.length; i++) {
     const msg = messages[i];
     try {
-      const text = (await applyFirma(companyId, msg.text)) ?? msg.text ?? null;
+      // {link_oferta:CODIGO}: link de compra personal de este cliente (plantilla del panel).
+      const withLink = hasLinkVar(msg.text) ? (await renderLinkVars(msg.text, { companyId, customerId: convo.customerId })).text : msg.text;
+      const text = (await applyFirma(companyId, withLink)) ?? withLink ?? null;
       const result =
         msg.type === "text"
           ? await sendText(sender, to, text ?? "")
