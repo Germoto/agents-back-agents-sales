@@ -51,7 +51,80 @@ export const storeCheckoutSchema = z.object({
   emailMarketing: z.boolean().optional(),
   // Order bump de la landing del producto principal (precio especial validado en el backend).
   bumpProductId: z.string().uuid().optional().nullable(),
+  // Link de compra con el que se abrió el checkout (token de <tienda>/l/<token>).
+  link: z.string().trim().max(40).optional().nullable(),
+  // Pedido pendiente guardado al escribir el celular: se completa ese mismo.
+  draftId: z.string().uuid().optional().nullable(),
+  draftToken: z.string().trim().max(60).optional().nullable(),
 }).refine(hasProducts, { message: "Elige al menos un producto", path: ["productId"] });
+
+// POST /:slug/draft — el comprador escribió su celular (pedido pendiente para recuperar por WhatsApp)
+export const storeDraftSchema = z.object({
+  phone: z.string().trim().min(8).max(30),
+  productId: z.string().uuid().optional(),
+  productIds: z.array(z.string().uuid()).min(1).max(10).optional(),
+  bumpProductId: z.string().uuid().optional().nullable(),
+  coupon: z.string().trim().max(30).optional().nullable(),
+  link: z.string().trim().max(40).optional().nullable(),
+  sessionId: z.string().trim().max(64).optional().nullable(),
+  pageUrl: z.string().trim().max(500).optional().nullable(),
+  draftId: z.string().uuid().optional().nullable(),
+  draftToken: z.string().trim().max(60).optional().nullable(),
+}).refine((v) => Boolean(v.productId || v.productIds?.length), { message: "Elige al menos un producto", path: ["productId"] });
+
+// GET /:slug/link/:token
+export const storeLinkParamsSchema = z.object({ slug: z.string().trim().min(1).max(80), token: z.string().trim().min(4).max(40) });
+export const storeLinkQuerySchema = z.object({ s: z.string().trim().max(64).optional() });
+
+// Panel: links de compra
+const linkDiscountFields = {
+  discountType: z.enum(["NONE", "PERCENT", "FIXED", "PRICE"]).optional().nullable(),
+  discountValue: z.coerce.number().positive().max(1_000_000).optional().nullable(),
+};
+export const createStoreLinkSchema = z.object({
+  kind: z.enum(["PERSONAL", "GENERAL"]),
+  productId: z.string().uuid(),
+  ...linkDiscountFields,
+  // Vigencia: horas desde ahora o fecha exacta (ISO). Sin ninguna, no vence.
+  hours: z.coerce.number().int().positive().max(24 * 365).optional().nullable(),
+  expiresAt: z.string().datetime().optional().nullable(),
+  maxUses: z.coerce.number().int().positive().max(1_000_000).optional().nullable(),
+  customerId: z.string().uuid().optional().nullable(),
+  origin: z.string().trim().max(40).optional().nullable(),
+  label: z.string().trim().max(80).optional().nullable(),
+});
+export const storeLinkIdParamsSchema = z.object({ id: z.string().uuid() });
+export const updateStoreLinkSchema = z.object({ active: z.boolean() });
+export const listStoreLinksQuerySchema = z.object({
+  kind: z.enum(["PERSONAL", "GENERAL"]).optional(),
+  origin: z.string().trim().max(40).optional(),
+  page: z.coerce.number().int().positive().max(1000).optional(),
+});
+export const storeLinkTemplateSchema = z.object({
+  code: z.string().trim().min(1).max(30),
+  productId: z.string().uuid(),
+  ...linkDiscountFields,
+  hours: z.coerce.number().int().positive().max(24 * 90).optional().nullable(),
+  origin: z.string().trim().max(40).optional().nullable(),
+  active: z.boolean().optional(),
+});
+export const storeRangeQuerySchema = z.object({
+  from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  days: z.coerce.number().int().positive().max(365).optional(),
+});
+// Panel: recuperación de carrito por WhatsApp
+export const whatsappRecoverySchema = z.object({
+  enabled: z.boolean().optional(),
+  delayMinutes: z.coerce.number().int().min(5).max(1440).optional(),
+  message: z.string().trim().max(1000).optional(),
+  dailyCap: z.coerce.number().int().min(1).max(500).optional(),
+  second: z.object({
+    enabled: z.boolean().optional(),
+    delayHours: z.coerce.number().int().min(1).max(72).optional(),
+    message: z.string().trim().max(1000).optional(),
+  }).optional(),
+});
 
 // POST /order/:id/receipt (multipart: file + payerName)
 export const storeReceiptBodySchema = z.object({
@@ -204,6 +277,7 @@ export const storeQuoteSchema = z
     productIds: z.array(z.string().uuid()).min(1).max(10).optional(),
     items: z.array(storeCartItemSchema).min(1).max(30).optional(),
     coupon: z.string().trim().max(30).optional().nullable(),
+    link: z.string().trim().max(40).optional().nullable(),
     bumpProductId: z.string().uuid().optional().nullable(),
     entrega: z.string().trim().max(20).optional().nullable(),
     cobro: z.enum(["adelantado", "contra_entrega"]).optional().nullable(),

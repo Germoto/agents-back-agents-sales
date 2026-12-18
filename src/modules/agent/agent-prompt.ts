@@ -13,6 +13,7 @@ import type { ConversationState } from "./conversation.service";
 import { HUMAN_AGENT_TAG, REMINDER_TAG } from "./conversation.service";
 import { voiceModelHasTags } from "../voice/voice-limits";
 import { SPOKEN_RULE, pronunciationsLine } from "../voice/voice-speech";
+import { webCartOf } from "../storefront/store-recovery.service";
 import { emailDeliveryAvailable, crmToolAvailable, groupToolAvailable, stickerToolAvailable, voiceToolAvailable, driveSearchAvailable, productsWithDrive, agentHttpActionsOf, postponeAvailable, shippingOf, agencySearchAvailable, type AgentHttpAction } from "./agent-tools";
 import { describeShippingConfig, type ShippingConfig } from "../shipping/shipping-config";
 import { activePostpone, formatPostponeDate } from "../scheduler/smart-followup";
@@ -529,6 +530,21 @@ function storeLinksLine(extra?: PromptExtras): string | null {
   return `TIENDA WEB DEL NEGOCIO: ${s.url} . Ahí el cliente ve los productos con fotos y puede hacer y pagar su pedido por su cuenta. Puedes compartir el enlace de la tienda o el de un producto.${products} Copia los enlaces tal cual; no inventes otros.`;
 }
 
+/**
+ * Compra que el cliente dejó a medias en la tienda web y por la que el negocio le escribió
+ * (recuperación de carrito). Contexto, no regla comercial: el agente retoma esa compra.
+ */
+function webCartLine(state: ConversationState): string | null {
+  const w = webCartOf(state);
+  if (!w) return null;
+  return (
+    `COMPRA WEB PENDIENTE: este cliente empezó a comprar «${w.productName}» en la tienda web por ${w.priceText} y no terminó de pagar; el negocio le escribió por eso (origen: carrito abandonado web). ` +
+    `NO es un lead nuevo: no le presentes el catálogo, no le envíes la ficha desde cero ni le ofrezcas otro producto. Retoma ESA compra: resuelve la duda que lo frenó y mantén el mismo precio (${w.priceText}). ` +
+    (w.linkUrl ? `Su link para terminar en un clic es ${w.linkUrl} (cópialo tal cual si hace falta recordárselo). ` : "") +
+    `Si prefiere pagar por aquí, cóbrale ese mismo monto con enviar_metodos_pago y valida el pago como siempre: al pagar por cualquiera de las dos vías el pedido de la web se cierra solo.`
+  );
+}
+
 function upcomingBookingLine(extra?: PromptExtras): string | null {
   const b = extra?.upcomingBooking;
   if (!b) return null;
@@ -848,6 +864,8 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
     // Agenda: horarios que el agente ya ofreció (los resultados de tools no sobreviven
     // entre turnos; sin esto el modelo reconsulta y se contradice).
     ...(offeredSlotsLine(state, config) ? [offeredSlotsLine(state, config)!, ""] : []),
+    // Tienda web: compra que dejó a medias y por la que se le escribió (recuperación de carrito).
+    ...(webCartLine(state) ? [webCartLine(state)!, ""] : []),
     // Agenda: cita vigente del cliente (sin esto el modelo "agenda" otra en vez de moverla).
     ...(upcomingBookingLine(extra) ? [upcomingBookingLine(extra)!, ""] : []),
     // Envíos: pedido vigente del cliente (estado, pagos, agencia, guía).

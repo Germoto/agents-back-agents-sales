@@ -107,6 +107,8 @@ enum ScheduledMessageType {
   PAYMENT_RECHECK
   RENEWAL
   BOOKING_REMINDER
+  // Recuperación por WhatsApp de un carrito abandonado en la tienda web.
+  WEB_CART
 }
 
 enum ScheduledMessageStatus {
@@ -206,6 +208,8 @@ model Company {
   whatsappGroups       WhatsappGroup[]
   storeEvents          StoreEvent[]
   coupons              Coupon[]
+  storeLinks           StoreLink[]
+  storeLinkTemplates   StoreLinkTemplate[]
   storeEmails          StoreEmail[]
   storeEmailCampaigns  StoreEmailCampaign[]
   quickReplies         QuickReply[]
@@ -2073,6 +2077,8 @@ model StorefrontConfig {
   productOverrides      Json?
   // Correos automáticos de la tienda: {abandonedCheckout: {enabled, steps[]}, postPurchase: {...}, welcome: {...}}.
   emailReminders        Json?
+  // Recuperación de carrito por WhatsApp: {enabled, delayMinutes, message, second: {enabled, delayHours, message}, dailyCap}. Apagada por defecto.
+  whatsappRecovery      Json?
   // Barra de anuncio superior {enabled, text, countdown: "none" | "offer" | ISO}.
   announcement          Json?
   // Combos por volumen {enabled, tiers: [{minQty, discountPct}], allBundle: {enabled, price, label}}.
@@ -2181,6 +2187,8 @@ model StoreEvent {
   orderId    String?  @db.Uuid
   // Campaña de correo de origen (clics con utm_campaign=<id>).
   campaignId String?  @db.Uuid
+  // Link de compra abierto (eventos LINK_OPEN).
+  linkId     String?  @db.Uuid
   sessionId  String
   createdAt  DateTime @default(now())
   company    Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
@@ -2199,6 +2207,9 @@ enum StoreOrderStatus {
   FALLIDO
   // Tienda física: pedido registrado sin pago en línea (contra entrega).
   CONFIRMADO
+  // Carrito web recuperado por WhatsApp: el cliente terminó pagando en el chat. La venta
+  // y la entrega son las del chat; este pedido solo se cierra (no cuenta otra venta).
+  PAGADO_CHAT
 }
 
 model StoreOrder {
@@ -2240,6 +2251,8 @@ model StoreOrder {
   deliveredAt     DateTime?
   failureReason   String?
   metadata        Json?
+  // Link de compra con el que se abrió el checkout (sin FK: el pedido se conserva).
+  linkId          String?          @db.Uuid
   createdAt       DateTime         @default(now())
   updatedAt       DateTime         @updatedAt
   company         Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
@@ -2248,6 +2261,66 @@ model StoreOrder {
 
   @@index([companyId, createdAt])
   @@index([companyId, status])
+  @@index([companyId, linkId])
+}
+
+/// Link de compra directa de la tienda: abre con el producto en el carrito y el descuento
+/// ya aplicado. PERSONAL = para un cliente (un solo uso, con su celular puesto);
+/// GENERAL = para compartir (grupo, anuncios, redes; sin datos de nadie).
+model StoreLink {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId     String    @db.Uuid
+  // Código corto de la URL: <tienda>/l/<token>.
+  token         String    @unique
+  // PERSONAL | GENERAL
+  kind          String    @default("PERSONAL")
+  productId     String    @db.Uuid
+  // NONE | PERCENT (value = %) | FIXED (value = monto a restar) | PRICE (value = precio final)
+  discountType  String    @default("NONE")
+  discountValue Decimal?  @db.Decimal(12, 2)
+  // Vencido abre igual, con el precio normal.
+  expiresAt     DateTime?
+  // null = sin límite (los PERSONAL nacen con 1).
+  maxUses       Int?
+  uses          Int       @default(0)
+  opens         Int       @default(0)
+  // Solo PERSONAL: a quién pertenece (sin FK: el link se conserva si se borra el cliente).
+  customerId    String?   @db.Uuid
+  // De dónde sale: oferta_post_venta | recordatorio | asesor | carrito_abandonado | grupo | anuncio | redes | otro
+  origin        String    @default("otro")
+  // Plantilla que lo generó ({link_oferta:CODIGO}), si aplica.
+  templateCode  String?
+  label         String?
+  active        Boolean   @default(true)
+  // Quién lo creó: panel:<nombre> | copiloto | mcp | sistema
+  createdBy     String?
+  metadata      Json?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  company       Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, createdAt])
+  @@index([companyId, customerId, productId])
+}
+
+/// Plantilla de link de compra: una oferta lista para usar como variable en mensajes
+/// ({link_oferta:CODIGO}); cada cliente recibe su propio link PERSONAL.
+model StoreLinkTemplate {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId     String   @db.Uuid
+  code          String
+  productId     String   @db.Uuid
+  discountType  String   @default("NONE")
+  discountValue Decimal? @db.Decimal(12, 2)
+  // Horas de vigencia del link desde que se envía.
+  hours         Int      @default(48)
+  origin        String   @default("oferta_post_venta")
+  active        Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  company       Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, code])
 }
 
 // ---------------------------------------------------------------------------

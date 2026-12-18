@@ -33,6 +33,16 @@ import {
   updateStorefrontConfigController,
 } from "./storefront.controller";
 
+import {
+  createLinkTemplateController, createStoreLinkController, deleteLinkTemplateController, getWhatsappRecoveryController,
+  listLinkTemplatesController, listStoreLinksController, storeLinkMetricsController, updateLinkTemplateController,
+  updateStoreLinkController, updateWhatsappRecoveryController,
+} from "./store-links.controller";
+import {
+  createStoreLinkSchema, listStoreLinksQuerySchema, storeLinkIdParamsSchema, storeLinkTemplateSchema, storeRangeQuerySchema,
+  updateStoreLinkSchema, whatsappRecoverySchema,
+} from "./storefront.schemas";
+
 const router = Router();
 
 router.use(requireAuth);
@@ -66,5 +76,19 @@ router.get("/coupons", asyncHandler(listCouponsController));
 router.post("/coupons", validate({ body: createCouponSchema }), asyncHandler(createCouponController));
 router.put("/coupons/:id", validate({ params: couponIdParamsSchema, body: updateCouponSchema }), asyncHandler(updateCouponController));
 router.delete("/coupons/:id", validate({ params: couponIdParamsSchema }), asyncHandler(deleteCouponController));
+
+// Links de compra directa (producto en el carrito y descuento aplicado) y sus plantillas.
+router.get("/links", validate({ query: listStoreLinksQuerySchema }), asyncHandler(listStoreLinksController));
+router.post("/links", validate({ body: createStoreLinkSchema }), asyncHandler(createStoreLinkController));
+router.patch("/links/:id", validate({ params: storeLinkIdParamsSchema, body: updateStoreLinkSchema }), asyncHandler(updateStoreLinkController));
+router.get("/link-metrics", validate({ query: storeRangeQuerySchema }), asyncHandler(storeLinkMetricsController));
+router.get("/link-templates", asyncHandler(listLinkTemplatesController));
+router.post("/link-templates", validate({ body: storeLinkTemplateSchema }), asyncHandler(createLinkTemplateController));
+router.put("/link-templates/:id", validate({ params: storeLinkIdParamsSchema, body: storeLinkTemplateSchema }), asyncHandler(updateLinkTemplateController));
+router.delete("/link-templates/:id", validate({ params: storeLinkIdParamsSchema }), asyncHandler(deleteLinkTemplateController));
+
+// Recuperación de carrito por WhatsApp (configuración y resultados).
+router.get("/whatsapp-recovery", validate({ query: storeRangeQuerySchema }), asyncHandler(getWhatsappRecoveryController));
+router.put("/whatsapp-recovery", validate({ body: whatsappRecoverySchema }), asyncHandler(updateWhatsappRecoveryController));
 
 export default router;

@@ -79,6 +79,8 @@ import { mpCreatePreference, mpLinkAmount } from "../../lib/mercadopago-client";
 import { getEntitlements } from "../billing/entitlements";
 import { publicStoreUrlIfLive } from "../storefront/storefront-public-url";
 import { noteDelivery, noteEmptyDelivery, repurchaseNeedsHuman } from "./repurchase";
+import { closeWebCart } from "../storefront/store-recovery.service";
+import { consumePersonalLinksPaidByChat } from "../storefront/store-links.service";
 import {
   matchPayments,
   claimPayment,
@@ -2025,6 +2027,20 @@ async function registerStreamingSubscriptions(opts: {
 }
 
 /**
+ * El cliente pagó por el CHAT algo que también tenía en la tienda web: el pedido web
+ * pendiente queda «Pagado por chat» (sin duplicar venta ni entrega) y su link personal
+ * de ese producto queda usado. Best-effort.
+ */
+export async function settleWebPurchaseByChat(companyId: string, customerId: string, state: ConversationState, productIds: string[]): Promise<void> {
+  try {
+    if (state.webCart) await closeWebCart(companyId, customerId, state, "chat");
+    await consumePersonalLinksPaidByChat(companyId, customerId, productIds);
+  } catch (err) {
+    console.warn("[agent] no se cerró la compra web al pagar por el chat:", err instanceof Error ? err.message : err);
+  }
+}
+
+/**
  * Aprueba una venta cuyo pago YA fue confirmado por una pasarela externa
  * (Mercado Pago vía webhook verificado contra su API): sin matching de
  * comprobantes. Reutiliza el mismo camino post-aprobación de tryApprovePayment
@@ -2040,10 +2056,16 @@ export async function approveExternalPayment(opts: {
   productIds?: string[];
   /** Comprobante que origina el pago (idempotencia de la entrega por API). */
   receiptId?: string | null;
+  /**
+   * Venta nueva confirmada por su propio origen (pedido de la tienda web, idempotente
+   * por pedido): se entrega aunque el chat ya tuviera una venta cerrada. Sin esto, un
+   * cliente que ya compró no recibía por WhatsApp su compra de la tienda.
+   */
+  newSale?: boolean;
 }): Promise<ApprovePaymentResult> {
   const { companyId, customerId, config, state } = opts;
   const status = state.status ?? "";
-  if (status === "PAGADO" || status === "ENTREGADO") {
+  if (!opts.newSale && (status === "PAGADO" || status === "ENTREGADO")) {
     return { approved: true, kind: "already" };
   }
 
@@ -2065,6 +2087,9 @@ export async function approveExternalPayment(opts: {
   clearMpLinkState(state);
   // Pagó: una compra futura empieza su seguimiento desde el paso 1 y sin pausa.
   markFollowupReset(state);
+  // Pago por el chat de una compra que venía de la web: el pedido web se cierra solo
+  // (la venta nueva de la tienda cierra el suyo en fulfillStoreOrder).
+  if (!opts.newSale) await settleWebPurchaseByChat(companyId, customerId, state, productIds);
   try {
     await cancelPendingReminders(companyId, customerId, [
       ScheduledMessageType.ABANDONED_CART,
@@ -2216,6 +2241,7 @@ export async function tryApprovePayment(opts: {
     clearMpLinkState(state);
     // Una compra futura empieza su seguimiento desde el paso 1 y sin pausa.
     markFollowupReset(state);
+    await settleWebPurchaseByChat(companyId, customerId, state, productIds);
 
     // Pagó: cancelar los follow-ups de abandono/silencio pendientes (ya no aplican).
     try {

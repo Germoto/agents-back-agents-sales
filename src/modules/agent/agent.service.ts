@@ -66,6 +66,7 @@ import { recordSaleForMeta } from "../meta-capi/meta-sales.service";
 import { blockedFolderIdsFor, stripBlockedFolderLinks } from "../drive/drive-guard";
 import { summarizeCart } from "./cart.service";
 import { reopenSaleForNewReceipt } from "./repurchase";
+import { cancelWebCartReminders, webCartOf } from "../storefront/store-recovery.service";
 import { resolveCompanyIdByPhone } from "../public-payments/public-payments.service";
 import { getLinkedPhone } from "../whatsapp-config/whatsapp-config.service";
 import {
@@ -1091,6 +1092,8 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
     ScheduledMessageType.ABANDONED_CART,
     ScheduledMessageType.LEFT_ON_READ,
   ], { reason: CANCEL_REASON.rescheduled });
+  // Carrito web: el cliente ya respondió, el segundo aviso de recuperación sobra.
+  if (ctx.state.webCart) await cancelWebCartReminders(companyId, customerId, "el cliente respondió");
 
   // Recordatorios solicitados por el modelo (clampeados a horario hábil)
   for (const r of ctx.reminders) {
@@ -1425,6 +1428,8 @@ export async function handleExternalPaymentApproved(opts: {
   /** Pedido con «Envíos» que cobraba el link: el pago se le acredita (adelanto o saldo). */
   orderId?: string | null;
   orderAmount?: number;
+  /** Venta nueva idempotente por su origen (pedido de la tienda): entrega aunque el chat ya tuviera una venta cerrada. */
+  newSale?: boolean;
 }): Promise<void> {
   const provider = opts.provider ?? "Mercado Pago";
   try {
@@ -1514,6 +1519,7 @@ export async function handleExternalPaymentApproved(opts: {
       state,
       productIds: opts.productIds,
       receiptId: opts.receiptId ?? null,
+      newSale: opts.newSale === true,
     });
 
     if ("kind" in result && result.kind === "already") {
@@ -1957,6 +1963,9 @@ async function scheduleAutoReminders(
 ): Promise<void> {
   // Modo ausente: quien ya pagó y espera la validación no recibe recordatorios de venta.
   if (awayPaymentWaiting(state)) return;
+  // Carrito web en recuperación: a este chat solo le salen los avisos de esa recuperación,
+  // no los recordatorios automáticos de un lead normal.
+  if (webCartOf(state)) return;
   const cart = await summarizeCart(companyId, customerId);
   const pid = cart.items[0]?.productId ?? state.selectedProductId ?? null;
   const product = pid ? config.products.find((p) => p.id === pid || p.slug === pid) : undefined;

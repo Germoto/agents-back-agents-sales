@@ -79,6 +79,8 @@ export interface ConversationState {
     mediaUrl?: string | null;
     at?: string;
   } | null;
+  /** Compra que el cliente dejó a medias en la tienda web y se está recuperando por WhatsApp (store-recovery.service.ts). */
+  webCart?: { storeOrderId: string; productIds: string[]; productName: string; price: number; priceText: string; linkUrl: string | null; at: string } | null;
   /** Recompra (repurchase.ts): `at` de la captura que reabrió una venta ya cerrada. */
   saleReopenedAt?: string | null;
   /** Recompra: `at` de la captura que reabrió la venta sin poder saber qué producto pagó. */
