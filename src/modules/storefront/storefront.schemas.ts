@@ -90,6 +90,8 @@ export const createStoreLinkSchema = z.object({
   expiresAt: z.string().datetime().optional().nullable(),
   maxUses: z.coerce.number().int().positive().max(1_000_000).optional().nullable(),
   customerId: z.string().uuid().optional().nullable(),
+  // Alternativa a customerId en un link personal: el celular del cliente.
+  customerPhone: z.string().trim().max(30).optional().nullable(),
   origin: z.string().trim().max(40).optional().nullable(),
   label: z.string().trim().max(80).optional().nullable(),
 });

@@ -1,6 +1,8 @@
 // Links de compra y recuperación de carrito por WhatsApp: rutas del panel y públicas.
 import type { Request, Response } from "express";
 import { prisma } from "../../lib/prisma";
+import { AppError } from "../../lib/app-error";
+import { loadOrCreateConversation } from "../agent/conversation.service";
 import { zonedDayBoundary } from "../dashboard/dashboard.service";
 import {
   createStoreLinkForPanel,
@@ -12,6 +14,7 @@ import {
   storeLinkMetrics,
   LINK_ORIGINS,
   LINK_ORIGIN_LABEL,
+  realPhoneDigits,
 } from "./store-links.service";
 import { DEFAULT_WHATSAPP_RECOVERY, sanitizeWhatsappRecovery, webCartRecoveryMetrics } from "./store-recovery.service";
 import { getPublicStoreLink, saveCheckoutDraft } from "./storefront.service";
@@ -36,7 +39,14 @@ export async function listStoreLinksController(req: Request, res: Response) {
 }
 
 export async function createStoreLinkController(req: Request, res: Response) {
-  const b = req.body as { expiresAt?: string | null };
+  const b = req.body as { expiresAt?: string | null; kind?: string; customerId?: string | null; customerPhone?: string | null };
+  // Link personal por celular: se usa el cliente de ese número (se crea si aún no existe).
+  if (b.kind === "PERSONAL" && !b.customerId) {
+    const digits = realPhoneDigits(b.customerPhone);
+    if (!digits) throw new AppError("Escribe el celular del cliente con código de país", 400);
+    const convo = await loadOrCreateConversation(req.user!.companyId, `+${digits}`, null);
+    b.customerId = convo.customerId;
+  }
   const user = await prisma.user.findUnique({ where: { id: req.user!.id }, select: { name: true } }).catch(() => null);
   return res.status(201).json(
     await createStoreLinkForPanel(req.user!.companyId, {
