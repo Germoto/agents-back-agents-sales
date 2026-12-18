@@ -216,3 +216,90 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
   console.log(`[receipts] entrega al aprobar: ${r.sent} enviados (receipt=${receipt.id} conv=${conversation.id})`);
   return { delivered: r.sent > 0, sent: r.sent, reason: r.sent ? null : "no se pudo enviar", manualNeeded: del.manualNeeded, outOfStock: del.outOfStock };
 }
+
+export type ResendDeliveryResult = {
+  ok: boolean;
+  /** Mensajes que salen (vista previa) o que salieron. */
+  messages: number;
+  sent: number;
+  failed: number;
+  product: string | null;
+  /** Incluye la oferta de otro producto (cross-sell). */
+  offersCrossSell: boolean;
+  /** Incluye la invitación a la tienda. */
+  offersStore: boolean;
+  /** Por qué no se pudo reenviar. */
+  reason: string | null;
+};
+
+const noResend = (reason: string, product: string | null = null): ResendDeliveryResult => ({
+  ok: false, messages: 0, sent: 0, failed: 0, product, offersCrossSell: false, offersStore: false, reason,
+});
+
+/**
+ * «Reenviar entrega del producto»: manda al chat la entrega TAL COMO está configurada
+ * en el producto (mensaje de entrega, mensajes adicionales con su multimedia, oferta de
+ * otro producto e invitación a la tienda). Evita duplicar la entrega en una respuesta
+ * rápida. No registra una venta, no cambia la etapa del chat, no repite acciones de CRM
+ * ni grupos y no toma cuentas nuevas del inventario. Con `preview` solo cuenta lo que saldría.
+ */
+export async function resendProductDelivery(
+  companyId: string,
+  conversationId: string,
+  productId: string,
+  opts: { preview?: boolean; source?: string } = {},
+): Promise<ResendDeliveryResult> {
+  const conversation = await prisma.conversation.findFirst({
+    where: { id: conversationId, companyId },
+    select: { id: true, customerId: true, channel: true, customer: { select: { phone: true } } },
+  });
+  if (!conversation) return noResend("conversación no encontrada");
+  const config = await buildBotConfig(companyId);
+  const product = config.products.find((p) => p.id === productId);
+  if (!product) return noResend("producto no encontrado");
+  if (product.productType !== "digital" || !product.digitalDelivery) return noResend("el producto no tiene entrega digital configurada", product.name);
+  const mode = (product.digitalDelivery as { assignmentMode?: string }).assignmentMode ?? "STATIC";
+  if (mode === "MANUAL") return noResend("este producto se entrega a mano: no hay una entrega configurada que reenviar", product.name);
+  if (mode === "HTTP_ACTION") return noResend("este producto se entrega con una acción externa, que no se vuelve a ejecutar", product.name);
+
+  const del = await assignAndBuildDelivery(config, [product.id], {
+    companyId,
+    customerId: conversation.customerId,
+    conversationId: conversation.id,
+    resend: true,
+  });
+  if (!del.delivered.length || !del.outbox.length) {
+    return noResend(
+      mode === "POOL_AUTO" ? "este cliente no tiene una cuenta asignada de este producto" : "el producto no tiene mensaje de entrega",
+      product.name,
+    );
+  }
+  const all = del.storeInvite ? [...del.outbox, del.storeInvite] : del.outbox;
+  const base = { product: product.name, offersCrossSell: Boolean(del.offeredCrossSellId), offersStore: Boolean(del.storeInvite) };
+  if (opts.preview) return { ok: true, messages: all.length, sent: 0, failed: 0, reason: null, ...base };
+
+  const waSender = await loadWhatsappSender(companyId);
+  const sender = conversation.channel === "web" ? webSender(conversation.id) : waSender;
+  const to = (conversation.customer?.phone ?? "").replace(/\D/g, "");
+  if (!sender || (conversation.channel !== "web" && !to)) return noResend("WhatsApp no configurado", product.name);
+
+  const ids = { companyId, customerId: conversation.customerId, conversationId: conversation.id };
+  const r = await flushOutbox(sender, to, all, ids, gapMsFor(config.business));
+  if (del.offeredCrossSellId) {
+    // Mismo contexto que tras una entrega: el agente sabe qué producto se ofreció.
+    const runtime = await getConversationRuntime(conversation.id);
+    if (runtime) {
+      const state = (runtime.state ?? {}) as ConversationState;
+      state.offeredCrossSellProductId = del.offeredCrossSellId;
+      await saveState(conversation.id, state);
+    }
+  }
+  await recordMessage({
+    ...ids,
+    role: "SYSTEM",
+    message: `🔁 Entrega de «${product.name}» reenviada (${r.sent} mensaje${r.sent === 1 ? "" : "s"}${r.failed ? `, ${r.failed} fallido${r.failed === 1 ? "" : "s"}` : ""}). No registra una venta nueva.`,
+    rawPayload: { source: opts.source ?? "resend-delivery" },
+  }).catch(() => undefined);
+  console.log(`[receipts] entrega reenviada producto=${product.id} conv=${conversation.id} sent=${r.sent} failed=${r.failed}`);
+  return { ok: r.sent > 0, messages: all.length, sent: r.sent, failed: r.failed, reason: r.sent ? null : "no se pudo enviar ningún mensaje", ...base };
+}

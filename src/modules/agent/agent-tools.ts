@@ -1674,6 +1674,14 @@ export async function assignAndBuildDelivery(
     simulate?: boolean;
     /** Comprobante que origina la entrega (idempotencia del modo HTTP_ACTION). */
     receiptId?: string | null;
+    /**
+     * REENVÍO de una entrega ya hecha («Reenviar entrega» del panel / reenviar_entrega):
+     * mismos mensajes, pero sin efectos de venta. No toma una cuenta nueva del
+     * inventario (reenvía la ya asignada a ese cliente), no ejecuta la acción HTTP,
+     * no aplica acciones de CRM/etiquetas ni agrega a grupos, y no avisa «un asesor
+     * te lo envía». Lo que no se puede reenviar queda en `manualNeeded`.
+     */
+    resend?: boolean;
   },
 ): Promise<AssignedDeliveryResult> {
   const find = (id: string) => config.products.find((p) => p.id === id || p.slug === id);
@@ -1724,7 +1732,13 @@ export async function assignAndBuildDelivery(
       const expiresAt = Number.isFinite(days) && days > 0 ? new Date(Date.now() + days * 86400000) : null;
       const optionLabel = opts.planByProduct?.[p.id] ?? opts.planByProduct?.[p.slug] ?? null;
       let cred: CredentialLike | null = null;
-      if (opts.simulate) {
+      if (opts.resend) {
+        // Reenvío: la cuenta que este cliente YA tiene asignada; nunca una nueva.
+        cred = await prisma.streamingCredential.findFirst({
+          where: { companyId: opts.companyId, productId: p.id, assignedCustomerId: opts.customerId, status: "ASSIGNED" },
+          orderBy: { updatedAt: "desc" },
+        });
+      } else if (opts.simulate) {
         // Simulador: muestra una credencial REAL del inventario como vista previa,
         // SIN consumir stock (read-only). Si no hay, cred=null → flujo "sin stock".
         cred = await peekAvailableCredential(opts.companyId, p.id, optionLabel);
@@ -1737,7 +1751,7 @@ export async function assignAndBuildDelivery(
       }
       if (!cred) {
         manualNeeded.push(p.name);
-        outOfStock.push(p.name);
+        if (!opts.resend) outOfStock.push(p.name);
         continue;
       }
       outbox.push({ kind: "text", text: renderCredentialDelivery(dd.instructions ?? "", cred) });
@@ -1747,7 +1761,7 @@ export async function assignAndBuildDelivery(
       delivered.push(p.name);
       deliveredIds.push(p.id);
       // Aviso al dueño (solo venta real por inventario): cuenta entregada + stock restante.
-      if (!opts.simulate) {
+      if (!opts.simulate && !opts.resend) {
         const remaining = await countAvailable(opts.companyId, p.id, optionLabel);
         autoSales.push({
           name: p.name,
@@ -1756,6 +1770,12 @@ export async function assignAndBuildDelivery(
           remaining,
         });
       }
+      continue;
+    }
+
+    if (mode === "HTTP_ACTION" && opts.resend) {
+      // Reenvío: la acción externa no se vuelve a ejecutar (crearía otra cuenta/pedido).
+      manualNeeded.push(p.name);
       continue;
     }
 
@@ -1842,7 +1862,7 @@ export async function assignAndBuildDelivery(
   }
 
   // Productos con entrega manual / sin stock: avisar al cliente que un asesor envía el acceso.
-  if (manualNeeded.length) {
+  if (manualNeeded.length && !opts.resend) {
     let manualText: string;
     if (delivered.length === 0) {
       // Todo el pedido es manual: mensaje genérico (no listamos producto por producto).
@@ -1868,7 +1888,7 @@ export async function assignAndBuildDelivery(
   // Acciones de venta configuradas por producto (mover en CRM / etiquetar / quitar
   // etiquetas): aquí cubren TODOS los caminos de entrega — tool entregar_producto,
   // auto-validación de comprobantes, recheck y webhook de Mercado Pago. Best-effort.
-  if (!opts.simulate) {
+  if (!opts.simulate && !opts.resend) {
     for (const pid of deliveredIds) {
       const dd = find(pid)?.digitalDelivery;
       if (
