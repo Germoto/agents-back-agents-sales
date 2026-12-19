@@ -59,7 +59,7 @@ router.post("/:slug/events", eventsLimiter, validate({ params: storeSlugParamsSc
 router.post("/:slug/subscribe", receiptLimiter, validate({ params: storeSlugParamsSchema, body: storeSubscribeSchema }), asyncHandler(storeSubscribeController));
 router.post("/:slug/quote", orderLimiter, validate({ params: storeSlugParamsSchema, body: storeQuoteSchema }), asyncHandler(storeQuoteController));
 router.post("/:slug/coupon", checkoutLimiter, validate({ params: storeSlugParamsSchema, body: storeCouponPreviewSchema }), asyncHandler(storeCouponPreviewController));
-// Link de compra: abre la tienda con el producto en el carrito y el descuento aplicado.
+// Link de compra: abre la landing del producto con el descuento a la vista y aplicado en el pago.
 router.get("/:slug/link/:token", catalogLimiter, validate({ params: storeLinkParamsSchema, query: storeLinkQuerySchema }), asyncHandler(publicStoreLinkController));
 // El comprador escribió su celular: pedido pendiente para recuperarlo por WhatsApp si no termina.
 router.post("/:slug/draft", draftLimiter, validate({ params: storeSlugParamsSchema, body: storeDraftSchema }), asyncHandler(storeDraftController));

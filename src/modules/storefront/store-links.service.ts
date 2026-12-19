@@ -1,6 +1,6 @@
 /**
  * Links de compra directa de la tienda web.
- * Un link abre la tienda con el producto ya en el carrito y el descuento aplicado, para
+ * Un link abre la landing del producto con el descuento a la vista y aplicado en el pago, para
  * que el cliente compre en un clic sin buscar el producto ni escribir cupones.
  *  - PERSONAL: para un cliente (por WhatsApp). Un solo uso, con su celular ya puesto.
  *  - GENERAL: para compartir (grupo, anuncios, redes). Nunca lleva datos de nadie.
