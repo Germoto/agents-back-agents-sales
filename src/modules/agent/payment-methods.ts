@@ -48,6 +48,10 @@ export interface PaymentConfigLike {
   receiptReviewMode?: string | null;
   /** Respuesta al cliente cuando el dueño revisa el pago (null = la de fábrica). */
   receiptReviewMessage?: string | null;
+  /** Modo ausente: interruptor, mensaje propio y hora de regreso (ver awayModeActive). */
+  awayMode?: boolean | null;
+  awayMessage?: string | null;
+  awayUntil?: Date | string | null;
 }
 
 export const RECEIPT_REVIEW_MESSAGE_MAX = 300;
@@ -56,9 +60,46 @@ export const DEFAULT_RECEIPT_REVIEW_MESSAGE = "¡Gracias! Ya lo reviso y te conf
 /** Motivo de la derivación cuando el pago queda a la espera del dueño. */
 export const OWNER_REVIEW_HANDOFF = "HUMAN[PAGO_POR_CONFIRMAR]";
 
-/** ¿El dueño revisa cada pago? (Pagos → Validación de comprobantes: «La reviso yo»). */
-export function ownerReviewsPayments(payment: { receiptReviewMode?: string | null } | null | undefined): boolean {
-  return payment?.receiptReviewMode === "OWNER";
+export const AWAY_MESSAGE_MAX = 400;
+/** Respuesta de fábrica al cliente que paga mientras el dueño está ausente. */
+export const DEFAULT_AWAY_MESSAGE =
+  "Recibí tu pago 🙌 Hoy estoy de viaje y sin señal. Apenas vuelva lo confirmo y te llega tu acceso por aquí mismo. Tu compra ya quedó registrada.";
+/** Cuánto se sigue esperando el pago de un cliente que pagó con el modo ausente. */
+export const AWAY_WAIT_MS = 72 * 60 * 60 * 1000;
+
+type AwayFields = { awayMode?: boolean | null; awayUntil?: Date | string | null };
+
+/**
+ * ¿Modo ausente activo? Encendido y, si hay hora de regreso, todavía no llegó. Pasada
+ * esa hora se da por apagado sin que nadie lo toque. Puro.
+ */
+export function awayModeActive(payment: AwayFields | null | undefined, now: Date = new Date()): boolean {
+  if (!payment?.awayMode) return false;
+  if (!payment.awayUntil) return true;
+  const until = new Date(payment.awayUntil).getTime();
+  return Number.isNaN(until) || until > now.getTime();
+}
+
+/**
+ * ¿El agente NO valida y solo registra el pago? Pasa con «La reviso yo» (Pagos →
+ * Validación de comprobantes) y con el modo ausente activo. En los dos casos el camino
+ * es el mismo (reportar_pago); lo que cambia con el modo ausente es la respuesta al
+ * cliente y que el chat no pasa a un asesor.
+ */
+export function ownerReviewsPayments(payment: ({ receiptReviewMode?: string | null } & AwayFields) | null | undefined): boolean {
+  return payment?.receiptReviewMode === "OWNER" || awayModeActive(payment);
+}
+
+/** Pago registrado con el modo ausente que todavía espera validación (hasta 72 h). Puro. */
+export function awayPaymentWaiting(
+  state: { paymentReview?: { at?: string; away?: boolean } | null; status?: string | null } | null | undefined,
+  now: number = Date.now(),
+): boolean {
+  const review = state?.paymentReview;
+  if (!review?.away || !review.at) return false;
+  if (state?.status === "PAGADO" || state?.status === "ENTREGADO") return false;
+  const age = now - new Date(review.at).getTime();
+  return age >= 0 && age <= AWAY_WAIT_MS;
 }
 
 /** Datos del cobro para el mensaje propio del negocio (no cambian el mensaje de fábrica). */

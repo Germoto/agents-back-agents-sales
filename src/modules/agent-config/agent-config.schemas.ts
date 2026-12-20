@@ -167,6 +167,15 @@ export const stickerToolConfigSchema = z
   });
 export type StickerToolConfig = z.infer<typeof stickerToolConfigSchema>;
 
+// Rebajas en el chat: el agente guarda el precio menor que acuerda con el cliente
+// (fijar_precio_acordado). El piso es la oferta más baja de los recordatorios del
+// producto; si no tiene, la rebaja máxima es este porcentaje del precio vigente.
+export const priceDealConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  maxDiscountPct: z.coerce.number().min(1).max(90).default(10),
+});
+export type PriceDealConfig = z.infer<typeof priceDealConfigSchema>;
+
 // Notas de voz del agente (enviar_nota_de_voz): voz de ElevenLabs del negocio, ajustes,
 // regla "cuándo" obligatoria y topes. La clave NO vive aquí (voiceApiKey, cifrada).
 export const voiceToolConfigSchema = z
@@ -250,6 +259,7 @@ export const coreAgentConfigSchema = z.object({
   groupToolConfig: groupToolConfigSchema.nullable().optional(),
   // Herramienta de stickers del agente: undefined = no tocar; null = apagar.
   stickerToolConfig: stickerToolConfigSchema.nullable().optional(),
+  priceDealConfig: priceDealConfigSchema.nullable().optional(),
   // Notas de voz del agente: undefined = no tocar; null = apagar.
   voiceToolConfig: voiceToolConfigSchema.nullable().optional(),
   // Clave de ElevenLabs: solo se escribe si el dueño tipeó una nueva.

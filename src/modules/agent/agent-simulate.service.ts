@@ -9,6 +9,7 @@
 import { prisma } from "../../lib/prisma";
 import { buildBotConfig } from "../bot/bot.service";
 import { runAgentTurn, recordTurnLog } from "./agent-runtime";
+import { agreedPriceGuard } from "./agreed-price";
 import { buildHistory, saveState, resetConversation, type ConversationState } from "./conversation.service";
 import { runFlowTurn, trailingUserText, getCustomerFlowVars, type FlowIO, type FlowTraceEntry, type FlowTurnResult } from "../flows/flow-engine";
 import { shouldDropFinalTextAfterPayment, shouldDropFinalTextAfterVoice, type TurnContext, type OutboxMessage } from "./agent-tools";
@@ -315,6 +316,7 @@ export async function simulateTurn(
     replies.push({ role: "assistant", text, source: "agent" });
   }
 
+  await agreedPriceGuard(ctx, finalText);
   recordTurnLog(ctx);
   await saveState(sim.conversationId, ctx.state);
   const reminders = await previewReminders(companyId, sim.customerId, ctx.state, config);

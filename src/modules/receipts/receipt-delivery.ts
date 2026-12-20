@@ -11,12 +11,13 @@ import { ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { buildBotConfig } from "../bot/bot.service";
 import { loadWhatsappSender, sendText, senderForChat, webSender } from "../agent/outbound";
-import { assignAndBuildDelivery, autoSaleNotice, muteCustomerToHuman } from "../agent/agent-tools";
+import { applyLinkOffers, assignAndBuildDelivery, autoSaleNotice, muteCustomerToHuman, settleWebPurchaseByChat } from "../agent/agent-tools";
 import { flushOutbox, gapMsFor } from "../agent/delivery";
 import { getConversationRuntime, recordMessage, saveState, type ConversationState } from "../agent/conversation.service";
 import { CANCEL_REASON, cancelPendingReminders } from "../scheduler/scheduler.service";
 import { markFollowupReset } from "../scheduler/smart-followup";
 import { clearMpLinkState } from "../agent/payment-methods";
+import { noteDelivery } from "../agent/repurchase";
 import { confirmOwnerReviewedPayment } from "../orders/order-notify.service";
 import { companyHasLines, chatChannelsOf } from "../whatsapp-lines/lines.core";
 
@@ -49,6 +50,15 @@ export function deliveredByHand(links: string[], sentMessages: Array<string | nu
 /** Cuánto atrás se busca una entrega hecha a mano en el chat. */
 const HAND_DELIVERY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
+/** Margen antes de la llegada del comprobante en el que una entrega a mano aún es de esta venta. */
+const HAND_DELIVERY_MARGIN_MS = 10 * 60 * 1000;
+
+/** Desde cuándo se busca la entrega a mano de un comprobante. Puro. */
+export function handDeliverySince(receiptCreatedAt: Date, now: Date = new Date()): Date {
+  const windowStart = now.getTime() - HAND_DELIVERY_WINDOW_MS;
+  return new Date(Math.max(windowStart, receiptCreatedAt.getTime() - HAND_DELIVERY_MARGIN_MS));
+}
+
 const skip = (reason: string): ApprovedReceiptDelivery => ({ delivered: false, sent: 0, reason, manualNeeded: [], outOfStock: [] });
 
 export async function deliverApprovedReceipt(companyId: string, receiptId: string): Promise<ApprovedReceiptDelivery> {
@@ -70,7 +80,7 @@ export async function deliverApprovedReceipt(companyId: string, receiptId: strin
 async function deliverReceipt(companyId: string, receiptId: string): Promise<ApprovedReceiptDelivery> {
   const receipt = await prisma.paymentReceipt.findFirst({
     where: { id: receiptId, companyId },
-    select: { id: true, status: true, productId: true, customerId: true, digitalSaleId: true, metadata: true, customer: { select: { phone: true } } },
+    select: { id: true, status: true, productId: true, customerId: true, digitalSaleId: true, createdAt: true, metadata: true, customer: { select: { phone: true } } },
   });
   if (!receipt) return skip("comprobante no encontrado");
   if (receipt.status !== "APROBADO") return skip(`comprobante ${receipt.status}, no aprobado`);
@@ -112,7 +122,9 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
       where: {
         conversationId: conversation.id,
         role: { in: ["ASSISTANT", "ADMIN"] },
-        createdAt: { gte: new Date(Date.now() - HAND_DELIVERY_WINDOW_MS) },
+        // Solo cuenta lo enviado desde que llegó ESTE comprobante (con un margen): la
+        // entrega de una compra anterior con el mismo link no es la de esta venta.
+        createdAt: { gte: handDeliverySince(receipt.createdAt) },
         OR: links.map((l) => ({ message: { contains: l } })),
       },
       select: { message: true },
@@ -120,6 +132,7 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
     });
     if (deliveredByHand(links, sent.map((m) => m.message))) {
       state.status = "ENTREGADO";
+      noteDelivery(state);
       state.purchasedProductIds = Array.from(new Set([...purchased, receipt.productId]));
       state.activeOffer = null;
       state.pendingRecheckAt = null;
@@ -178,6 +191,7 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
 
   // Mismo estado que deja el agente al entregar.
   state.status = "ENTREGADO";
+  noteDelivery(state);
   state.purchasedProductIds = Array.from(new Set([...purchased, receipt.productId]));
   state.activeOffer = null;
   state.pendingRecheckAt = null;
@@ -185,6 +199,9 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
   markFollowupReset(state);
   clearMpLinkState(state);
   if (del.offeredCrossSellId) state.offeredCrossSellProductId = del.offeredCrossSellId;
+  applyLinkOffers(state, del);
+  // Aprobado a mano: si esa compra también estaba pendiente en la tienda web, se cierra.
+  await settleWebPurchaseByChat(companyId, receipt.customerId, state, [receipt.productId]);
   await saveState(conversation.id, state);
   if (receipt.digitalSaleId) {
     await prisma.digitalSale.update({ where: { id: receipt.digitalSaleId }, data: { status: "ENTREGADO", deliveredAt: new Date() } }).catch(() => undefined);
@@ -211,4 +228,92 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
   }
   console.log(`[receipts] entrega al aprobar: ${r.sent} enviados (receipt=${receipt.id} conv=${conversation.id})`);
   return { delivered: r.sent > 0, sent: r.sent, reason: r.sent ? null : "no se pudo enviar", manualNeeded: del.manualNeeded, outOfStock: del.outOfStock };
+}
+
+export type ResendDeliveryResult = {
+  ok: boolean;
+  /** Mensajes que salen (vista previa) o que salieron. */
+  messages: number;
+  sent: number;
+  failed: number;
+  product: string | null;
+  /** Incluye la oferta de otro producto (cross-sell). */
+  offersCrossSell: boolean;
+  /** Incluye la invitación a la tienda. */
+  offersStore: boolean;
+  /** Por qué no se pudo reenviar. */
+  reason: string | null;
+};
+
+const noResend = (reason: string, product: string | null = null): ResendDeliveryResult => ({
+  ok: false, messages: 0, sent: 0, failed: 0, product, offersCrossSell: false, offersStore: false, reason,
+});
+
+/**
+ * «Reenviar entrega del producto»: manda al chat la entrega TAL COMO está configurada
+ * en el producto (mensaje de entrega, mensajes adicionales con su multimedia, oferta de
+ * otro producto e invitación a la tienda). Evita duplicar la entrega en una respuesta
+ * rápida. No registra una venta, no cambia la etapa del chat, no repite acciones de CRM
+ * ni grupos y no toma cuentas nuevas del inventario. Con `preview` solo cuenta lo que saldría.
+ */
+export async function resendProductDelivery(
+  companyId: string,
+  conversationId: string,
+  productId: string,
+  opts: { preview?: boolean; source?: string } = {},
+): Promise<ResendDeliveryResult> {
+  const conversation = await prisma.conversation.findFirst({
+    where: { id: conversationId, companyId },
+    select: { id: true, customerId: true, channel: true, customer: { select: { phone: true } } },
+  });
+  if (!conversation) return noResend("conversación no encontrada");
+  const config = await buildBotConfig(companyId);
+  const product = config.products.find((p) => p.id === productId);
+  if (!product) return noResend("producto no encontrado");
+  if (product.productType !== "digital" || !product.digitalDelivery) return noResend("el producto no tiene entrega digital configurada", product.name);
+  const mode = (product.digitalDelivery as { assignmentMode?: string }).assignmentMode ?? "STATIC";
+  if (mode === "MANUAL") return noResend("este producto se entrega a mano: no hay una entrega configurada que reenviar", product.name);
+  if (mode === "HTTP_ACTION") return noResend("este producto se entrega con una acción externa, que no se vuelve a ejecutar", product.name);
+
+  const del = await assignAndBuildDelivery(config, [product.id], {
+    companyId,
+    customerId: conversation.customerId,
+    conversationId: conversation.id,
+    resend: true,
+  });
+  if (!del.delivered.length || !del.outbox.length) {
+    return noResend(
+      mode === "POOL_AUTO" ? "este cliente no tiene una cuenta asignada de este producto" : "el producto no tiene mensaje de entrega",
+      product.name,
+    );
+  }
+  const all = del.storeInvite ? [...del.outbox, del.storeInvite] : del.outbox;
+  const base = { product: product.name, offersCrossSell: Boolean(del.offeredCrossSellId), offersStore: Boolean(del.storeInvite) };
+  if (opts.preview) return { ok: true, messages: all.length, sent: 0, failed: 0, reason: null, ...base };
+
+  const waSender = await loadWhatsappSender(companyId);
+  const sender = conversation.channel === "web" ? webSender(conversation.id) : waSender;
+  const to = (conversation.customer?.phone ?? "").replace(/\D/g, "");
+  if (!sender || (conversation.channel !== "web" && !to)) return noResend("WhatsApp no configurado", product.name);
+
+  const ids = { companyId, customerId: conversation.customerId, conversationId: conversation.id };
+  const r = await flushOutbox(sender, to, all, ids, gapMsFor(config.business));
+  if (del.offeredCrossSellId || del.linkOffers?.length) {
+    // Mismo contexto que tras una entrega: el agente sabe qué producto se ofreció y a qué precio.
+    const runtime = await getConversationRuntime(conversation.id);
+    if (runtime) {
+      const state = (runtime.state ?? {}) as ConversationState;
+      if (del.offeredCrossSellId) state.offeredCrossSellProductId = del.offeredCrossSellId;
+      applyLinkOffers(state, del);
+      await saveState(conversation.id, state);
+    }
+  }
+  await recordMessage({
+    ...ids,
+    role: "SYSTEM",
+    message: `🔁 Entrega de «${product.name}» reenviada (${r.sent} mensaje${r.sent === 1 ? "" : "s"}${r.failed ? `, ${r.failed} fallido${r.failed === 1 ? "" : "s"}` : ""}). No registra una venta nueva.`,
+    rawPayload: { source: opts.source ?? "resend-delivery" },
+  }).catch(() => undefined);
+  console.log(`[receipts] entrega reenviada producto=${product.id} conv=${conversation.id} sent=${r.sent} failed=${r.failed}`);
+  return { ok: r.sent > 0, messages: all.length, sent: r.sent, failed: r.failed, reason: r.sent ? null : "no se pudo enviar ningún mensaje", ...base };
 }

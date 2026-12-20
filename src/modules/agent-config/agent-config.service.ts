@@ -38,6 +38,7 @@ function mapAgentConfig(config: {
   crmToolConfig?: unknown;
   groupToolConfig?: unknown;
   stickerToolConfig?: unknown;
+  priceDealConfig?: unknown;
   voiceToolConfig?: unknown;
   voiceApiKey?: string | null;
   createdAt: Date;
@@ -74,6 +75,7 @@ function mapAgentConfig(config: {
     crmToolConfig: config.crmToolConfig ?? null,
     groupToolConfig: config.groupToolConfig ?? null,
     stickerToolConfig: config.stickerToolConfig ?? null,
+    priceDealConfig: config.priceDealConfig ?? null,
     voiceToolConfig: config.voiceToolConfig ?? null,
     // La clave de ElevenLabs tampoco sale del backend.
     voiceKeySet: !!voiceApiKey,
@@ -120,6 +122,7 @@ export async function upsertAgentConfig(companyId: string, data: {
   groupToolConfig?: Record<string, unknown> | null;
   /** undefined = no tocar; null = apagar la herramienta de stickers del agente. */
   stickerToolConfig?: Record<string, unknown> | null;
+  priceDealConfig?: Record<string, unknown> | null;
   /** undefined = no tocar; null = apagar las notas de voz del agente. */
   voiceToolConfig?: Record<string, unknown> | null;
   /** Clave de ElevenLabs: solo se guarda si viene escrita. */
@@ -177,6 +180,9 @@ export async function upsertAgentConfig(companyId: string, data: {
       : {}),
     ...(data.groupToolConfig !== undefined
       ? { groupToolConfig: data.groupToolConfig === null ? Prisma.JsonNull : (data.groupToolConfig as Prisma.InputJsonValue) }
+      : {}),
+    ...(data.priceDealConfig !== undefined
+      ? { priceDealConfig: data.priceDealConfig === null ? Prisma.JsonNull : (data.priceDealConfig as Prisma.InputJsonValue) }
       : {}),
     ...(data.stickerToolConfig !== undefined
       ? { stickerToolConfig: data.stickerToolConfig === null ? Prisma.JsonNull : (data.stickerToolConfig as Prisma.InputJsonValue) }

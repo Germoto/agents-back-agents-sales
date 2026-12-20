@@ -21,6 +21,9 @@ import {
 } from "./storefront.controller";
 import { storeOrderAccess, storeReceiptUploadMiddleware } from "./storefront-upload.middleware";
 
+import { publicStoreLinkController, storeDraftController } from "./store-links.controller";
+import { storeDraftSchema, storeLinkParamsSchema, storeLinkQuerySchema } from "./storefront.schemas";
+
 const router = Router();
 
 const catalogLimiter = makeRateLimiter({ windowMs: 15 * 60_000, max: 240, message: "Demasiadas solicitudes, intenta en unos minutos." });
@@ -28,6 +31,8 @@ const checkoutLimiter = makeRateLimiter({ windowMs: 15 * 60_000, max: 10, messag
 const orderLimiter = makeRateLimiter({ windowMs: 5 * 60_000, max: 120, message: "Demasiadas consultas, intenta en un momento." });
 const eventsLimiter = makeRateLimiter({ windowMs: 5 * 60_000, max: 120, message: "Demasiados eventos." });
 const agenciesLimiter = makeRateLimiter({ windowMs: 5 * 60_000, max: 90, message: "Demasiadas búsquedas, intenta en un momento." });
+// Pocos por visitante: cada uno puede terminar en un WhatsApp del negocio a ese número.
+const draftLimiter = makeRateLimiter({ windowMs: 15 * 60_000, max: 6, message: "Demasiados intentos, intenta en unos minutos." });
 const receiptLimiter = makeRateLimiter({ windowMs: 15 * 60_000, max: 5, message: "Demasiados comprobantes enviados, intenta en unos minutos." });
 
 // Caddy on_demand_tls `ask`: ¿este subdominio tiene tienda activa?
@@ -54,6 +59,10 @@ router.post("/:slug/events", eventsLimiter, validate({ params: storeSlugParamsSc
 router.post("/:slug/subscribe", receiptLimiter, validate({ params: storeSlugParamsSchema, body: storeSubscribeSchema }), asyncHandler(storeSubscribeController));
 router.post("/:slug/quote", orderLimiter, validate({ params: storeSlugParamsSchema, body: storeQuoteSchema }), asyncHandler(storeQuoteController));
 router.post("/:slug/coupon", checkoutLimiter, validate({ params: storeSlugParamsSchema, body: storeCouponPreviewSchema }), asyncHandler(storeCouponPreviewController));
+// Link de compra: abre la landing del producto con el descuento a la vista y aplicado en el pago.
+router.get("/:slug/link/:token", catalogLimiter, validate({ params: storeLinkParamsSchema, query: storeLinkQuerySchema }), asyncHandler(publicStoreLinkController));
+// El comprador escribió su celular: pedido pendiente para recuperarlo por WhatsApp si no termina.
+router.post("/:slug/draft", draftLimiter, validate({ params: storeSlugParamsSchema, body: storeDraftSchema }), asyncHandler(storeDraftController));
 router.post("/:slug/checkout", checkoutLimiter, validate({ params: storeSlugParamsSchema, body: storeCheckoutSchema }), asyncHandler(storeCheckoutController));
 
 export default router;

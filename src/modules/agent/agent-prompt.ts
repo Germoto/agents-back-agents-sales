@@ -13,12 +13,14 @@ import type { ConversationState } from "./conversation.service";
 import { HUMAN_AGENT_TAG, REMINDER_TAG } from "./conversation.service";
 import { voiceModelHasTags } from "../voice/voice-limits";
 import { SPOKEN_RULE, pronunciationsLine } from "../voice/voice-speech";
+import { webCartOf } from "../storefront/store-recovery.service";
 import { emailDeliveryAvailable, crmToolAvailable, groupToolAvailable, stickerToolAvailable, voiceToolAvailable, driveSearchAvailable, productsWithDrive, agentHttpActionsOf, postponeAvailable, shippingOf, agencySearchAvailable, type AgentHttpAction } from "./agent-tools";
 import { describeShippingConfig, type ShippingConfig } from "../shipping/shipping-config";
 import { activePostpone, formatPostponeDate } from "../scheduler/smart-followup";
-import { mpChatOn, mpLinkOnRequest, ownerReviewsPayments } from "./payment-methods";
+import { awayModeActive, awayPaymentWaiting, mpChatOn, mpLinkOnRequest, ownerReviewsPayments } from "./payment-methods";
 import { deliveryDriveRefs, driveSearchEnabled } from "../../lib/google-drive";
 import { symbolFor } from "../../lib/currency";
+import { priceDealOf } from "./agreed-price";
 
 type BotConfig = Awaited<ReturnType<typeof getBotConfig>>;
 type BotProduct = BotConfig["products"][number];
@@ -529,6 +531,21 @@ function storeLinksLine(extra?: PromptExtras): string | null {
   return `TIENDA WEB DEL NEGOCIO: ${s.url} . Ahí el cliente ve los productos con fotos y puede hacer y pagar su pedido por su cuenta. Puedes compartir el enlace de la tienda o el de un producto.${products} Copia los enlaces tal cual; no inventes otros.`;
 }
 
+/**
+ * Compra que el cliente dejó a medias en la tienda web y por la que el negocio le escribió
+ * (recuperación de carrito). Contexto, no regla comercial: el agente retoma esa compra.
+ */
+function webCartLine(state: ConversationState): string | null {
+  const w = webCartOf(state);
+  if (!w) return null;
+  return (
+    `COMPRA WEB PENDIENTE: este cliente empezó a comprar «${w.productName}» en la tienda web por ${w.priceText} y no terminó de pagar; el negocio le escribió por eso (origen: carrito abandonado web). ` +
+    `NO es un lead nuevo: no le presentes el catálogo, no le envíes la ficha desde cero ni le ofrezcas otro producto. Retoma ESA compra: resuelve la duda que lo frenó y mantén el mismo precio (${w.priceText}). ` +
+    (w.linkUrl ? `Su link para terminar en un clic es ${w.linkUrl} (cópialo tal cual si hace falta recordárselo). ` : "") +
+    `Si prefiere pagar por aquí, cóbrale ese mismo monto con enviar_metodos_pago y valida el pago como siempre: al pagar por cualquiera de las dos vías el pedido de la web se cierra solo.`
+  );
+}
+
 function upcomingBookingLine(extra?: PromptExtras): string | null {
   const b = extra?.upcomingBooking;
   if (!b) return null;
@@ -555,19 +572,23 @@ const AUTO_VALIDATION_RULES = [
 const OWNER_REVIEW_RULE =
   "- PAGOS REVISADOS POR EL DUEÑO (este negocio NO valida pagos automáticamente): cuando el cliente confirme que quiere comprar, usa enviar_metodos_pago (esa herramienta ya le envía el monto y los datos de pago). Cuando el cliente AFIRME que ya pagó (ya pagué, ya te yapeé, ya hice la transferencia) o mande su comprobante, llama a reportar_pago UNA sola vez: la herramienta le responde al cliente, avisa al dueño y pasa el chat a un asesor; deja tu texto final VACÍO. NUNCA pidas el nombre del titular, un código ni otra captura, y NUNCA digas que el pago está validado, aprobado o confirmado: eso lo confirma el dueño. La herramienta validar_pago NO existe en este negocio: donde otra regla diga validar_pago o 'valida el pago', usa reportar_pago. Que el cliente diga que pagará MÁS TARDE o suelte un ok/listo de simple acuse NO es un pago: no llames a reportar_pago; respóndele en una línea y queda atento. Entrega (entregar_producto) solo cuando el estado sea PAGADO.";
 
-/** «La reviso yo»: cambia las reglas de validación automática por la de reportar el pago al dueño. */
-function ownerReviewPrompt(prompt: string): string {
+/** Regla del modo ausente: el pago se registra y espera; el agente sigue atendiendo y nunca entrega. */
+export const AWAY_REVIEW_RULE =
+  "- MODO AUSENTE (el dueño está de viaje o sin conexión y HOY no se pueden validar pagos): sigue vendiendo normal; cuando el cliente confirme que quiere comprar, usa enviar_metodos_pago. Cuando el cliente AFIRME que ya pagó o mande su comprobante, llama a reportar_pago UNA sola vez: la herramienta registra el pago y le envía al cliente el mensaje de ausencia; deja tu texto final VACÍO. NUNCA pidas el nombre del titular, un código ni otra captura, NUNCA digas que el pago está validado, aprobado o confirmado, y NUNCA entregues ni prometas una hora exacta de entrega: el acceso se entrega solo cuando el pago quede validado. Si después el cliente pregunta por su acceso o se impacienta, respóndele corto y con calma: su pago ya quedó registrado, se confirma apenas vuelva la conexión y el acceso le llega por este mismo chat; no pases el chat a un asesor por ese motivo. La herramienta validar_pago NO está disponible ahora: donde otra regla diga validar_pago o 'valida el pago', usa reportar_pago. Que el cliente diga que pagará MÁS TARDE o suelte un ok/listo de simple acuse NO es un pago.";
+
+/** «La reviso yo» y modo ausente: cambian las reglas de validación automática por la de reportar el pago. */
+function ownerReviewPrompt(prompt: string, rule: string = OWNER_REVIEW_RULE): string {
   let placed = false;
   const out: string[] = [];
   for (const line of prompt.split("\n")) {
     if (AUTO_VALIDATION_RULES.some((prefix) => line.startsWith(prefix))) {
-      if (!placed) out.push(OWNER_REVIEW_RULE);
+      if (!placed) out.push(rule);
       placed = true;
       continue;
     }
     out.push(line);
   }
-  if (!placed) out.push(OWNER_REVIEW_RULE);
+  if (!placed) out.push(rule);
   return out.join("\n");
 }
 
@@ -583,6 +604,25 @@ function voiceSpeechLine(tool: { speechStyle?: string; pronunciations?: string; 
       ? " Si ayuda a que suene natural, puedes poner como mucho una o dos marcas de entonación en inglés entre corchetes, por ejemplo [laughs], [sighs] o [excited]; no se leen en voz alta."
       : " No uses corchetes ni acotaciones.")
   );
+}
+
+/** Orígenes del precio personal que puso una persona del negocio (ver advisor-offer.ts). */
+const PERSON_OFFER = new Set(["asesor", "manual", "copiloto"]);
+
+/** Encabezado del precio personal según quién lo puso. Puro. */
+export function personalOfferIntro(source: string | null | undefined): string {
+  if (source === "agente") return "PRECIO ACORDADO CON ESTE CLIENTE (se lo dejaste tú en este chat; es PERSONAL, no aplica a otros)";
+  return PERSON_OFFER.has(source ?? "")
+    ? "PRECIO ESPECIAL ACORDADO CON ESTE CLIENTE (se lo dejó una persona del equipo en este chat; es PERSONAL, no aplica a otros)"
+    : "OFERTA ACTIVA PARA ESTE CLIENTE (se le ofreció por recordatorio — es PERSONAL, no aplica a otros)";
+}
+
+/** Regla extra cuando el precio lo acordó una persona: es el vigente y no se discute. Puro. */
+export function personalOfferRule(source: string | null | undefined): string {
+  if (source === "agente") return " Ya se lo dijiste al cliente y quedó guardado: mantenlo, no vuelvas al precio de lista ni lo llames error.";
+  return PERSON_OFFER.has(source ?? "")
+    ? " Ese acuerdo es válido y ya se lo dijeron al cliente: NO lo corrijas, no digas que fue un error ni vuelvas al precio de lista, aunque tus reglas digan que no hay rebajas."
+    : "";
 }
 
 export function buildSystemPrompt(config: BotConfig, state: ConversationState, extra?: PromptExtras): string {
@@ -745,7 +785,7 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
             .join(", ")} con buscar_en_drive (buscar por tema/nombre o explorar una carpeta con carpetaId; devuelve nombres, cantidades y links exactos) y enviar_archivo_drive (manda un archivo pequeño como adjunto; si el formato real del video/audio no abre en WhatsApp o ese archivo ya se le adjuntó a este cliente, el sistema no lo adjunta: va por link). obtener_muestra devuelve UN archivo suelto del tema pedido (vía corta para 'mándame una muestra de X'). En el estado ves si el cliente ya compró (yaCompro). Qué compartir y cuándo lo definen las instrucciones del negocio; el sistema, por su cuenta, retira los links de CARPETAS de la entrega a quien no compró. Si la duda es sobre contenido del pack ('¿tiene X?', '¿hay de Y?'), busca en Drive ANTES de considerar derivar por CONSULTA. Copia los links tal cual del resultado; no inventes links, nombres ni cantidades.`,
         ]
       : []),
-    "- 'yaCompro' (en el estado) son los productos que el cliente YA compró y recibió (memoria durable, no depende del historial reciente). Si el cliente pregunta por un producto de 'yaCompro', es SOPORTE post-venta: responde sus dudas, NO le envíes métodos de pago, NO le ofrezcas activarlo/comprarlo y NO lo agregues al carrito (ya es suyo, sería re-venderle lo mismo). Si dice que no le llegó el acceso o hay un problema con su compra, usa derivar_humano para que un asesor lo resuelva.",
+    "- 'yaCompro' (en el estado) son los productos que el cliente YA compró y recibió (memoria durable, no depende del historial reciente). Si el cliente pregunta por un producto de 'yaCompro', es SOPORTE post-venta: responde sus dudas, NO le envíes métodos de pago, NO le ofrezcas activarlo/comprarlo y NO lo agregues al carrito (ya es suyo, sería re-venderle lo mismo). Si dice que no le llegó el acceso o hay un problema con su compra, usa derivar_humano para que un asesor lo resuelva: nunca le repitas «ya se te envió» ni «revisa arriba» si entregar_producto no envió nada en este turno. Un cliente que ya compró puede comprar OTRO producto: si manda el comprobante de esa compra nueva, el sistema la abre y se valida con validar_pago como cualquier pago.",
     "- Tras una entrega (status ENTREGADO), si el cliente se interesa en OTRO producto, trátalo como una VENTA NUEVA: preséntalo con enviar_ficha y sigue el flujo normal (resuelve dudas → agregar_carrito si aplica → enviar_metodos_pago → validar_pago → entregar_producto). El 'selectedProductId' y el status ENTREGADO se refieren a la compra ANTERIOR; NO dejes que bloqueen una compra nueva.",
     ...(shipCfg
       ? [
@@ -805,6 +845,12 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
           `- GRUPOS DE WHATSAPP (herramienta agregar_a_grupo): puedes agregar al cliente a un grupo del negocio SOLO cuando se cumpla la condición indicada; como máximo una vez por turno. GRUPOS PERMITIDOS (cuándo): ${config.agent.groupTool.groups.map((g) => `«${g.name}» → ${g.when}`).join("; ")}.`,
         ]
       : []),
+    // Rebajas en el chat: SOLO si el dueño las activó. Cuánto y cuándo rebajar lo dicen sus instrucciones.
+    ...(priceDealOf(config)
+      ? [
+          "- PRECIO ACORDADO (herramienta fijar_precio_acordado): si tus instrucciones te permiten dejarle a este cliente un precio MENOR al vigente (una rebaja, o aceptar lo que dice que tiene) y decides hacerlo, llama a fijar_precio_acordado en ESE MISMO turno, antes de escribirle el precio: sin eso su pago no valida. Si la herramienta responde que hay un mínimo, no le ofrezcas menos que ese mínimo. Esta herramienta no te autoriza a rebajar: solo guarda lo que tus instrucciones ya permiten.",
+        ]
+      : []),
     // Herramienta de stickers: SOLO si el dueño la activó con lista blanca. El cuándo lo escribe el dueño.
     ...(stickerToolAvailable(config) && config.agent.stickerTool
       ? [
@@ -827,6 +873,8 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
     // Agenda: horarios que el agente ya ofreció (los resultados de tools no sobreviven
     // entre turnos; sin esto el modelo reconsulta y se contradice).
     ...(offeredSlotsLine(state, config) ? [offeredSlotsLine(state, config)!, ""] : []),
+    // Tienda web: compra que dejó a medias y por la que se le escribió (recuperación de carrito).
+    ...(webCartLine(state) ? [webCartLine(state)!, ""] : []),
     // Agenda: cita vigente del cliente (sin esto el modelo "agenda" otra en vez de moverla).
     ...(upcomingBookingLine(extra) ? [upcomingBookingLine(extra)!, ""] : []),
     // Envíos: pedido vigente del cliente (estado, pagos, agencia, guía).
@@ -840,14 +888,14 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
           "",
         ]
       : []),
-    // Oferta escalonada activada por recordatorio: precio PERSONAL de este cliente.
+    // Precio PERSONAL de este cliente: oferta de recordatorio o precio acordado por un asesor.
     ...(state.activeOffer?.priceText
       ? [
-          `OFERTA ACTIVA PARA ESTE CLIENTE (se le ofreció por recordatorio — es PERSONAL, no aplica a otros): ${
+          `${personalOfferIntro(state.activeOffer.source)}: ${
             (state.activeOffer.productId &&
               config.products.find((p) => p.id === state.activeOffer!.productId)?.name) ||
             "el producto de su interés"
-          } a ${state.activeOffer.priceText}. Este precio MANDA sobre el del catálogo para este cliente: ofrécelo, cóbralo (enviar_metodos_pago) y valida el pago con ESTE monto. Si pregunta el precio, es este.`,
+          } a ${state.activeOffer.priceText}. Este precio MANDA sobre el del catálogo para este cliente: ofrécelo, cóbralo (enviar_metodos_pago) y valida el pago con ESTE monto. Si pregunta el precio, es este.${personalOfferRule(state.activeOffer.source)}`,
           "",
         ]
       : []),
@@ -929,5 +977,15 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
         ]
       : []),
   ].join("\n");
-  return ownerReviewsPayments(config.payment) ? ownerReviewPrompt(prompt) : prompt;
+  const withRule = awayModeActive(config.payment)
+    ? ownerReviewPrompt(prompt, AWAY_REVIEW_RULE)
+    : ownerReviewsPayments(config.payment)
+      ? ownerReviewPrompt(prompt)
+      : prompt;
+  // Este cliente pagó con el modo ausente y su pago sigue sin validar.
+  return awayPaymentWaiting(state) ? `${withRule}\n${AWAY_WAITING_NOTE}` : withRule;
 }
+
+/** Nota del chat cuyo pago quedó en espera por el modo ausente. */
+export const AWAY_WAITING_NOTE =
+  "- PAGO EN ESPERA DE ESTE CLIENTE: ya avisó de su pago mientras el dueño estaba ausente y quedó REGISTRADO, pero todavía NO está validado. No le ofrezcas comprar de nuevo ni le insistas con la venta. No entregues nada hasta que el estado sea PAGADO. Si pregunta, dile que su pago está registrado y que el acceso le llega por este chat apenas se confirme.";

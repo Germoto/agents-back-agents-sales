@@ -261,6 +261,7 @@ export function answeredValidationAsk(
 /** Venta cerrada o chat en manos de un asesor: ahí el sistema ya no fuerza validaciones ni reportes. */
 const CLOSED_SALE_STATUSES: ReadonlySet<string> = new Set(["PAGADO", "ENTREGADO", "ASESOR_HUMANO"]);
 
+const NARRATION_EVENT = "narración sobre el cliente descartada: el modelo explicó el turno en vez de callar";
 const REPEATED_CLOSING_EVENT = "cierre repetido descartado: el cliente escribió durante la respuesta";
 
 /**
@@ -269,7 +270,22 @@ const REPEATED_CLOSING_EVENT = "cierre repetido descartado: el cliente escribió
  * Nunca deben llegar al cliente.
  */
 const INTERNAL_NOTE_RE =
-  /(respuesta vac[ií]a|mi respuesta anterior|respuesta anterior (tuvo|ten[ií]a|fue)|el cliente (solo |s[oó]lo )?(envi[oó]|escribi[oó]|mand[oó])|nota interna|texto (final )?vac[ií]o|dej(o|ar[eé]|é) (el |mi )?(texto|mensaje|respuesta)( final)? (vac[ií]|en blanco)|el sistema ya (se )?le (respond|ped|pid|envi|avis|mand)|ya (le (respond[ií]|ped[ií]|envi[eé]|avis[eé]|mand[eé])|se le (respondi[oó]|pidi[oó]|envi[oó]|avis[oó]|mand[oó])) (el [a-záéíóú ]{0,25})?al cliente|no hay nada nuevo que|lo [uú]ltimo que me dijiste fue|pausa (ya )?(programada|activa)|(dejo|dejar[eé]|dej[eé]|mantengo|queda|qued[oó]) el seguimiento (para|pospuesto|programado|en pausa|pausado)|seguimiento (est[aá] |qued[oó] |queda )?(pospuesto|pausado)|el seguimiento (ya )?(est[aá]|qued[oó]|queda) programado|\(sin respuesta\)|SIN_RESPUESTA|turno en silencio|mi respuesta debe (ser|ir)|mientras (yo )?respond[ií]a|(mensaje|aviso|nota|instrucci[oó]n) (de|del) sistema|no (lo|la) escribi[oó] el cliente|reviso tu [uú]ltimo mensaje)/i;
+  /(respuesta vac[ií]a|mi respuesta anterior|respuesta anterior (tuvo|ten[ií]a|fue)|el cliente (solo |s[oó]lo |no |a[uú]n no |todav[ií]a no )?(ha )?(envi[oó]|escribi[oó]|mand[oó]|escrito|enviado|mandado)|nota interna|texto (final )?vac[ií]o|dej(o|ar[eé]|é) (el |mi )?(texto|mensaje|respuesta)( final)? (vac[ií]|en blanco)|el sistema ya (se )?le (respond|ped|pid|envi|avis|mand)|ya (le (respond[ií]|ped[ií]|envi[eé]|avis[eé]|mand[eé])|se le (respondi[oó]|pidi[oó]|envi[oó]|avis[oó]|mand[oó])) (el [a-záéíóú ]{0,25})?al cliente|no hay nada nuevo que|no hay nada (m[aá]s )?que (responder|contestar)|(despu[eé]s de|tras) mi [uú]ltim[oa] (respuesta|mensaje)|lo [uú]ltimo que me dijiste fue|pausa (ya )?(programada|activa)|(dejo|dejar[eé]|dej[eé]|mantengo|queda|qued[oó]) el seguimiento (para|pospuesto|programado|en pausa|pausado)|seguimiento (est[aá] |qued[oó] |queda )?(pospuesto|pausado)|el seguimiento (ya )?(est[aá]|qued[oó]|queda) programado|\(sin respuesta\)|SIN_RESPUESTA|turno en silencio|mi respuesta debe (ser|ir)|mientras (yo )?respond[ií]a|(mensaje|aviso|nota|instrucci[oó]n) (de|del) sistema|no (lo|la) escribi[oó] el cliente|reviso tu [uú]ltimo mensaje)/i;
+/**
+ * ¿El texto NARRA lo que hizo el cliente en vez de hablarle? («El cliente no escribió un
+ * mensaje nuevo…», «El usuario solo agradeció»). Se usa en el turno que se abre cuando el
+ * cliente escribió mientras el bot respondía: ahí el bot ya contestó segundos antes y lo
+ * único válido es un mensaje PARA el cliente o el silencio (pasó en prod: la explicación
+ * del modelo salió al chat). Solo verbos de conversación en pasado, para no callar una
+ * respuesta legítima del tipo «El cliente paga con Yape desde tu panel». Puro.
+ */
+const NARRATES_CUSTOMER_RE =
+  /^(el|la) (cliente|clienta|usuario|usuaria) (ya |solo |s[oó]lo |a[uú]n |todav[ií]a |tampoco |simplemente )*(no )?((ha|hab[ií]a) )?(me |nos |le |se )?(escribi[oó]|envi[oó]|mand[oó]|dijo|respondi[oó]|contest[oó]|pregunt[oó]|agradeci[oó]|salud[oó]|despidi[oó]|escrito|enviado|mandado|dicho|respondido|contestado|preguntado|agradecido)(?![a-záéíóúñ])/i;
+export function narratesCustomer(text: string | null | undefined): boolean {
+  const t = (text ?? "").trim().replace(/^[*_`"'(\[\s]+/, "");
+  return NARRATES_CUSTOMER_RE.test(t);
+}
+
 export function isInternalNote(text: string | null | undefined): boolean {
   const t = (text ?? "").trim();
   if (!t) return false;
@@ -629,6 +645,7 @@ export async function reasoningCut(ctx: TurnContext, text: string, customerText:
             content:
               `Revisas el texto que un vendedor está por enviarle a su cliente por WhatsApp, numerado por líneas. Tu única tarea es llamar a la herramienta ${START_TOOL}; no escribas texto. ` +
               "A veces las primeras líneas NO son para el cliente: son notas del vendedor para sí mismo (resume lo que pidió el cliente o habla de él en tercera persona, cuenta qué buscó o qué no encontró, decide qué va a hacer o cómo va a responder). " +
+              "Tampoco es para el cliente una línea que comenta, corrige o desautoriza un mensaje anterior del negocio, o que habla del «asistente», del «sistema» o de «un mensaje previo» como de otra persona: es una nota interna aunque mencione un precio o un dato del producto. " +
               "Indica el número de la PRIMERA línea que sí es parte del mensaje para el cliente. " +
               "Si todo el texto es para el cliente, responde 1. Si ninguna línea es para el cliente, responde 0. Si tienes duda, responde 1. " +
               "Un saludo, una explicación del producto, un precio, una lista o una pregunta al cliente SÍ son para el cliente.",
@@ -661,6 +678,7 @@ export async function reasoningCut(ctx: TurnContext, text: string, customerText:
         timer = setTimeout(() => resolve(null), REASONING_TIMEOUT_MS);
       }),
     ]);
+    if (res === null) console.warn(`[agent] revisión del texto final: no respondió a tiempo (el texto sale como está) convo=${ctx.conversationId}`);
     const start = parseMessageStart(res, lines.length);
     if (start === null) return { kind: "same" };
     if (start === 0) return { kind: "all" };
@@ -1257,6 +1275,14 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
       messages.push({ role: "user", content: voiceRetryNote(ctx.config.agent.voiceTool?.maxChars ?? 400) });
       continue;
     }
+    // Turno abierto porque el cliente escribió durante la respuesta: un texto que narra lo
+    // que hizo el cliente es la explicación del modelo, no un mensaje. Equivale al silencio
+    // (sigue por la regla de pregunta pendiente, que reintenta si el cliente preguntó algo).
+    if (trailingAssistant && final && narratesCustomer(final)) {
+      (ctx.guardEvents ??= []).push(NARRATION_EVENT);
+      console.warn(`[agent] narración sobre el cliente tratada como sin respuesta convo=${ctx.conversationId}: ${final.slice(0, 160)}`);
+      final = "";
+    }
     if (final && isInternalNote(final)) {
       if (rejectInternalText(final, "nota interna del modelo") === "retry") continue;
       return "";
@@ -1455,6 +1481,11 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
   if (trailingAssistant && closingText && repeatsRecentBotText(closingText, history)) {
     (ctx.guardEvents ??= []).push(REPEATED_CLOSING_EVENT);
     console.warn(`[agent] cierre repetido descartado en el cierre (cliente escribió durante la respuesta) convo=${ctx.conversationId}: ${closingText.slice(0, 160)}`);
+    return "";
+  }
+  if (trailingAssistant && closingText && narratesCustomer(closingText)) {
+    (ctx.guardEvents ??= []).push(NARRATION_EVENT);
+    console.warn(`[agent] narración sobre el cliente descartada en el cierre convo=${ctx.conversationId}: ${closingText.slice(0, 160)}`);
     return "";
   }
   if (closingText && isInternalNote(closingText)) {

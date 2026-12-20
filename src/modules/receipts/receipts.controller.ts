@@ -4,7 +4,7 @@ import { AppError } from "../../lib/app-error";
 import { sendDigitalDeliveryEmail, EmailDeliveryError, type SendDigitalDeliveryEmailResult } from "../agent/email-delivery";
 import { recordMessage } from "../agent/conversation.service";
 import { maskEmail } from "../../lib/email";
-import { deliverApprovedReceipt } from "./receipt-delivery";
+import { deliverApprovedReceipt, resendProductDelivery } from "./receipt-delivery";
 import { approveReceipt, associateReceiptProduct, deleteReceipt, deliverReceiptManually, getReceiptProof, ignoreReceipt, listReceipts, rejectReceipt } from "./receipts.service";
 
 export async function listReceiptsController(req: Request, res: Response) {
@@ -153,4 +153,12 @@ export async function ignoreReceiptController(req: Request, res: Response) {
 export async function deleteReceiptController(req: Request, res: Response) {
   await deleteReceipt(req.user!.companyId, String(req.params.id));
   return res.status(204).send();
+}
+
+/** «Reenviar entrega del producto» desde el chat del panel (con `preview`, solo cuenta). */
+export async function resendDeliveryController(req: Request, res: Response) {
+  const result = await resendProductDelivery(req.user!.companyId, String(req.body.conversationId), String(req.body.productId), {
+    preview: req.body?.preview === true,
+  });
+  return res.json(result);
 }

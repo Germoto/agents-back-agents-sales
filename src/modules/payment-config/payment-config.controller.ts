@@ -1,5 +1,5 @@
 import { Request, Response } from "express";
-import { getPaymentConfig, upsertPaymentConfig, updateMercadoPagoConfig, testMercadoPagoConnection } from "./payment-config.service";
+import { getPaymentConfig, upsertPaymentConfig, updateMercadoPagoConfig, testMercadoPagoConnection, updateAwayMode } from "./payment-config.service";
 
 export async function getPaymentConfigController(req: Request, res: Response) {
   const config = await getPaymentConfig(req.user!.companyId);
@@ -19,4 +19,8 @@ export async function updateMercadoPagoController(req: Request, res: Response) {
 export async function testMercadoPagoController(req: Request, res: Response) {
   const result = await testMercadoPagoConnection(req.user!.companyId);
   return res.json(result);
+}
+
+export async function updateAwayModeController(req: Request, res: Response) {
+  return res.json(await updateAwayMode(req.user!.companyId, req.body));
 }

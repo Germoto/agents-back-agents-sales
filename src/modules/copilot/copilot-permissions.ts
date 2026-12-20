@@ -17,7 +17,7 @@ type Args = Record<string, unknown>;
 /** Solo leen: nunca piden confirmación. */
 const READ_TOOLS = new Set([
   "listar_productos", "ver_producto", "previsualizar_ficha", "ver_configuracion", "ver_crm", "ver_respuestas_rapidas",
-  "ver_tienda", "listar_campanas_correo", "previsualizar_audiencia_correo", "ver_cupones", "ver_metricas", "listar_ventas",
+  "ver_tienda", "ver_links_compra", "listar_campanas_correo", "previsualizar_audiencia_correo", "ver_cupones", "ver_metricas", "listar_ventas",
   "listar_comprobantes", "listar_pedidos", "listar_conversaciones", "leer_conversacion", "ver_cliente", "buscar_agencias",
   "listar_citas", "ver_catalogo_anuncios", "ver_eventos_meta", "listar_campanas", "previsualizar_audiencia_campana", "ver_campana",
   "ver_inventario_streaming", "listar_flujos", "ver_bloques_flujo", "ver_flujo", "listar_suscripciones",
@@ -79,6 +79,12 @@ export function isReadCall(name: string, args: Args): boolean {
     case "configurar_llamadas_whatsapp":
       // Sin `rechazar` solo muestra el ajuste.
       return typeof args.rechazar !== "boolean";
+    case "modo_ausente_pagos":
+      // Sin argumentos solo muestra el estado.
+      return typeof args.activar !== "boolean" && args.mensaje === undefined && args.hasta === undefined;
+    case "precio_especial_cliente":
+      // Sin `precio` ni `quitar` solo muestra el vigente.
+      return args.quitar !== true && (args.precio === undefined || args.precio === null);
     case "configurar_ritmo_grupos":
       return args.restablecer !== true && args.porMinuto === undefined && args.porHora === undefined && args.porDia === undefined;
     case "ver_miembros_grupo":

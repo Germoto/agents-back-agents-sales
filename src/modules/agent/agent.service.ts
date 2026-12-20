@@ -6,6 +6,9 @@
  * Reemplaza por completo el workflow de n8n.
  */
 
+import { awayPaymentWaiting } from "./payment-methods";
+import { PERSON_OFFER_SOURCES, noteAdvisorMessage } from "./advisor-offer";
+import { AGENT_OFFER_SOURCE, agreedPriceGuard } from "./agreed-price";
 import { Prisma, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { env } from "../../config/env";
@@ -64,6 +67,8 @@ import { orderDueFor } from "../orders/order-money";
 import { recordSaleForMeta } from "../meta-capi/meta-sales.service";
 import { blockedFolderIdsFor, stripBlockedFolderLinks } from "../drive/drive-guard";
 import { summarizeCart } from "./cart.service";
+import { reopenSaleForNewReceipt } from "./repurchase";
+import { cancelWebCartReminders, webCartOf } from "../storefront/store-recovery.service";
 import { resolveCompanyIdByPhone } from "../public-payments/public-payments.service";
 import { getLinkedPhone } from "../whatsapp-config/whatsapp-config.service";
 import {
@@ -360,6 +365,17 @@ async function warnMissingTranscriptionKey(companyId: string): Promise<void> {
     companyId,
     "🎙️ Un cliente mandó un audio y no se pudo transcribir: configura la key de OpenAI para audios en Agente IA → Modelo. Mientras tanto el agente le pide que lo escriba.",
   ).catch(() => undefined);
+}
+
+/**
+ * Monto esperado en el reintento de validación. Con un precio especial puesto por una
+ * persona se devuelve undefined para que la validación lo calcule de nuevo (carrito ya
+ * repreciado o precio especial). Con un pedido con saldo manda el pedido. Puro.
+ */
+export function recheckExpected(state: Pick<ConversationState, "activeOffer">, stored: number | null | undefined, hasOrderDue: boolean): number | undefined {
+  const offer = state.activeOffer;
+  if (!hasOrderDue && offer?.priceText && (PERSON_OFFER_SOURCES.has(offer.source ?? "") || offer.source === AGENT_OFFER_SOURCE)) return undefined;
+  return stored ?? undefined;
 }
 
 /**
@@ -1090,6 +1106,9 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
     await flushOutbox(sender, customerPhone, ctx.outboxAfter, ctx, gapMs);
   }
 
+  // El agente le dijo un precio menor sin guardarlo: se guarda aquí (o se avisa si baja del mínimo).
+  await agreedPriceGuard(ctx, finalText);
+
   // Notas internas de las guardias del sistema: quedan en el chat para el dueño, el cliente no las ve.
   for (const note of ctx.systemNotes ?? []) {
     await recordMessage({
@@ -1116,6 +1135,8 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
     ScheduledMessageType.ABANDONED_CART,
     ScheduledMessageType.LEFT_ON_READ,
   ], { reason: CANCEL_REASON.rescheduled });
+  // Carrito web: el cliente ya respondió, el segundo aviso de recuperación sobra.
+  if (ctx.state.webCart) await cancelWebCartReminders(companyId, customerId, "el cliente respondió");
 
   // Recordatorios solicitados por el modelo (clampeados a horario hábil)
   for (const r of ctx.reminders) {
@@ -1212,12 +1233,16 @@ async function getCustomerName(customerId: string): Promise<string> {
  * asesor humano (pausa el bot, avisa al admin con la imagen) y tranquiliza al
  * cliente. Best-effort: nunca lanza.
  */
-export async function recheckPayment(msg: {
-  companyId: string;
-  customerId: string;
-  conversationId: string | null;
-  metadata: unknown;
-}): Promise<void> {
+export async function recheckPayment(
+  msg: {
+    companyId: string;
+    customerId: string;
+    conversationId: string | null;
+    metadata: unknown;
+  },
+  /** `onMiss: "wait"` (modo ausente): si el pago no aparece no se deriva ni se toca nada. */
+  opts: { onMiss?: "handoff" | "wait" } = {},
+): Promise<void> {
   try {
     if (!msg.conversationId) return;
     const conversationId = msg.conversationId;
@@ -1276,7 +1301,9 @@ export async function recheckPayment(msg: {
       state,
       payerName: md.payerName ?? undefined,
       codes,
-      expected: md.expectedAmount ?? undefined,
+      // Si una persona le dejó un precio especial después de que falló la primera
+      // validación, manda ese precio y no el monto que se esperaba entonces.
+      expected: recheckExpected(state, md.expectedAmount, Boolean(orderDue)),
       deliver: true,
       orderDue,
     });
@@ -1390,6 +1417,8 @@ export async function recheckPayment(msg: {
       return;
     }
 
+    // Conciliación del modo ausente: sin coincidencia el chat queda como estaba, en espera.
+    if (opts.onMiss === "wait") return;
     // Sin match tras 1 min → derivar a un asesor humano y tranquilizar al cliente.
     await setBotPaused(msg.companyId, conversationId, true);
     state.pendingRecheckAt = null;
@@ -1444,6 +1473,8 @@ export async function handleExternalPaymentApproved(opts: {
   /** Pedido con «Envíos» que cobraba el link: el pago se le acredita (adelanto o saldo). */
   orderId?: string | null;
   orderAmount?: number;
+  /** Venta nueva idempotente por su origen (pedido de la tienda): entrega aunque el chat ya tuviera una venta cerrada. */
+  newSale?: boolean;
 }): Promise<void> {
   const provider = opts.provider ?? "Mercado Pago";
   try {
@@ -1533,6 +1564,7 @@ export async function handleExternalPaymentApproved(opts: {
       state,
       productIds: opts.productIds,
       receiptId: opts.receiptId ?? null,
+      newSale: opts.newSale === true,
     });
 
     if ("kind" in result && result.kind === "already") {
@@ -1757,6 +1789,7 @@ async function handleInboundImage(
 
   // CASO A — comprobante: guardar lo leído (aunque sea parcial / nulo) para que el AGENTE
   // lo use en su turno y decida: con código valida solo; sin código pedirá el titular.
+  const prevReceipt = convo.state.lastReceipt ?? null;
   convo.state.lastReceipt = {
     amountText: receipt?.amountText ?? null,
     time: receipt?.time ?? null,
@@ -1765,6 +1798,16 @@ async function handleInboundImage(
     mediaUrl: imageUrl,
     at: new Date().toISOString(),
   };
+  // Recompra: el chat ya tenía una venta cerrada y llega OTRA captura. Se reabre la
+  // venta para que se valide como cualquier compra (antes respondía «ya está confirmado»
+  // sin buscar el comprobante nuevo). Ver repurchase.ts.
+  if (convo.state.status === "PAGADO" || convo.state.status === "ENTREGADO") {
+    const cartNow = await summarizeCart(companyId, convo.customerId).catch(() => null);
+    const reopened = reopenSaleForNewReceipt(convo.state, prevReceipt, cartNow?.productIds ?? []);
+    if (reopened !== "no") {
+      console.log(`[agent] compra nueva en chat cerrado (${reopened}) convo=${convo.conversationId}`);
+    }
+  }
   // Contexto de pago implícito: si nunca se enviaron los métodos por herramienta
   // (cliente recurrente que paga directo, o el dato salió en texto libre), un
   // comprobante con datos prueba que el cliente ya los tenía. Así el turno arranca
@@ -1963,6 +2006,11 @@ async function scheduleAutoReminders(
   state: ConversationState,
   config: Awaited<ReturnType<typeof buildBotConfig>>,
 ): Promise<void> {
+  // Modo ausente: quien ya pagó y espera la validación no recibe recordatorios de venta.
+  if (awayPaymentWaiting(state)) return;
+  // Carrito web en recuperación: a este chat solo le salen los avisos de esa recuperación,
+  // no los recordatorios automáticos de un lead normal.
+  if (webCartOf(state)) return;
   const cart = await summarizeCart(companyId, customerId);
   const pid = cart.items[0]?.productId ?? state.selectedProductId ?? null;
   const product = pid ? config.products.find((p) => p.id === pid || p.slug === pid) : undefined;
@@ -2220,7 +2268,10 @@ async function handleOwnerCommand(
     }
     if (["HUMANO", "PAUSAR", "ASESOR"].includes(cmd)) {
       await setBotPaused(companyId, convo.id, true);
-      if (rest) await sendHumanReply(companyId, convo.id, rest);
+      if (rest) {
+        await sendHumanReply(companyId, convo.id, rest);
+        void noteAdvisorMessage(companyId, convo.id, rest);
+      }
       await reply(
         `✅ Tomaste el control de ${num}. El bot quedó pausado.\n` +
           `Respóndele con: *${num} tu mensaje*\nReactivar el bot: *BOT ${num}*`,
@@ -2250,6 +2301,7 @@ async function handleOwnerCommand(
     }
     if (!convo.botPaused) await setBotPaused(companyId, convo.id, true);
     await sendHumanReply(companyId, convo.id, msg);
+    void noteAdvisorMessage(companyId, convo.id, msg);
     return true;
   }
 

@@ -11,6 +11,10 @@ const qaSchema = z.object({
   sortOrder: z.coerce.number().int().min(0),
 });
 
+// Las preguntas frecuentes conservan su id entre guardados: la tienda guarda por id
+// cuáles están ocultas (landing.faqHiddenIds).
+const faqSchema = qaSchema.extend({ id: z.string().uuid().optional() });
+
 const productVariantSchema = z.object({
   name: z.string().min(1),
   options: z.array(z.string().min(1)).default([]),
@@ -109,7 +113,7 @@ export const productBodySchema = z.object({
   benefits: z.array(orderedValueSchema).default([]),
   includes: z.array(orderedValueSchema).default([]),
   bonuses: z.array(orderedValueSchema).default([]),
-  faqs: z.array(qaSchema).default([]),
+  faqs: z.array(faqSchema).default([]),
   objections: z.array(qaSchema).default([]),
   files: z.array(productFileSchema).default([]),
   // Tolerante al registrar (se puede guardar borrador sin link); el requisito real

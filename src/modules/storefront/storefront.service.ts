@@ -28,9 +28,11 @@ import { getEntitlements } from "../billing/entitlements";
 import { zonedDayBoundary } from "../dashboard/dashboard.service";
 import { gateNewLead } from "../billing/billing.service";
 import { socketService, SOCKET_EVENTS } from "../../lib/socket";
-import { normalizePhone, loadOrCreateConversation, notifyOwner, recordMessage, sendHumanReply } from "../agent/conversation.service";
+import { normalizePhone, loadOrCreateConversation, notifyOwner, recordMessage, sendHumanReply, getConversationRuntime, saveState, type ConversationState } from "../agent/conversation.service";
 import { checkManualSendGate } from "../agent/manual-send-gate";
 import { sendDigitalDeliveryEmail, EmailDeliveryError } from "../agent/email-delivery";
+import { closeWebCart, scheduleWebCartRecovery } from "./store-recovery.service";
+import { consumeStoreLink, isMaskedEmail, linkPrice, linkState, maskEmail, realPhoneDigits, resolveCheckoutLink, type LinkDiscount } from "./store-links.service";
 import { handleExternalPaymentApproved } from "../agent/agent.service";
 import { loadWhatsappSender, sendMedia } from "../agent/outbound";
 import { companyHasLines, getLine, lineCanSend } from "../whatsapp-lines/lines.core";
@@ -714,6 +716,11 @@ export type StoreCheckoutInput = {
   bumpProductId?: string | null;
   entrega?: StoreDeliveryInput | null;
   cobro?: string | null;
+  /** Token del link de compra con el que se abrió el checkout. */
+  link?: string | null;
+  /** Pedido pendiente guardado al escribir el celular (se completa, no se duplica). */
+  draftId?: string | null;
+  draftToken?: string | null;
 };
 
 /** Ids de producto de un pedido (carrito o pedido antiguo de un solo producto). */
@@ -730,6 +737,8 @@ export type CartPricing = {
   combo: { discount: number; label: string | null; kind: "tier" | "bundle" | null; bundle: boolean; next: { missing: number; discountPct: number } | null; nextBundle: { missing: number; price: number } | null };
   bump: { productId: string; name: string; price: number; regularPrice: number } | null;
   coupon: { couponId: string; code: string; type: string; value: number; discount: number } | null;
+  /** Descuento de un link de compra (reemplaza al cupón: no se suman). */
+  link: { linkId: string; kind: string; origin: string; productId: string; discount: number } | null;
   /** Total a cobrar (Yape/Plin exacto; MP le suma el recargo aparte). */
   total: number;
 };
@@ -742,7 +751,7 @@ export type CartPricing = {
 async function priceCart(
   company: StoreCompany,
   cfg: { productIds: string[]; productOverrides: unknown; volumePricing: unknown; physical?: unknown },
-  input: { productIds: string[]; bumpProductId?: string | null; coupon?: string | null },
+  input: { productIds: string[]; bumpProductId?: string | null; coupon?: string | null; link?: LinkDiscount | null },
 ): Promise<CartPricing> {
   const wantedIds = Array.from(new Set(input.productIds));
   if (!wantedIds.length) throw new AppError("Elige al menos un producto", 400);
@@ -769,11 +778,18 @@ async function priceCart(
     items.push({ productId: bp.id, name: bp.name, unitPrice: ob.price, qty: 1, bump: true });
   }
   const afterCombo = Number((subtotal - combo.discount + (bump?.price ?? 0)).toFixed(2));
-  const coupon = input.coupon?.trim() ? await validateCoupon(company.id, input.coupon, items.map((it) => it.productId), afterCombo) : null;
-  const total = Number((afterCombo - (coupon?.discount ?? 0)).toFixed(2));
+  // Link de compra: descuenta sobre SU producto (precio de lista) y reemplaza al cupón.
+  let link: CartPricing["link"] = null;
+  const linkItem = input.link ? items.find((it) => it.productId === input.link!.productId && !it.bump) : null;
+  if (input.link && linkItem) {
+    const d = Math.min(linkPrice(linkItem.unitPrice, input.link.type, input.link.value).discount, Number((afterCombo - 0.01).toFixed(2)));
+    if (d > 0) link = { linkId: input.link.linkId, kind: input.link.kind, origin: input.link.origin, productId: input.link.productId, discount: Number(d.toFixed(2)) };
+  }
+  const coupon = !link && input.coupon?.trim() ? await validateCoupon(company.id, input.coupon, items.map((it) => it.productId), afterCombo) : null;
+  const total = Number((afterCombo - (coupon?.discount ?? 0) - (link?.discount ?? 0)).toFixed(2));
   if (total <= 0) throw new AppError("El total del pedido debe ser mayor a 0", 409);
   distributeTotal(items, total);
-  return { items, subtotal, combo: { discount: combo.discount, label: combo.label, kind: combo.kind, bundle: combo.bundle, next: combo.next, nextBundle: combo.nextBundle }, bump, coupon, total };
+  return { items, subtotal, combo: { discount: combo.discount, label: combo.label, kind: combo.kind, bundle: combo.bundle, next: combo.next, nextBundle: combo.nextBundle }, bump, coupon, link, total };
 }
 
 // ---------------------------------------------------------------------------
@@ -904,6 +920,8 @@ type StoreQuoteInput = {
   items?: StoreCartItemInput[] | null;
   bumpProductId?: string | null;
   coupon?: string | null;
+  /** Token del link de compra (su descuento reemplaza al cupón). */
+  link?: string | null;
   /** Tipo de entrega elegido (tienda física). Sin él la cotización llega hasta los productos. */
   entrega?: string | null;
   /** Cómo paga, cuando el negocio deja elegir: 'adelantado' | 'contra_entrega'. */
@@ -1016,7 +1034,8 @@ export async function quoteStoreCart(slug: string, input: StoreQuoteInput) {
   if (kind === "PHYSICAL") return quotePhysicalCart(company, cfg, ent, input);
   // Digital: cantidad 1 por producto; las líneas nuevas se leen como ids.
   const productIds = input.productIds?.length ? input.productIds : (input.items ?? []).map((it) => it.productId);
-  const [pricing, pay] = await Promise.all([priceCart(company, cfg, { productIds, bumpProductId: input.bumpProductId, coupon: input.coupon }), storePaymentOptions(company.id, cfg, ent)]);
+  const linkRef = await resolveCheckoutLink(company.id, input.link);
+  const [pricing, pay] = await Promise.all([priceCart(company, cfg, { productIds, bumpProductId: input.bumpProductId, coupon: input.coupon, link: linkRef?.discount ?? null }), storePaymentOptions(company.id, cfg, ent)]);
   const symbol = symbolFor(company.currency);
   const money = (n: number) => `${symbol} ${n.toFixed(2)}`;
   const pc = pay.pc;
@@ -1029,6 +1048,7 @@ export async function quoteStoreCart(slug: string, input: StoreQuoteInput) {
     siguienteBundle: pricing.combo.nextBundle ? { missing: pricing.combo.nextBundle.missing, price: pricing.combo.nextBundle.price, priceText: money(pricing.combo.nextBundle.price) } : null,
     bump: pricing.bump ? { productId: pricing.bump.productId, name: pricing.bump.name, price: pricing.bump.price, priceText: money(pricing.bump.price) } : null,
     cupon: pricing.coupon ? { code: pricing.coupon.code, discount: pricing.coupon.discount, discountText: money(pricing.coupon.discount) } : null,
+    link: pricing.link ? { discount: pricing.link.discount, discountText: money(pricing.link.discount) } : null,
     total: pricing.total,
     totalText: money(pricing.total),
     totalMp: Number(totalMp.toFixed(2)),
@@ -1347,11 +1367,23 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
   const companyId = company.id;
   const method: StoreCheckoutMethod = input.method === "MANUAL" ? "MANUAL" : "MERCADOPAGO";
 
-  const email = normalizeEmail(input.email);
-  if (!email) throw new AppError("El correo no es válido", 400);
   const name = input.name.trim();
   const digits = (input.phone ?? "").replace(/\D/g, "");
   if (digits && digits.length < 8) throw new AppError("El número de WhatsApp no es válido", 400);
+  // Link de compra: atribuye la venta y, si sigue vigente, trae su descuento.
+  const linkRef = await resolveCheckoutLink(companyId, input.link);
+  // El correo es opcional cuando hay WhatsApp (el acceso llega por ahí). En un link
+  // personal el correo se muestra enmascarado: si vuelve así, vale el de la ficha.
+  let emailRaw = (input.email ?? "").trim();
+  if (isMaskedEmail(emailRaw)) {
+    const owner = linkRef?.link.kind === "PERSONAL" && linkRef.link.customerId
+      ? await prisma.customer.findFirst({ where: { id: linkRef.link.customerId, companyId }, select: { email: true } })
+      : null;
+    emailRaw = owner?.email ?? "";
+  }
+  const email = emailRaw ? normalizeEmail(emailRaw) : null;
+  if (emailRaw && !email) throw new AppError("El correo no es válido", 400);
+  if (!email && !digits) throw new AppError("Escribe tu WhatsApp o tu correo para enviarte el acceso", 400);
 
   const pay = await storePaymentOptions(companyId, cfg, ent);
   const pc = pay.pc;
@@ -1365,7 +1397,7 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
   // Carrito: ids únicos, todos elegibles (digitales: qty 1); combo + order bump + cupón
   // se calculan en priceCart y los ítems salen repartidos (MP no acepta ítems negativos).
   const wantedIds = Array.from(new Set([...(input.productId ? [input.productId] : []), ...(input.productIds ?? [])]));
-  const pricing = await priceCart(company, cfg, { productIds: wantedIds, bumpProductId: input.bumpProductId ?? null, coupon: input.coupon ?? null });
+  const pricing = await priceCart(company, cfg, { productIds: wantedIds, bumpProductId: input.bumpProductId ?? null, coupon: input.coupon ?? null, link: linkRef?.discount ?? null });
   const items: StoreOrderItem[] = pricing.items.map((it) => ({ productId: it.productId, name: it.name, unitPrice: it.unitPrice, qty: it.qty }));
   const product = { id: pricing.items[0].productId, name: pricing.items[0].name };
   const subtotal = pricing.subtotal;
@@ -1384,12 +1416,14 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
         });
 
   // Cliente: WhatsApp real si lo dio; si no, teléfono sintético estable por email.
-  const phone = digits ? normalizePhone(digits) : syntheticPhone(email);
+  const phone = digits ? normalizePhone(digits) : syntheticPhone(email as string);
   const customer = await upsertStoreCustomer(companyId, ent.legacy, { phone, name, email, emailMarketing: input.emailMarketing });
 
-  const accessToken = crypto.randomBytes(18).toString("base64url");
-  const order = await prisma.storeOrder.create({
-    data: {
+  // Pedido pendiente guardado al escribir el celular: se completa ese mismo (no se duplica).
+  const draft = await findCheckoutDraft(companyId, input.draftId, input.draftToken);
+  const accessToken = draft?.accessToken ?? crypto.randomBytes(18).toString("base64url");
+  const draftMd = (draft?.metadata ?? {}) as Record<string, unknown>;
+  const orderData = {
       companyId,
       customerId: customer.id,
       productId: product.id,
@@ -1407,18 +1441,25 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
         listPrice: subtotal,
         feeMode: pc?.mpFeeMode ?? null,
         ...(coupon ? { coupon: { couponId: coupon.couponId, code: coupon.code, discount: coupon.discount } } : {}),
+        ...(linkRef ? { link: { linkId: linkRef.link.id, kind: linkRef.link.kind, origin: linkRef.link.origin, discount: pricing.link?.discount ?? 0 } } : {}),
         // Desglose para la página de gracias, el panel y los correos.
         pricing: {
           subtotal,
           combo: pricing.combo.discount > 0 ? { discount: pricing.combo.discount, label: pricing.combo.label, bundle: pricing.combo.bundle } : null,
           bump: pricing.bump ? { productId: pricing.bump.productId, name: pricing.bump.name, price: pricing.bump.price } : null,
           coupon: coupon ? { code: coupon.code, discount: coupon.discount } : null,
+          link: pricing.link ? { discount: pricing.link.discount } : null,
           total: pricing.total,
         },
         ...(client ? { web: client } : {}),
-      },
-    },
-  });
+        // Recuperación por WhatsApp: se conserva lo ya enviado al completar el borrador.
+        ...(draftMd.recovery ? { recovery: draftMd.recovery } : {}),
+      } as Prisma.InputJsonValue,
+      linkId: linkRef?.link.id ?? null,
+  };
+  const order = draft
+    ? await prisma.storeOrder.update({ where: { id: draft.id }, data: orderData })
+    : await prisma.storeOrder.create({ data: orderData });
 
   const base = storeUrl(company.slug);
   const thanks = `${base}/gracias?o=${order.id}&t=${accessToken}`;
@@ -1437,7 +1478,7 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
       feeIncluded: false,
       metodos: pay.manual,
       items,
-      descuento: coupon ? { code: coupon.code, amount: coupon.discount } : null,
+      descuento: coupon ? { code: coupon.code, amount: coupon.discount } : pricing.link ? { code: "Oferta del link", amount: pricing.link.discount } : null,
     };
   }
 
@@ -1505,6 +1546,7 @@ export async function getPublicOrder(id: string, token: string) {
     ENTREGADO: `Listo: te enviamos el acceso a ${order.email ?? "tu correo"}. Si no lo ves, revisa spam o promociones.`,
     FALLIDO: "Hubo un inconveniente con tu pedido. Escríbenos y lo resolvemos.",
     CONFIRMADO: "Recibimos tu pedido. Te escribimos por WhatsApp para coordinar la entrega.",
+    PAGADO_CHAT: "Tu pago se confirmó por WhatsApp. Ahí tienes tu acceso.",
   };
   const pagoManual = manual ? await manualPaymentBlock(order) : null;
   const items = (Array.isArray(order.items) ? (order.items as unknown as StoreOrderItem[]) : null) ?? [];
@@ -1592,6 +1634,7 @@ export async function fulfillStoreOrder(
 
   void recordPurchaseEvent(order);
   void consumeCoupon(order);
+  void consumeStoreLink(order);
 
   // Meta CAPI (Purchase de la tienda web). Best-effort, dedupe con el píxel por event_id.
   void reportStorePurchase({
@@ -1619,9 +1662,11 @@ export async function fulfillStoreOrder(
   let emailOk = false;
   let failure: string | null = null;
   try {
-    if (!order.email) throw new Error("el pedido no tiene correo");
-    await sendDigitalDeliveryEmail({ companyId, customerId: order.customerId, receiptId, email: order.email, trigger: "web" });
-    emailOk = true;
+    // Sin correo (compra solo con WhatsApp) no es un fallo: la entrega sale por el chat.
+    if (order.email) {
+      await sendDigitalDeliveryEmail({ companyId, customerId: order.customerId, receiptId, email: order.email, trigger: "web" });
+      emailOk = true;
+    }
   } catch (err) {
     failure = err instanceof EmailDeliveryError ? `${err.code}: ${err.message}` : err instanceof Error ? err.message : "error";
     console.error(`[storefront] entrega por correo falló order=${order.id}: ${failure}`);
@@ -1642,8 +1687,16 @@ export async function fulfillStoreOrder(
           amountText,
           payerName: opts.payerName,
           provider: opts.providerLabel,
+          newSale: true,
         });
         waDelivered = true;
+        // Compra recuperada por la web: se limpia el contexto del chat y los avisos pendientes.
+        const rt = await getConversationRuntime(convo.conversationId).catch(() => null);
+        if (rt) {
+          const st = (rt.state ?? {}) as ConversationState;
+          await closeWebCart(companyId, order.customerId, st, "web", order.id);
+          await saveState(convo.conversationId, st);
+        }
       }
     } catch (err) {
       console.warn(`[storefront] entrega por WhatsApp falló order=${order.id}:`, err instanceof Error ? err.message : err);
@@ -1971,6 +2024,7 @@ async function publicPhysicalOrder(order: StoreOrderRow) {
       ENTREGADO: "Tu pedido fue entregado. ¡Gracias por tu compra!",
       FALLIDO: "Hubo un inconveniente con tu pedido. Escríbenos y lo resolvemos.",
       CONFIRMADO: "Recibimos tu pedido. Te escribimos por WhatsApp para coordinar la entrega.",
+      PAGADO_CHAT: "Tu pago se confirmó por WhatsApp. Ahí tienes tu acceso.",
     };
     mensaje = byStatus[order.status];
   }
@@ -3245,4 +3299,140 @@ export async function listStoreOrders(companyId: string, page = 1, limit = 25, s
     prisma.storeOrder.count({ where: { companyId, status: "EN_REVISION" } }),
   ]);
   return { items: items.map(serializeOrderRow), total, page, limit, enRevision };
+}
+
+
+// ---------------------------------------------------------------------------
+// Links de compra y pedido pendiente por celular (tienda digital)
+// ---------------------------------------------------------------------------
+
+/** Pedido pendiente guardado al escribir el celular, si sigue siendo un borrador del mismo negocio. */
+async function findCheckoutDraft(companyId: string, id: string | null | undefined, token: string | null | undefined) {
+  if (!id || !token) return null;
+  const row = await prisma.storeOrder.findFirst({ where: { id, companyId, accessToken: token, status: "PENDIENTE" } });
+  if (!row || !((row.metadata ?? {}) as { draft?: boolean }).draft) return null;
+  return row;
+}
+
+export type StoreDraftInput = {
+  phone: string;
+  productId?: string;
+  productIds?: string[];
+  bumpProductId?: string | null;
+  coupon?: string | null;
+  link?: string | null;
+  sessionId?: string | null;
+  draftId?: string | null;
+  draftToken?: string | null;
+};
+
+/**
+ * Público: el comprador escribió su celular en el checkout. Queda guardado como pedido
+ * PENDIENTE (borrador) aunque no termine el formulario, para poder recuperarlo por
+ * WhatsApp. Si luego paga, ese mismo pedido se completa. Solo tienda digital.
+ */
+export async function saveCheckoutDraft(slug: string, input: StoreDraftInput, client?: StoreWebClient | null) {
+  const store = await resolveStore(slug);
+  if (store.kind === "PHYSICAL") return { draftId: null, token: null };
+  const { company, cfg, ent } = store;
+  const companyId = company.id;
+  const digits = (input.phone ?? "").replace(/\D/g, "");
+  if (digits.length < 9 || digits.length > 13) throw new AppError("El número de WhatsApp no es válido", 400);
+  const wantedIds = Array.from(new Set([...(input.productId ? [input.productId] : []), ...(input.productIds ?? [])]));
+  const linkRef = await resolveCheckoutLink(companyId, input.link);
+  const pricing = await priceCart(company, cfg, { productIds: wantedIds, bumpProductId: input.bumpProductId ?? null, coupon: input.coupon ?? null, link: linkRef?.discount ?? null })
+    // Un cupón inválido no impide guardar el carrito: se guarda sin él.
+    .catch(() => priceCart(company, cfg, { productIds: wantedIds, bumpProductId: input.bumpProductId ?? null, link: linkRef?.discount ?? null }));
+  const items: StoreOrderItem[] = pricing.items.map((it) => ({ productId: it.productId, name: it.name, unitPrice: it.unitPrice, qty: it.qty }));
+  const productName = items.length > 1 ? `${items[0].name} +${items.length - 1} más` : items[0].name;
+  const phone = normalizePhone(digits);
+  const customer = await upsertStoreCustomer(companyId, ent.legacy, { phone, name: "", email: null });
+  const existing = await findCheckoutDraft(companyId, input.draftId, input.draftToken);
+  const accessToken = existing?.accessToken ?? crypto.randomBytes(18).toString("base64url");
+  const prevMd = (existing?.metadata ?? {}) as Record<string, unknown>;
+  const data = {
+    companyId,
+    customerId: customer.id,
+    productId: items[0].productId,
+    productName,
+    items,
+    productIds: items.map((it) => it.productId),
+    name: existing?.name ?? "",
+    phone,
+    amount: new Prisma.Decimal(pricing.total.toFixed(2)),
+    currency: company.currency,
+    paymentMethod: "MANUAL",
+    accessToken,
+    linkId: linkRef?.link.id ?? null,
+    metadata: {
+      ...prevMd,
+      draft: true,
+      listPrice: pricing.subtotal,
+      ...(pricing.coupon ? { coupon: { couponId: pricing.coupon.couponId, code: pricing.coupon.code, discount: pricing.coupon.discount } } : {}),
+      ...(linkRef ? { link: { linkId: linkRef.link.id, kind: linkRef.link.kind, origin: linkRef.link.origin, discount: pricing.link?.discount ?? 0 } } : {}),
+      pricing: { subtotal: pricing.subtotal, combo: null, bump: null, coupon: pricing.coupon ? { code: pricing.coupon.code, discount: pricing.coupon.discount } : null, link: pricing.link ? { discount: pricing.link.discount } : null, total: pricing.total },
+      ...(client ? { web: client } : {}),
+    } as Prisma.InputJsonValue,
+  };
+  const order = existing
+    ? await prisma.storeOrder.update({ where: { id: existing.id }, data })
+    : await prisma.storeOrder.create({ data });
+  // Recuperación por WhatsApp (si el negocio la encendió): programa el aviso.
+  void scheduleWebCartRecovery(order.id).catch((err) => console.warn("[storefront] no se programó la recuperación del carrito:", err instanceof Error ? err.message : err));
+  return { draftId: order.id, token: accessToken };
+}
+
+/**
+ * Público: datos de un link de compra para abrir la tienda con el producto en el carrito.
+ * El link abre SIEMPRE (vencido o agotado muestra el precio normal). Solo un link
+ * PERSONAL vigente trae datos de contacto, y el correo va enmascarado.
+ */
+export async function getPublicStoreLink(slug: string, token: string, sessionId?: string | null) {
+  const { company, cfg } = await resolveStore(slug);
+  const link = await prisma.storeLink.findFirst({ where: { companyId: company.id, token: token.trim() } });
+  if (!link) throw new AppError("Este enlace no existe", 404);
+  const eligible = await eligibleProducts(company.id, cfg.productIds, storeKindOf(company.vertical, cfg.physical));
+  const product = eligible.find((p) => p.id === link.productId);
+  if (!product) throw new AppError("Este producto ya no está disponible", 404);
+  const symbol = symbolFor(company.currency);
+  const listPrice = parsePrice(mapBotProduct(product, { currencySymbol: symbol, timezone: company.timezone }).price);
+  const state = linkState(link);
+  const priced = state === "ok" ? linkPrice(listPrice, link.discountType, link.discountValue === null ? null : Number(link.discountValue)) : { final: listPrice, discount: 0 };
+  const money = (n: number) => `${symbol} ${n.toFixed(2)}`;
+  // Datos del cliente: solo en un link personal que sigue vigente y sin usar.
+  let prefill: { phone: string | null; email: string | null; name: string | null } | null = null;
+  if (link.kind === "PERSONAL" && state === "ok" && link.customerId) {
+    const c = await prisma.customer.findFirst({ where: { id: link.customerId, companyId: company.id }, select: { phone: true, email: true, name: true } });
+    const digits = realPhoneDigits(c?.phone);
+    if (c) prefill = { phone: digits ? `+${digits}` : null, email: maskEmail(c.email), name: c.name ?? null };
+  }
+  // Link de un carrito abandonado: el checkout completa ESE pedido pendiente (no crea otro).
+  let draft: { draftId: string; token: string } | null = null;
+  const pendingId = ((link.metadata ?? {}) as { storeOrderId?: string }).storeOrderId;
+  if (prefill && pendingId) {
+    const row = await prisma.storeOrder.findFirst({ where: { id: pendingId, companyId: company.id, status: "PENDIENTE" }, select: { id: true, accessToken: true, metadata: true } });
+    if (row && ((row.metadata ?? {}) as { draft?: boolean }).draft) draft = { draftId: row.id, token: row.accessToken };
+  }
+  await prisma.storeLink.update({ where: { id: link.id }, data: { opens: { increment: 1 } } }).catch(() => undefined);
+  const sid = (sessionId ?? "").trim().slice(0, 64) || `link:${link.id}`;
+  await prisma.storeEvent.create({ data: { companyId: company.id, type: "LINK_OPEN", productId: product.id, linkId: link.id, sessionId: sid } }).catch(() => undefined);
+  return {
+    token: link.token,
+    kind: link.kind,
+    productId: product.id,
+    productSlug: product.slug,
+    productName: product.name,
+    vigente: state === "ok",
+    estado: state,
+    listPrice,
+    listPriceText: money(listPrice),
+    price: priced.final,
+    priceText: money(priced.final),
+    discount: priced.discount,
+    discountText: priced.discount > 0 ? money(priced.discount) : null,
+    expiresAt: state === "ok" ? link.expiresAt : null,
+    quedan: state === "ok" && link.kind === "GENERAL" && link.maxUses !== null ? Math.max(0, link.maxUses - link.uses) : null,
+    prefill,
+    draft,
+  };
 }

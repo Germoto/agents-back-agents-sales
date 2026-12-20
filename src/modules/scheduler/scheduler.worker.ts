@@ -36,6 +36,8 @@ import {
 import { symbolFor } from "../../lib/currency";
 import { normalizeSmartFollowup, type SmartFollowup } from "./smart-followup";
 import { reviewReminderBeforeSend } from "./reminder-ai-review";
+import { prepareWebCartMessage } from "../storefront/store-recovery.service";
+import { hasLinkVar, renderLinkVars } from "../storefront/store-links.service";
 import { stickerSafeKind, isStickerType, isStickerGalleryUrl } from "../stickers/sticker-url";
 
 const CUSTOMER_VAR_RE = /\{\{\s*(var\.[A-Za-z][\w]*)\s*\}\}/g;
@@ -368,7 +370,12 @@ export async function processDue(): Promise<void> {
       // conversación esté "cerrada" (RESERVA_SOLICITADA es justamente el estado
       // que deja agendar) o en atención humana.
       const isRenewal = msg.type === ScheduledMessageType.RENEWAL || isBooking;
-      const closed = !isRenewal && ["PAGADO", "ENTREGADO", "PEDIDO_REGISTRADO", "RESERVA_SOLICITADA", "ASESOR_HUMANO"].includes(status);
+      // Carrito web (WEB_CART): quien dejó su celular en la tienda puede ser un cliente
+      // que ya compró otra cosa (chat ENTREGADO). Lo que decide es si ESE pedido sigue
+      // pendiente (se verifica abajo, al armar el mensaje); solo lo frena un asesor.
+      const isWebCart = msg.type === ScheduledMessageType.WEB_CART;
+      const closedStates = isWebCart ? ["ASESOR_HUMANO"] : ["PAGADO", "ENTREGADO", "PEDIDO_REGISTRADO", "RESERVA_SOLICITADA", "ASESOR_HUMANO"];
+      const closed = !isRenewal && closedStates.includes(status);
       // Recordatorio MANUAL (programado por un humano desde el panel): se envía
       // aunque la conversación esté en atención humana (botPaused) — para eso lo
       // creó el asesor. Igual se cancela si el cliente ya cerró/compró.
@@ -575,6 +582,35 @@ export async function processDue(): Promise<void> {
         sentToCustomer.add(custKey);
         markSent(pace, qc.pacing);
         continue;
+      }
+
+      if (msg.type === ScheduledMessageType.WEB_CART) {
+        // Carrito web: confirmar que el pedido sigue pendiente, armar el texto con el
+        // link personal y dejar el contexto de esa compra en el chat para el agente.
+        const prepared = await prepareWebCartMessage(msg).catch((err) => ({ cancel: err instanceof Error ? err.message : "no se pudo armar el mensaje" }));
+        if ("cancel" in prepared) {
+          await prisma.scheduledMessage.updateMany({
+            where: { id: msg.id, status: ScheduledMessageStatus.PENDING },
+            data: { status: ScheduledMessageStatus.CANCELLED, failureReason: prepared.cancel },
+          });
+          stats.cancelled += 1;
+          continue;
+        }
+        msg.body = prepared.body;
+      } else if (hasLinkVar(msg.body)) {
+        // {link_oferta}: link de compra PERSONAL de este cliente, creado al enviar (así la
+        // vigencia cuenta desde ahora). Sin código usa el producto del recordatorio y, si
+        // el paso trae precio de oferta, ese precio; {link_oferta:CODIGO} usa su plantilla.
+        const md = (msg.metadata ?? {}) as { productId?: string | null; offerPrice?: string | number | null };
+        const offerNum = Number(String(md.offerPrice ?? "").replace(/[^0-9.]/g, ""));
+        const rendered = await renderLinkVars(msg.body, {
+          companyId: msg.companyId,
+          customerId: msg.customerId,
+          offer: md.productId
+            ? { productId: md.productId, discountType: offerNum > 0 ? "PRICE" : "NONE", discountValue: offerNum > 0 ? offerNum : null, origin: "recordatorio" }
+            : null,
+        });
+        msg.body = rendered.text;
       }
 
       // Spintax {a|b} resuelto AL ENVIAR: dos clientes no reciben el mismo texto.

@@ -20,6 +20,7 @@ import { extOf, isDocumentExt } from "../../lib/document-types";
 import { Prisma, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import type { ToolDefinition } from "../../lib/openai";
+import { AGREED_PRICE_TOOL, agreedPriceFromReceipt, priceDealOf, runAgreedPriceTool } from "./agreed-price";
 import type { getBotConfig } from "../bot/bot.service";
 import { symbolFor } from "../../lib/currency";
 import type { ConversationState } from "./conversation.service";
@@ -70,11 +71,17 @@ import {
   ownerReviewsPayments,
   DEFAULT_RECEIPT_REVIEW_MESSAGE,
   OWNER_REVIEW_HANDOFF,
+  AWAY_WAIT_MS,
+  DEFAULT_AWAY_MESSAGE,
+  awayModeActive,
   type ChargeInfo,
 } from "./payment-methods";
 import { mpCreatePreference, mpLinkAmount } from "../../lib/mercadopago-client";
 import { getEntitlements } from "../billing/entitlements";
 import { publicStoreUrlIfLive } from "../storefront/storefront-public-url";
+import { noteDelivery, noteEmptyDelivery, repurchaseNeedsHuman } from "./repurchase";
+import { closeWebCart } from "../storefront/store-recovery.service";
+import { consumePersonalLinksPaidByChat, hasLinkVar, linkPrice, renderLinkVars, replaceLinkVars } from "../storefront/store-links.service";
 import {
   matchPayments,
   claimPayment,
@@ -342,6 +349,7 @@ export function toolDefinitionsFor(config: BotConfig, chat?: ChatScope): ToolDef
   if (!crmToolAvailable(config)) hidden.add("actualizar_crm");
   if (!groupToolAvailable(config)) hidden.add("agregar_a_grupo");
   if (!stickerToolAvailable(config)) hidden.add("enviar_sticker");
+  if (!priceDealOf(config)) hidden.add(AGREED_PRICE_TOOL);
   if (!voiceToolAvailable(config)) hidden.add("enviar_nota_de_voz");
   if (!postponeAvailable(config)) hidden.add("posponer_seguimiento");
   // El dueño revisa cada pago: el agente no valida, solo reporta el pago (y al revés en automático).
@@ -1352,10 +1360,17 @@ export async function reportPaymentForReview(ctx: TurnContext): Promise<{ report
   const receipt = ctx.state.lastReceipt;
   const receiptFresh = !!receipt?.at && now - new Date(receipt.at).getTime() < 30 * 60_000;
   const receiptAt = receiptFresh ? (receipt?.at ?? null) : null;
+  // Modo ausente: mismo registro, pero el cliente recibe el mensaje de ausencia y el
+  // chat NO pasa a un asesor (no hay nadie): el agente sigue atendiendo.
+  const away = awayModeActive(ctx.config.payment);
   const prev = ctx.state.paymentReview;
-  const prevFresh = !!prev?.at && now - new Date(prev.at).getTime() < 24 * 60 * 60_000;
+  const prevFresh = !!prev?.at && now - new Date(prev.at).getTime() < (prev.away ? AWAY_WAIT_MS : 24 * 60 * 60_000);
   // Mismo pago ya reportado (misma captura, o un «ya pagué» repetido sin captura nueva).
   if (prev && prevFresh && (!receiptAt || prev.receiptAt === receiptAt)) {
+    if (prev.away) {
+      // No se cierra el turno: el cliente pregunta por su acceso y el agente le responde.
+      return { reported: false, note: "Ese pago ya está registrado y el cliente ya recibió el mensaje de ausencia: no lo repitas. Respóndele en una línea que su pago quedó registrado y que se confirma cuando el dueño vuelva; no prometas hora ni digas que está validado." };
+    }
     ctx.turnClosed = "el pago ya estaba reportado al dueño";
     return { reported: false, note: "Ya avisaste al dueño de este pago y el cliente ya tiene la respuesta: no repitas el aviso. Deja tu texto final vacío." };
   }
@@ -1410,22 +1425,43 @@ export async function reportPaymentForReview(ctx: TurnContext): Promise<{ report
       amount: read ?? expected,
       receipt: receiptAt ? receipt : null,
       key: receiptAt ?? reviewAt,
-      meta: { orderCode: due?.orderCode ?? null, expectedAmount: expected ?? null, readAmount: read ?? null },
+      meta: { orderCode: due?.orderCode ?? null, expectedAmount: expected ?? null, readAmount: read ?? null, ...(away ? { away: true } : {}) },
     });
   }
 
-  const template = (ctx.config.payment as { receiptReviewMessage?: string | null }).receiptReviewMessage?.trim() || DEFAULT_RECEIPT_REVIEW_MESSAGE;
+  const payCfg = ctx.config.payment as { receiptReviewMessage?: string | null; awayMessage?: string | null };
+  const template = away
+    ? payCfg.awayMessage?.trim() || DEFAULT_AWAY_MESSAGE
+    : payCfg.receiptReviewMessage?.trim() || DEFAULT_RECEIPT_REVIEW_MESSAGE;
   const text = (customerName
     ? applySpintax(template).replace(/\{nombre\}/gi, () => customerName)
     : applySpintax(template).replace(/[^\S\n]*\{nombre\}/gi, "")
   )
     .replace(/[^\S\n]{2,}/g, " ")
     .trim();
-  ctx.outbox.push({ kind: "text", text: text || DEFAULT_RECEIPT_REVIEW_MESSAGE });
+  ctx.outbox.push({ kind: "text", text: text || (away ? DEFAULT_AWAY_MESSAGE : DEFAULT_RECEIPT_REVIEW_MESSAGE) });
 
-  ctx.state.paymentReview = { at: reviewAt, receiptAt };
+  ctx.state.paymentReview = { at: reviewAt, receiptAt, ...(away ? { away: true } : {}) };
   if (receipt?.at) ctx.state.receiptAutoHandledAt = receipt.at;
   ctx.state.pendingRecheckAt = null;
+  if (away) {
+    // Ya pagó: no le llegan recordatorios de venta mientras espera la validación.
+    if (!ctx.simulate) {
+      await cancelPendingReminders(ctx.companyId, ctx.customerId, [
+        ScheduledMessageType.ABANDONED_CART,
+        ScheduledMessageType.LEFT_ON_READ,
+        ScheduledMessageType.OFFER_COUNTDOWN,
+      ], { reason: CANCEL_REASON.purchased }).catch(() => 0);
+    }
+    console.log(`[agent] modo ausente: pago registrado en espera (${detail}) convo=${ctx.conversationId}`);
+    ctx.turnClosed = "modo ausente: pago registrado, el cliente ya tiene el mensaje de ausencia";
+    return {
+      reported: true,
+      note: ctx.simulate
+        ? "(simulación) Modo ausente: el pago quedó registrado en revisión y el cliente recibió el mensaje de ausencia. Deja tu texto final vacío."
+        : "Listo: el pago quedó registrado y el cliente ya recibió el mensaje de ausencia. NO agregues texto ni digas que el pago está aprobado; deja tu texto final vacío.",
+    };
+  }
   markHandoff(ctx, `${OWNER_REVIEW_HANDOFF}: ${detail}`);
   ctx.turnClosed = "pago reportado al dueño, el cliente ya tiene la respuesta";
   return {
@@ -1527,9 +1563,9 @@ function pushCrossSell(
   p: BotProduct,
   dd: NonNullable<BotProduct["digitalDelivery"]>,
   find: (id: string) => BotProduct | undefined,
-  shouldPauseHuman: boolean,
+  skip: boolean,
 ): string | null {
-  const crossId = shouldPauseHuman ? null : dd.crossSellProductId ?? null;
+  const crossId = skip ? null : dd.crossSellProductId ?? null;
   if (!crossId) return null;
   const cross = find(crossId);
   if (!cross || cross.id === p.id) return null;
@@ -1608,6 +1644,18 @@ export interface AssignedDeliveryResult {
   storeInvite: OutboxMessage | null;
   offeredStore: boolean;
   shouldPauseHuman: boolean;
+  /** Links de compra personales con descuento que salieron en esta entrega ({link_oferta}). */
+  linkOffers?: Array<{ productId: string; priceText: string }>;
+}
+
+/**
+ * La entrega le dejó al cliente un link personal con descuento: el agente respeta ESE
+ * mismo precio si el cliente prefiere pagar por el chat (mecanismo de precio personal).
+ */
+export function applyLinkOffers(state: ConversationState, del: { linkOffers?: Array<{ productId: string; priceText: string }> }): void {
+  const offer = del.linkOffers?.[0];
+  if (!offer) return;
+  state.activeOffer = { productId: offer.productId, priceText: offer.priceText, at: new Date().toISOString(), source: "link" };
 }
 
 export const DEFAULT_STORE_INVITE_TEXT = "🛍️ Tenemos más productos que te pueden interesar. Visita nuestra tienda: {tienda}";
@@ -1642,6 +1690,14 @@ export async function assignAndBuildDelivery(
     simulate?: boolean;
     /** Comprobante que origina la entrega (idempotencia del modo HTTP_ACTION). */
     receiptId?: string | null;
+    /**
+     * REENVÍO de una entrega ya hecha («Reenviar entrega» del panel / reenviar_entrega):
+     * mismos mensajes, pero sin efectos de venta. No toma una cuenta nueva del
+     * inventario (reenvía la ya asignada a ese cliente), no ejecuta la acción HTTP,
+     * no aplica acciones de CRM/etiquetas ni agrega a grupos, y no avisa «un asesor
+     * te lo envía». Lo que no se puede reenviar queda en `manualNeeded`.
+     */
+    resend?: boolean;
   },
 ): Promise<AssignedDeliveryResult> {
   const find = (id: string) => config.products.find((p) => p.id === id || p.slug === id);
@@ -1671,7 +1727,10 @@ export async function assignAndBuildDelivery(
       console.warn(`[agent] invitación a la tienda activa en "${storeInviteProduct.name}" pero la tienda no está publicada (slug/activación/plan): se omite`);
     }
   }
-  const skipCrossSell = shouldPauseHuman || Boolean(storeInviteUrl);
+  // El cross-sell sale también cuando el producto pasa a atención humana tras vender:
+  // primero la oferta y recién después la pausa (antes nunca se enviaba). La invitación
+  // a la tienda lo sigue reemplazando.
+  const skipCrossSell = Boolean(storeInviteUrl);
 
   for (const id of productIds) {
     const p = find(id);
@@ -1689,7 +1748,13 @@ export async function assignAndBuildDelivery(
       const expiresAt = Number.isFinite(days) && days > 0 ? new Date(Date.now() + days * 86400000) : null;
       const optionLabel = opts.planByProduct?.[p.id] ?? opts.planByProduct?.[p.slug] ?? null;
       let cred: CredentialLike | null = null;
-      if (opts.simulate) {
+      if (opts.resend) {
+        // Reenvío: la cuenta que este cliente YA tiene asignada; nunca una nueva.
+        cred = await prisma.streamingCredential.findFirst({
+          where: { companyId: opts.companyId, productId: p.id, assignedCustomerId: opts.customerId, status: "ASSIGNED" },
+          orderBy: { updatedAt: "desc" },
+        });
+      } else if (opts.simulate) {
         // Simulador: muestra una credencial REAL del inventario como vista previa,
         // SIN consumir stock (read-only). Si no hay, cred=null → flujo "sin stock".
         cred = await peekAvailableCredential(opts.companyId, p.id, optionLabel);
@@ -1702,7 +1767,7 @@ export async function assignAndBuildDelivery(
       }
       if (!cred) {
         manualNeeded.push(p.name);
-        outOfStock.push(p.name);
+        if (!opts.resend) outOfStock.push(p.name);
         continue;
       }
       outbox.push({ kind: "text", text: renderCredentialDelivery(dd.instructions ?? "", cred) });
@@ -1712,7 +1777,7 @@ export async function assignAndBuildDelivery(
       delivered.push(p.name);
       deliveredIds.push(p.id);
       // Aviso al dueño (solo venta real por inventario): cuenta entregada + stock restante.
-      if (!opts.simulate) {
+      if (!opts.simulate && !opts.resend) {
         const remaining = await countAvailable(opts.companyId, p.id, optionLabel);
         autoSales.push({
           name: p.name,
@@ -1721,6 +1786,12 @@ export async function assignAndBuildDelivery(
           remaining,
         });
       }
+      continue;
+    }
+
+    if (mode === "HTTP_ACTION" && opts.resend) {
+      // Reenvío: la acción externa no se vuelve a ejecutar (crearía otra cuenta/pedido).
+      manualNeeded.push(p.name);
       continue;
     }
 
@@ -1807,7 +1878,7 @@ export async function assignAndBuildDelivery(
   }
 
   // Productos con entrega manual / sin stock: avisar al cliente que un asesor envía el acceso.
-  if (manualNeeded.length) {
+  if (manualNeeded.length && !opts.resend) {
     let manualText: string;
     if (delivered.length === 0) {
       // Todo el pedido es manual: mensaje genérico (no listamos producto por producto).
@@ -1833,7 +1904,7 @@ export async function assignAndBuildDelivery(
   // Acciones de venta configuradas por producto (mover en CRM / etiquetar / quitar
   // etiquetas): aquí cubren TODOS los caminos de entrega — tool entregar_producto,
   // auto-validación de comprobantes, recheck y webhook de Mercado Pago. Best-effort.
-  if (!opts.simulate) {
+  if (!opts.simulate && !opts.resend) {
     for (const pid of deliveredIds) {
       const dd = find(pid)?.digitalDelivery;
       if (
@@ -1856,7 +1927,33 @@ export async function assignAndBuildDelivery(
     }
   }
 
-  return { outbox, delivered, manualNeeded, outOfStock, autoSales, offeredCrossSellId, offeredCatalog, storeInvite, offeredStore, shouldPauseHuman };
+  // {link_oferta}: cada comprador recibe SU link de compra personal. Sin código apunta al
+  // producto ofrecido en el cross-sell; {link_oferta:CODIGO} usa la plantilla del panel.
+  const linkOffers: Array<{ productId: string; priceText: string }> = [];
+  const textOf = (m: OutboxMessage): string => (m.kind === "text" ? (m.text ?? "") : m.kind === "media" ? (m.caption ?? "") : "");
+  const withVars = [...outbox, ...(storeInvite ? [storeInvite] : [])].filter((m) => hasLinkVar(textOf(m)));
+  for (const m of withVars) {
+    let text: string = textOf(m) ?? "";
+    if (opts.simulate) {
+      text = replaceLinkVars(text, new Proxy({}, { get: () => "https://tu-tienda.flowapp.pe/l/ejemplo" }) as Record<string, string>);
+    } else {
+      const r = await renderLinkVars(text, {
+        companyId: opts.companyId,
+        customerId: opts.customerId,
+        offer: offeredCrossSellId ? { productId: offeredCrossSellId, origin: "oferta_post_venta" } : null,
+      });
+      text = r.text;
+      for (const l of r.issued) {
+        const list = parseAmountNumber(findProductPrice(config, l.productId));
+        const priced = list ? linkPrice(list, l.discountType, l.discountValue) : null;
+        if (priced && priced.discount > 0) linkOffers.push({ productId: l.productId, priceText: priced.final.toFixed(2) });
+      }
+    }
+    if (m.kind === "text") m.text = text;
+    else if (m.kind === "media") m.caption = text || undefined;
+  }
+
+  return { outbox, delivered, manualNeeded, outOfStock, autoSales, offeredCrossSellId, offeredCatalog, storeInvite, offeredStore, shouldPauseHuman, linkOffers };
 }
 
 /** Formatea el aviso al dueño de una venta automática (entrega por inventario). */
@@ -1970,6 +2067,20 @@ async function registerStreamingSubscriptions(opts: {
 }
 
 /**
+ * El cliente pagó por el CHAT algo que también tenía en la tienda web: el pedido web
+ * pendiente queda «Pagado por chat» (sin duplicar venta ni entrega) y su link personal
+ * de ese producto queda usado. Best-effort.
+ */
+export async function settleWebPurchaseByChat(companyId: string, customerId: string, state: ConversationState, productIds: string[]): Promise<void> {
+  try {
+    if (state.webCart) await closeWebCart(companyId, customerId, state, "chat");
+    await consumePersonalLinksPaidByChat(companyId, customerId, productIds);
+  } catch (err) {
+    console.warn("[agent] no se cerró la compra web al pagar por el chat:", err instanceof Error ? err.message : err);
+  }
+}
+
+/**
  * Aprueba una venta cuyo pago YA fue confirmado por una pasarela externa
  * (Mercado Pago vía webhook verificado contra su API): sin matching de
  * comprobantes. Reutiliza el mismo camino post-aprobación de tryApprovePayment
@@ -1985,10 +2096,16 @@ export async function approveExternalPayment(opts: {
   productIds?: string[];
   /** Comprobante que origina el pago (idempotencia de la entrega por API). */
   receiptId?: string | null;
+  /**
+   * Venta nueva confirmada por su propio origen (pedido de la tienda web, idempotente
+   * por pedido): se entrega aunque el chat ya tuviera una venta cerrada. Sin esto, un
+   * cliente que ya compró no recibía por WhatsApp su compra de la tienda.
+   */
+  newSale?: boolean;
 }): Promise<ApprovePaymentResult> {
   const { companyId, customerId, config, state } = opts;
   const status = state.status ?? "";
-  if (status === "PAGADO" || status === "ENTREGADO") {
+  if (!opts.newSale && (status === "PAGADO" || status === "ENTREGADO")) {
     return { approved: true, kind: "already" };
   }
 
@@ -2010,6 +2127,9 @@ export async function approveExternalPayment(opts: {
   clearMpLinkState(state);
   // Pagó: una compra futura empieza su seguimiento desde el paso 1 y sin pausa.
   markFollowupReset(state);
+  // Pago por el chat de una compra que venía de la web: el pedido web se cierra solo
+  // (la venta nueva de la tienda cierra el suyo en fulfillStoreOrder).
+  if (!opts.newSale) await settleWebPurchaseByChat(companyId, customerId, state, productIds);
   try {
     await cancelPendingReminders(companyId, customerId, [
       ScheduledMessageType.ABANDONED_CART,
@@ -2030,8 +2150,10 @@ export async function approveExternalPayment(opts: {
   });
   if (del.delivered.length || del.manualNeeded.length) {
     state.status = del.delivered.length ? "ENTREGADO" : "PAGADO";
+    if (del.delivered.length) noteDelivery(state);
     markPurchased(state, productIds);
     if (del.offeredCrossSellId) state.offeredCrossSellProductId = del.offeredCrossSellId;
+    applyLinkOffers(state, del);
     await registerStreamingSubscriptions({
       config,
       companyId,
@@ -2108,12 +2230,26 @@ export async function tryApprovePayment(opts: {
   }
 
   const cart = await summarizeCart(companyId, customerId);
-  const expected =
+  let expected =
     opts.expected ??
     (cart.total > 0
       ? cart.total
       : activeOfferFor(state, state.selectedProductId)?.num ??
         parseAmountNumber(findProductPrice(config, state.selectedProductId)));
+  // Comprobante por menos de lo esperado: si ese monto se lo ofreció el negocio a este
+  // cliente en el chat y respeta el mínimo, se valida con él (ver agreed-price.ts).
+  if (!cart.items.length) {
+    const agreed = await agreedPriceFromReceipt({
+      companyId,
+      customerId,
+      conversationId: opts.conversationId,
+      config,
+      state,
+      expected,
+      paid: parseAmountNumber(state.lastReceipt?.amountText),
+    });
+    if (agreed) expected = agreed;
+  }
 
   const candidates = await matchPayments(companyId, {
     payerName: payerName || undefined,
@@ -2160,6 +2296,7 @@ export async function tryApprovePayment(opts: {
     clearMpLinkState(state);
     // Una compra futura empieza su seguimiento desde el paso 1 y sin pausa.
     markFollowupReset(state);
+    await settleWebPurchaseByChat(companyId, customerId, state, productIds);
 
     // Pagó: cancelar los follow-ups de abandono/silencio pendientes (ya no aplican).
     try {
@@ -2184,8 +2321,13 @@ export async function tryApprovePayment(opts: {
       if (del.delivered.length || del.manualNeeded.length) {
         const needsHandoff = del.manualNeeded.length > 0;
         state.status = del.delivered.length ? "ENTREGADO" : "PAGADO";
+        if (del.delivered.length) noteDelivery(state);
         markPurchased(state, productIds);
         if (del.offeredCrossSellId) state.offeredCrossSellProductId = del.offeredCrossSellId;
+        // El precio personal del producto que acaba de pagar ya cumplió su función (el de
+        // otro producto, p. ej. la oferta post-venta, se conserva).
+        if (state.activeOffer && (!state.activeOffer.productId || productIds.includes(state.activeOffer.productId))) state.activeOffer = null;
+    applyLinkOffers(state, del);
         // Suscripciones de vencimiento (solo productos STREAMER con duración).
         await registerStreamingSubscriptions({
           config,
@@ -2451,6 +2593,15 @@ async function approveOrderPayment(
     customerMessage: "Estoy validando tu pago automáticamente 🙏 dame un momentito y te confirmo.",
     shouldRecheck: true,
   };
+}
+
+/** Lo que lee el modelo cuando intenta cobrar sin nada que cobrar. */
+export const NO_PRODUCT_TO_CHARGE =
+  "Todavía no hay un producto elegido en este chat, así que no hay monto que cobrar: NO se envió nada al cliente. Identifica primero qué producto quiere (buscar_producto con lo que pidió, o enviar_ficha si aún no se lo presentaste): eso deja el producto en foco. Después vuelve a llamar a enviar_metodos_pago. No escribas el monto ni los datos de pago a mano. Si no queda claro cuál producto quiere, pregúntaselo en una línea.";
+
+/** ¿Es un monto que se puede cobrar? Mayor que cero y finito. Puro. */
+export function chargeAmountOk(amount: number | null | undefined): boolean {
+  return typeof amount === "number" && Number.isFinite(amount) && amount > 0;
 }
 
 /**
@@ -3315,6 +3466,23 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     type: "function",
     function: {
+      name: "fijar_precio_acordado",
+      description:
+        "Guarda el precio MENOR al vigente que le dejas a ESTE cliente por un producto (una rebaja que tus instrucciones permiten, o aceptar lo que dice que tiene). Llámala en el MISMO turno en que le dices ese precio y ANTES de escribírselo: sin esto su pago no valida porque el sistema espera el precio normal. El cobro, el link de pago y la validación del comprobante usarán ese monto. Si responde que hay un mínimo, NO le ofrezcas menos que ese mínimo. No la uses para informar el precio normal ni una oferta que el cliente ya tiene.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          productId: { type: "string", description: "id del producto del catálogo al que aplica el precio" },
+          precio: { type: "number", description: "precio final total que pagará el cliente, en número (ej. 7 o 12.5)" },
+        },
+        required: ["productId", "precio"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "enviar_sticker",
       description:
         "Envía al cliente UN sticker PERMITIDO del negocio (sección STICKERS del prompt). Úsala SOLO cuando se cumpla la condición configurada para ese sticker; si dudas, NO la uses. Un sticker por turno; sale después de tu mensaje de texto. No reemplaza tu respuesta: escribe igual lo que corresponda.",
@@ -4078,6 +4246,19 @@ export async function executeTool(
           }
         }
       }
+      // Sin pedido, sin carrito y sin producto en foco no hay NADA que cobrar: el mensaje
+      // saldría con el total de un carrito vacío («son S/ 0.00», pasó en prod el
+      // 11-dic-2026 con un anuncio cuyo texto no coincidía con ningún producto). Con un
+      // solo producto en el catálogo se cobra ese; si hay varios, el modelo debe dejar
+      // primero el producto en foco.
+      if (!orderDue && !cart.items.length && !ctx.state.selectedProductId) {
+        const only = ctx.config.products.length === 1 ? ctx.config.products[0] : null;
+        if (only && isPlainAmount(only.priceText ?? only.price) && !planOptions(only.verticalData, only.priceText ?? only.price).length) {
+          ctx.state.selectedProductId = only.id;
+        } else {
+          return JSON.stringify({ ok: false, error: NO_PRODUCT_TO_CHARGE });
+        }
+      }
       let amountText = cart.totalText;
       let amountNum = cart.total;
       let mpTitle = "Compra";
@@ -4096,6 +4277,12 @@ export async function executeTool(
         mpTitle = cart.items[0].name;
       } else if (cart.items.length > 1) {
         mpTitle = `Pedido (${cart.items.length} productos)`;
+      }
+
+      // Última barrera: un cobro sin monto no sale nunca.
+      if (!chargeAmountOk(amountNum)) {
+        console.warn(`[agent] cobro sin monto bloqueado (monto=${amountNum}) convo=${ctx.conversationId}`);
+        return JSON.stringify({ ok: false, error: NO_PRODUCT_TO_CHARGE });
       }
 
       // soloLink: el cliente pidió pagar por el link de Mercado Pago (solo si está activo en el chat).
@@ -4224,6 +4411,23 @@ export async function executeTool(
         lastReceipt &&
         (lastReceipt.operationNumber || lastReceipt.amountText || lastReceipt.securityCode)
       );
+
+      // Recompra en un chat ya cerrado (repurchase.ts): llegó otra captura. Si no se
+      // puede saber qué producto pagó, no se confirma a ciegas: lo ve un asesor.
+      if (ctx.state.saleReopenedAt && ctx.state.saleReopenedAt === lastReceipt?.at) {
+        const ev = "compra nueva: el chat ya tenía una venta cerrada y llegó otro comprobante";
+        if (!(ctx.guardEvents ??= []).includes(ev)) ctx.guardEvents.push(ev);
+      }
+      if (!ctx.simulate && repurchaseNeedsHuman(ctx.state)) {
+        ctx.state.repurchaseUnknownAt = null;
+        markHandoff(ctx, "HUMAN[PAGO]: el cliente ya había comprado y envió un comprobante nuevo; no se pudo saber qué producto pagó");
+        ctx.outbox.push({
+          kind: "text",
+          text: "Recibí tu comprobante 🙏 Un asesor confirma tu pago y te envía tu acceso en un momentito.",
+        });
+        ctx.turnClosed = "pago nuevo de un cliente que ya compró, derivado a un asesor; el cliente ya tiene el aviso";
+        return JSON.stringify({ ok: true, approved: false, derived: true, note: "Pago nuevo de un cliente que ya había comprado: quedó derivado a un asesor porque no se sabe qué producto pagó. NO lo des por confirmado ni entregues. Deja tu texto final vacío." });
+      }
 
       // Guard de secuencia: no se puede validar si nunca se enviaron los métodos de
       // pago al cliente (no tendría cómo pagar). EXCEPCIÓN: con un comprobante real
@@ -4485,8 +4689,31 @@ export async function executeTool(
       let approvedReceiptId: string | null = null;
       // Idempotencia: si ya se entregó (p.ej. la auto-validación de la imagen ya
       // entregó), no volver a enviar el acceso.
+      // No se reenvía, pero tampoco se responde «éxito»: en este turno NO salió nada.
+      // (Pasó en prod: el bot insistió siete veces «ya se te envió» a un cliente que
+      // había pagado otra compra y no había recibido nada.)
       if (!ctx.simulate && ctx.state.status === "ENTREGADO") {
-        return JSON.stringify({ ok: true, alreadyDelivered: true, note: "El acceso YA se entregó. NO lo reenvíes. Si el cliente tiene una duda, respóndela con naturalidad." });
+        const empties = noteEmptyDelivery(ctx.state);
+        const last = ctx.state.lastDeliveryAt
+          ? ` La última entrega de este chat fue el ${new Date(ctx.state.lastDeliveryAt).toLocaleString("es-PE", { timeZone: ctx.config.business.timezone || "America/Lima", dateStyle: "short", timeStyle: "short" })}.`
+          : "";
+        if (empties >= 2) {
+          markHandoff(ctx, "HUMAN[RECLAMO]: el cliente insiste en que no recibió su acceso y no hay ninguna entrega pendiente que enviar");
+          ctx.state.emptyDeliveries = null;
+          ctx.outbox.push({ kind: "text", text: "Voy a pasar tu caso a un asesor para revisarlo ahora mismo 🙏 En un momentito te escribe." });
+          ctx.turnClosed = "reclamo de entrega derivado a un asesor, el cliente ya tiene el aviso";
+          return JSON.stringify({ ok: false, sent: 0, derived: true, note: "No se envió nada: no hay una entrega pendiente. Ya derivé el chat a un asesor y le avisé al cliente. Deja tu texto final vacío." });
+        }
+        return JSON.stringify({
+          ok: false,
+          sent: 0,
+          error:
+            "NO se envió NADA en este turno: no hay ninguna venta aprobada pendiente de entregar en este chat." +
+            last +
+            " PROHIBIDO decirle al cliente que «ya se le envió» o «revisa arriba» si tú no ves el acceso en el historial de ESTA compra. " +
+            "Si el cliente pagó otra compra, pídele la captura del comprobante para validarla. " +
+            "Si dice que no le llegó su acceso, llama a derivar_humano (motivo RECLAMO) en vez de insistir.",
+        });
       }
       // En SIMULACIÓN no hay PaymentReceipt real: entregar según carrito/seleccionado.
       let ids: string[];
@@ -4554,12 +4781,14 @@ export async function executeTool(
         // Contexto para el siguiente turno: el agente sabe qué producto ofreció.
         ctx.state.offeredCrossSellProductId = del.offeredCrossSellId;
       }
+      applyLinkOffers(ctx.state, del);
       if (!delivered.length && !manualNeeded.length) {
         return JSON.stringify({ ok: false, error: "No se encontró entrega digital configurada para el producto pagado." });
       }
       const needsHandoff = manualNeeded.length > 0;
       // Si todo quedó manual (nada entregado automático), el estado no es ENTREGADO.
       ctx.state.status = delivered.length ? "ENTREGADO" : "PAGADO";
+      if (delivered.length) noteDelivery(ctx.state);
       markPurchased(ctx.state, ids);
 
       // Aviso al dueño por cada venta automática (entrega por inventario).
@@ -4608,7 +4837,11 @@ export async function executeTool(
       const notaEntrega = needsHandoff
         ? "Le confirmé el pago y avisé que un asesor le enviará el acceso pendiente en breve. El chat pasa a atención humana: NO ofrezcas nada más ni agregues cierre. Deja tu texto final VACÍO."
         : shouldPauseHuman
-        ? (offeredStore ? "Ya entregué el acceso y los mensajes configurados, y como ÚLTIMO mensaje invité al cliente a visitar la tienda web con su link. " : "Ya entregué el acceso y los mensajes configurados. ") +
+        ? (offeredStore
+            ? "Ya entregué el acceso y los mensajes configurados, y como ÚLTIMO mensaje invité al cliente a visitar la tienda web con su link. "
+            : offeredCrossSell
+            ? "Ya entregué el acceso y los mensajes configurados, y al final le ofrecí el producto relacionado. "
+            : "Ya entregué el acceso y los mensajes configurados. ") +
           "Este producto pasa a atención humana tras la venta: NO ofrezcas más productos ni el catálogo, NO repitas ni inventes el link, NO agregues cierre ni 'gracias por tu compra'. Deja tu texto final VACÍO; un asesor humano continúa desde aquí."
         : offeredCrossSell
         ? "Ya entregué el acceso, los mensajes adicionales y al final ofrecí otro producto con una pregunta abierta ('¿Te cuento más?'). NO agregues ningún cierre ni 'gracias por tu compra': deja tu texto final VACÍO para que la conversación quede ABIERTA en esa oferta y el cliente pueda responder."
@@ -5354,6 +5587,8 @@ export async function executeTool(
       });
     }
 
+    case AGREED_PRICE_TOOL:
+      return runAgreedPriceTool(ctx, args as { productId?: unknown; precio?: unknown });
     case "enviar_sticker": {
       // Salvaguardas en servidor: lista blanca estricta y un sticker por turno.
       const tool = ctx.config.agent.stickerTool;

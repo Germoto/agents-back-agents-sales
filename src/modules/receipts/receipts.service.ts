@@ -451,6 +451,8 @@ export async function deliverReceiptManually(
     if (conversation) {
       const state = ((conversation.state as ConversationState) ?? {}) as ConversationState;
       state.status = "ENTREGADO";
+      state.lastDeliveryAt = new Date().toISOString();
+      state.emptyDeliveries = null;
       // Una compra futura empieza su seguimiento desde el paso 1 y sin pausa.
       markFollowupReset(state);
       clearMpLinkState(state);

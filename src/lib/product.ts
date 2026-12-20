@@ -137,6 +137,7 @@ export function mapAdminProduct(product: ProductWithRelations) {
     includes: product.includes.map((item) => item.value),
     bonuses: product.bonuses.map((item) => item.value),
     faqs: product.faqs.map((item) => ({
+      id: item.id,
       question: item.question,
       answer: item.answer,
       sortOrder: item.sortOrder,

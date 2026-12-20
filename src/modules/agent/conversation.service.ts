@@ -39,10 +39,15 @@ export interface ConversationState {
   pendingOrderId?: string | null;
   /** Resumen del carrito REAL, refrescado en cada turno (rubros de carrito). */
   cartText?: string | null;
-  // Oferta ESCALONADA activada por recordatorio: precio personal de ESTE cliente
-  // (el agente lo ofrece/cobra/valida). La escribe el scheduler.worker al enviar
-  // un step con offerPrice; se limpia al aprobar el pago.
+  // Precio personal de ESTE cliente (el agente lo ofrece/cobra/valida). Lo escribe el
+  // scheduler.worker al enviar un recordatorio con offerPrice (source «reminder») o una
+  // persona del negocio: leído de su mensaje en el chat («asesor»), puesto en la pestaña
+  // Contacto («manual») o por el Copiloto («copiloto»); ver advisor-offer.ts. O el propio
+  // agente al acordar una rebaja en el chat («agente»; ver agreed-price.ts). Se limpia
+  // al aprobar el pago.
   activeOffer?: { productId?: string | null; priceText: string; at?: string; source?: string } | null;
+  /** Última rebaja bajo el mínimo ya avisada al dueño («productId:monto»), para no repetir el aviso. */
+  agreedPriceAlert?: string | null;
   lastPaymentPromptAt?: string | null;
   pendingAction?: string | null;
   /** Último aviso al dueño «cliente escribió en un chat en atención humana» (freno anti-spam). */
@@ -79,10 +84,20 @@ export interface ConversationState {
     mediaUrl?: string | null;
     at?: string;
   } | null;
+  /** Compra que el cliente dejó a medias en la tienda web y se está recuperando por WhatsApp (store-recovery.service.ts). */
+  webCart?: { storeOrderId: string; productIds: string[]; productName: string; price: number; priceText: string; linkUrl: string | null; at: string } | null;
+  /** Recompra (repurchase.ts): `at` de la captura que reabrió una venta ya cerrada. */
+  saleReopenedAt?: string | null;
+  /** Recompra: `at` de la captura que reabrió la venta sin poder saber qué producto pagó. */
+  repurchaseUnknownAt?: string | null;
+  /** Última entrega real hecha en este chat. */
+  lastDeliveryAt?: string | null;
+  /** Llamadas a entregar_producto que no enviaron nada desde la última entrega real. */
+  emptyDeliveries?: { count: number; since: string } | null;
   /** Si hay un reintento de validación de pago agendado (evita duplicar el PAYMENT_RECHECK). */
   pendingRecheckAt?: string | null;
   /** «La reviso yo»: pago ya reportado al dueño (hora del aviso y de la captura que lo originó). */
-  paymentReview?: { at: string; receiptAt?: string | null } | null;
+  paymentReview?: { at: string; receiptAt?: string | null; /** Registrado con el modo ausente: espera el aviso de ValidPay. */ away?: boolean } | null;
   /** «La reviso yo»: el dueño aprobó y falta confirmar al cliente si la entrega no le escribe. */
   ownerReviewConfirmPending?: boolean;
   /** La auto-validación (al llegar la imagen) ya gestionó el pago; el turno del modelo no debe re-hacerlo. */
@@ -594,6 +609,13 @@ const conversationSummarySelect = {
   },
 } satisfies Prisma.ConversationSelect;
 
+/** Precio personal vigente del chat, para el panel. null = no tiene. Puro. */
+export function specialPriceOf(state: ConversationState | null | undefined): { productId: string | null; priceText: string; source: string; at: string | null } | null {
+  const o = state?.activeOffer;
+  if (!o?.priceText || !/\d/.test(o.priceText)) return null;
+  return { productId: o.productId ?? null, priceText: o.priceText, source: o.source ?? "reminder", at: o.at ?? null };
+}
+
 type ConversationSummaryRow = Prisma.ConversationGetPayload<{ select: typeof conversationSummarySelect }>;
 
 function serializeConversationSummary(c: ConversationSummaryRow, adMap: Map<string, string>) {
@@ -609,6 +631,8 @@ function serializeConversationSummary(c: ConversationSummaryRow, adMap: Map<stri
     // Etapa del embudo (state.status). Distinto de `status` (OPEN/HUMAN/CLOSED).
     funnelStatus: ((c.state as ConversationState) ?? {}).status ?? null,
     humanReason: humanReasonOf(c.state as ConversationState, c.botPaused),
+    // Precio personal de este cliente (oferta de recordatorio o precio acordado por un asesor).
+    specialPrice: specialPriceOf(c.state as ConversationState),
     lastMessageAt: c.lastMessageAt,
     openedAt: c.openedAt,
     customer: serializeCustomerWithTags(c.customer, adMap),

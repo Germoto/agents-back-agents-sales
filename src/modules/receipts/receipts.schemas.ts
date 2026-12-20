@@ -42,3 +42,12 @@ export const associateReceiptSchema = z.object({
   // Teléfono que hizo el pago (puede no existir en Conversaciones)
   payerPhone: z.string().trim().max(30).nullable().optional(),
 });
+
+export const resendDeliverySchema = z.object({
+  // Chat al que se reenvía la entrega.
+  conversationId: z.string().uuid(),
+  // Producto cuya entrega configurada se reenvía.
+  productId: z.string().uuid(),
+  // true = solo contar lo que saldría (vista previa del modal), sin enviar.
+  preview: z.boolean().optional(),
+});

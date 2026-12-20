@@ -19,6 +19,7 @@ import {
   reactConversationController,
   typingConversationController,
   resetConversationController,
+  specialPriceController,
   deleteConversationController,
   deleteConversationsBulkController,
   startConversationController,
@@ -61,6 +62,7 @@ router.post("/conversations/:id/react", requireAuth, reactConversationController
 router.post("/conversations/:id/typing", requireAuth, typingConversationController);
 router.post("/conversations/:id/reminder", requireAuth, scheduleReminderController);
 router.post("/conversations/:id/reset", requireAuth, resetConversationController);
+router.put("/conversations/:id/special-price", requireAuth, specialPriceController);
 // Resumen de una conversación por id (para abrir un chat fuera de los últimos 50).
 // Va después de las subrutas /:id/* para no capturarlas.
 router.get("/conversations/:id", requireAuth, getConversationController);
