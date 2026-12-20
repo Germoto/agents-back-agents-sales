@@ -406,6 +406,9 @@ model AgentConfig {
   // etiquetas con su regla "cuándo", solo avanzar, máximo por turno y aviso al
   // dueño. null = APAGADA (default): el agente no toca el CRM por su cuenta.
   crmToolConfig        Json?
+  // Rebajas en el chat (fijar_precio_acordado): el agente puede dejar guardado el
+  // precio menor que acuerda con el cliente, con piso. null = APAGADO (default).
+  priceDealConfig      Json?
   // Herramienta de grupos del agente (agregar_a_grupo): lista blanca de grupos
   // guardados con su regla "cuándo". null = APAGADA (default).
   groupToolConfig      Json?

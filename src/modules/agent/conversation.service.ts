@@ -40,9 +40,12 @@ export interface ConversationState {
   // Precio personal de ESTE cliente (el agente lo ofrece/cobra/valida). Lo escribe el
   // scheduler.worker al enviar un recordatorio con offerPrice (source «reminder») o una
   // persona del negocio: leído de su mensaje en el chat («asesor»), puesto en la pestaña
-  // Contacto («manual») o por el Copiloto («copiloto»); ver advisor-offer.ts. Se limpia
+  // Contacto («manual») o por el Copiloto («copiloto»); ver advisor-offer.ts. O el propio
+  // agente al acordar una rebaja en el chat («agente»; ver agreed-price.ts). Se limpia
   // al aprobar el pago.
   activeOffer?: { productId?: string | null; priceText: string; at?: string; source?: string } | null;
+  /** Última rebaja bajo el mínimo ya avisada al dueño («productId:monto»), para no repetir el aviso. */
+  agreedPriceAlert?: string | null;
   lastPaymentPromptAt?: string | null;
   pendingAction?: string | null;
   /** Último aviso al dueño «cliente escribió en un chat en atención humana» (freno anti-spam). */

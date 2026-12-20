@@ -20,6 +20,7 @@ import { activePostpone, formatPostponeDate } from "../scheduler/smart-followup"
 import { awayModeActive, awayPaymentWaiting, mpChatOn, mpLinkOnRequest, ownerReviewsPayments } from "./payment-methods";
 import { deliveryDriveRefs, driveSearchEnabled } from "../../lib/google-drive";
 import { symbolFor } from "../../lib/currency";
+import { priceDealOf } from "./agreed-price";
 
 type BotConfig = Awaited<ReturnType<typeof getBotConfig>>;
 type BotProduct = BotConfig["products"][number];
@@ -610,6 +611,7 @@ const PERSON_OFFER = new Set(["asesor", "manual", "copiloto"]);
 
 /** Encabezado del precio personal según quién lo puso. Puro. */
 export function personalOfferIntro(source: string | null | undefined): string {
+  if (source === "agente") return "PRECIO ACORDADO CON ESTE CLIENTE (se lo dejaste tú en este chat; es PERSONAL, no aplica a otros)";
   return PERSON_OFFER.has(source ?? "")
     ? "PRECIO ESPECIAL ACORDADO CON ESTE CLIENTE (se lo dejó una persona del equipo en este chat; es PERSONAL, no aplica a otros)"
     : "OFERTA ACTIVA PARA ESTE CLIENTE (se le ofreció por recordatorio — es PERSONAL, no aplica a otros)";
@@ -617,6 +619,7 @@ export function personalOfferIntro(source: string | null | undefined): string {
 
 /** Regla extra cuando el precio lo acordó una persona: es el vigente y no se discute. Puro. */
 export function personalOfferRule(source: string | null | undefined): string {
+  if (source === "agente") return " Ya se lo dijiste al cliente y quedó guardado: mantenlo, no vuelvas al precio de lista ni lo llames error.";
   return PERSON_OFFER.has(source ?? "")
     ? " Ese acuerdo es válido y ya se lo dijeron al cliente: NO lo corrijas, no digas que fue un error ni vuelvas al precio de lista, aunque tus reglas digan que no hay rebajas."
     : "";
@@ -840,6 +843,12 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
     ...(groupToolAvailable(config) && config.agent.groupTool
       ? [
           `- GRUPOS DE WHATSAPP (herramienta agregar_a_grupo): puedes agregar al cliente a un grupo del negocio SOLO cuando se cumpla la condición indicada; como máximo una vez por turno. GRUPOS PERMITIDOS (cuándo): ${config.agent.groupTool.groups.map((g) => `«${g.name}» → ${g.when}`).join("; ")}.`,
+        ]
+      : []),
+    // Rebajas en el chat: SOLO si el dueño las activó. Cuánto y cuándo rebajar lo dicen sus instrucciones.
+    ...(priceDealOf(config)
+      ? [
+          "- PRECIO ACORDADO (herramienta fijar_precio_acordado): si tus instrucciones te permiten dejarle a este cliente un precio MENOR al vigente (una rebaja, o aceptar lo que dice que tiene) y decides hacerlo, llama a fijar_precio_acordado en ESE MISMO turno, antes de escribirle el precio: sin eso su pago no valida. Si la herramienta responde que hay un mínimo, no le ofrezcas menos que ese mínimo. Esta herramienta no te autoriza a rebajar: solo guarda lo que tus instrucciones ya permiten.",
         ]
       : []),
     // Herramienta de stickers: SOLO si el dueño la activó con lista blanca. El cuándo lo escribe el dueño.

@@ -8,6 +8,7 @@
 
 import { awayPaymentWaiting } from "./payment-methods";
 import { PERSON_OFFER_SOURCES, noteAdvisorMessage } from "./advisor-offer";
+import { AGENT_OFFER_SOURCE, agreedPriceGuard } from "./agreed-price";
 import { Prisma, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { env } from "../../config/env";
@@ -371,7 +372,7 @@ async function warnMissingTranscriptionKey(companyId: string): Promise<void> {
  */
 export function recheckExpected(state: Pick<ConversationState, "activeOffer">, stored: number | null | undefined, hasOrderDue: boolean): number | undefined {
   const offer = state.activeOffer;
-  if (!hasOrderDue && offer?.priceText && PERSON_OFFER_SOURCES.has(offer.source ?? "")) return undefined;
+  if (!hasOrderDue && offer?.priceText && (PERSON_OFFER_SOURCES.has(offer.source ?? "") || offer.source === AGENT_OFFER_SOURCE)) return undefined;
   return stored ?? undefined;
 }
 
@@ -1065,6 +1066,9 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
     if (finalText || ctx.outbox.length) await sleep(gapMs);
     await flushOutbox(sender, customerPhone, ctx.outboxAfter, ctx, gapMs);
   }
+
+  // El agente le dijo un precio menor sin guardarlo: se guarda aquí (o se avisa si baja del mínimo).
+  await agreedPriceGuard(ctx, finalText);
 
   // Notas internas de las guardias del sistema: quedan en el chat para el dueño, el cliente no las ve.
   for (const note of ctx.systemNotes ?? []) {

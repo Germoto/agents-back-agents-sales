@@ -20,6 +20,7 @@ import { extOf, isDocumentExt } from "../../lib/document-types";
 import { Prisma, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import type { ToolDefinition } from "../../lib/openai";
+import { AGREED_PRICE_TOOL, agreedPriceFromReceipt, priceDealOf, runAgreedPriceTool } from "./agreed-price";
 import type { getBotConfig } from "../bot/bot.service";
 import { symbolFor } from "../../lib/currency";
 import type { ConversationState } from "./conversation.service";
@@ -348,6 +349,7 @@ export function toolDefinitionsFor(config: BotConfig, chat?: ChatScope): ToolDef
   if (!crmToolAvailable(config)) hidden.add("actualizar_crm");
   if (!groupToolAvailable(config)) hidden.add("agregar_a_grupo");
   if (!stickerToolAvailable(config)) hidden.add("enviar_sticker");
+  if (!priceDealOf(config)) hidden.add(AGREED_PRICE_TOOL);
   if (!voiceToolAvailable(config)) hidden.add("enviar_nota_de_voz");
   if (!postponeAvailable(config)) hidden.add("posponer_seguimiento");
   // El dueño revisa cada pago: el agente no valida, solo reporta el pago (y al revés en automático).
@@ -2228,12 +2230,26 @@ export async function tryApprovePayment(opts: {
   }
 
   const cart = await summarizeCart(companyId, customerId);
-  const expected =
+  let expected =
     opts.expected ??
     (cart.total > 0
       ? cart.total
       : activeOfferFor(state, state.selectedProductId)?.num ??
         parseAmountNumber(findProductPrice(config, state.selectedProductId)));
+  // Comprobante por menos de lo esperado: si ese monto se lo ofreció el negocio a este
+  // cliente en el chat y respeta el mínimo, se valida con él (ver agreed-price.ts).
+  if (!cart.items.length) {
+    const agreed = await agreedPriceFromReceipt({
+      companyId,
+      customerId,
+      conversationId: opts.conversationId,
+      config,
+      state,
+      expected,
+      paid: parseAmountNumber(state.lastReceipt?.amountText),
+    });
+    if (agreed) expected = agreed;
+  }
 
   const candidates = await matchPayments(companyId, {
     payerName: payerName || undefined,
@@ -2308,6 +2324,9 @@ export async function tryApprovePayment(opts: {
         if (del.delivered.length) noteDelivery(state);
         markPurchased(state, productIds);
         if (del.offeredCrossSellId) state.offeredCrossSellProductId = del.offeredCrossSellId;
+        // El precio personal del producto que acaba de pagar ya cumplió su función (el de
+        // otro producto, p. ej. la oferta post-venta, se conserva).
+        if (state.activeOffer && (!state.activeOffer.productId || productIds.includes(state.activeOffer.productId))) state.activeOffer = null;
     applyLinkOffers(state, del);
         // Suscripciones de vencimiento (solo productos STREAMER con duración).
         await registerStreamingSubscriptions({
@@ -3441,6 +3460,23 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           grupo: { type: "string", description: "Nombre EXACTO de un grupo permitido" },
           motivo: { type: "string", description: "Qué dijo el cliente (cita breve)" },
         },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "fijar_precio_acordado",
+      description:
+        "Guarda el precio MENOR al vigente que le dejas a ESTE cliente por un producto (una rebaja que tus instrucciones permiten, o aceptar lo que dice que tiene). Llámala en el MISMO turno en que le dices ese precio y ANTES de escribírselo: sin esto su pago no valida porque el sistema espera el precio normal. El cobro, el link de pago y la validación del comprobante usarán ese monto. Si responde que hay un mínimo, NO le ofrezcas menos que ese mínimo. No la uses para informar el precio normal ni una oferta que el cliente ya tiene.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          productId: { type: "string", description: "id del producto del catálogo al que aplica el precio" },
+          precio: { type: "number", description: "precio final total que pagará el cliente, en número (ej. 7 o 12.5)" },
+        },
+        required: ["productId", "precio"],
       },
     },
   },
@@ -5551,6 +5587,8 @@ export async function executeTool(
       });
     }
 
+    case AGREED_PRICE_TOOL:
+      return runAgreedPriceTool(ctx, args as { productId?: unknown; precio?: unknown });
     case "enviar_sticker": {
       // Salvaguardas en servidor: lista blanca estricta y un sticker por turno.
       const tool = ctx.config.agent.stickerTool;

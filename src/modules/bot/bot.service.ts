@@ -8,6 +8,7 @@ import { isPlatformSalesCompanyId, getLivePlansPromptSection } from "../admin-co
 import { listCrmStructure } from "../crm/crm.service";
 import { getEntitlements } from "../billing/entitlements";
 import type { VOICE_MODELS } from "../voice/voice-limits";
+import { resolvePriceDeal } from "../agent/agreed-price";
 import { LEGACY_UNKNOWN_HANDOFF_RULE, type CrmToolConfig, type GroupToolConfig, type StickerToolConfig, voiceToolConfigSchema } from "../agent-config/agent-config.schemas";
 import { normalizeShippingConfig } from "../shipping/shipping-config";
 
@@ -385,6 +386,8 @@ export async function buildBotConfig(companyId: string, account?: string) {
       groupTool: await resolveAgentGroupTool(whatsappConfig.companyId, whatsappConfig.provider, agentConfig.groupToolConfig),
       // Herramienta de stickers del agente (null = apagada: cero consultas extra).
       stickerTool: await resolveAgentStickerTool(whatsappConfig.companyId, agentConfig.stickerToolConfig),
+      // Rebajas en el chat: el agente guarda el precio que acuerda (null = apagado).
+      priceDeal: resolvePriceDeal(agentConfig.priceDealConfig),
       // Notas de voz del agente (null = apagada, sin voz elegida o sin clave).
       voiceTool: resolveAgentVoiceTool(agentConfig.voiceToolConfig, !!agentConfig.voiceApiKey),
       promptPreview: `${agentConfig.basePrompt}\n\nEstilo comercial: ${agentConfig.salesStyle}\nTemperatura: ${Number(agentConfig.temperature)}\nReglas:\n${Array.isArray(agentConfig.rules) ? agentConfig.rules.map((rule, index) => `${index + 1}. ${String(rule)}`).join("\n") : ""}`,
