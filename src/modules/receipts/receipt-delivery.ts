@@ -291,8 +291,8 @@ export async function resendProductDelivery(
   const base = { product: product.name, offersCrossSell: Boolean(del.offeredCrossSellId), offersStore: Boolean(del.storeInvite) };
   if (opts.preview) return { ok: true, messages: all.length, sent: 0, failed: 0, reason: null, ...base };
 
-  const waSender = await loadWhatsappSender(companyId);
-  const sender = conversation.channel === "web" ? webSender(conversation.id) : waSender;
+  // Sale por la línea del chat: un chat siempre responde por su propio número.
+  const sender = conversation.channel === "web" ? webSender(conversation.id) : await senderForChat(companyId, conversation.id, await loadWhatsappSender(companyId));
   const to = (conversation.customer?.phone ?? "").replace(/\D/g, "");
   if (!sender || (conversation.channel !== "web" && !to)) return noResend("WhatsApp no configurado", product.name);
 

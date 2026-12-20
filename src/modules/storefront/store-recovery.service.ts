@@ -142,7 +142,9 @@ export async function scheduleWebCartRecovery(orderId: string): Promise<boolean>
   ]);
   if (recent > 0 || today >= cfg.dailyCap) return false;
 
-  const convo = await loadOrCreateConversation(order.companyId, `+${digits}`, null);
+  // Con varias líneas de WhatsApp, la tienda escribe por su línea (la misma de la confirmación del pedido).
+  const { storeLineId } = await import("./storefront.service");
+  const convo = await loadOrCreateConversation(order.companyId, `+${digits}`, null, await storeLineId(order.companyId));
   const agentCfg = await prisma.agentConfig.findUnique({ where: { companyId: order.companyId }, select: { followupConfig: true } });
   const quietHours = (agentCfg?.followupConfig as { quietHours?: unknown } | null)?.quietHours;
   const stepCount = cfg.second.enabled ? 2 : 1;
