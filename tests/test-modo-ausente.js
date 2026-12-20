@@ -84,9 +84,11 @@ const now = new Date("2026-12-12T15:00:00Z");
   def("conversation", { findMany: async (q) => { asked = q.where; return []; }, findUnique: async () => null });
   t("sin chats en espera: nada que revisar", await AW.settleAwayPayments("c1"), { checked: 0, approved: 0 });
   t("solo mira chats del negocio con pago de ausencia y agente activo", [asked.companyId, asked.botPaused, asked.state.path, asked.state.equals], ["c1", false, ["paymentReview", "away"], true]);
+  // Hora tomada antes de consultar: si se toma dentro, un salto de reloj la deja «en el futuro».
+  const hace1s = new Date(Date.now() - 1000).toISOString();
   def("conversation", { findMany: async () => [
-    { id: "v1", customerId: "u1", customer: { phone: "+51999" }, state: { paymentReview: { at: new Date().toISOString(), away: true } } },
-    { id: "v2", customerId: "u2", customer: { phone: "+51998" }, state: { status: "ENTREGADO", paymentReview: { at: new Date().toISOString(), away: true } } },
+    { id: "v1", customerId: "u1", customer: { phone: "+51999" }, state: { paymentReview: { at: hace1s, away: true } } },
+    { id: "v2", customerId: "u2", customer: { phone: "+51998" }, state: { status: "ENTREGADO", paymentReview: { at: hace1s, away: true } } },
     { id: "v3", customerId: "u3", customer: { phone: "+51997" }, state: { paymentReview: { at: "2026-01-01T00:00:00Z", away: true } } },
   ] });
   t("en espera: solo el reciente y sin pagar", (await AW.awayWaitingChats("c1")).map((c) => c.id), ["v1"]);
