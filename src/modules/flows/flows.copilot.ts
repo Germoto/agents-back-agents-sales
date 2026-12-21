@@ -238,6 +238,7 @@ export async function copilotFlowController(req: Request, res: Response) {
       baseUrl,
       temperature: 0.4,
       maxTokens: 4000,
+      track: { companyId, purpose: "flujo" },
       messages,
       tools: [PROPOSE_FLOW_TOOL],
       toolChoice: "auto",

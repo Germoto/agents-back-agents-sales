@@ -1739,7 +1739,7 @@ export async function processInboundSticker(
   const rk = convo.conversationId;
   receiptReadsInFlight.set(rk, (receiptReadsInFlight.get(rk) ?? 0) + 1);
   try {
-    const description = await describeSticker(ai, inbound.mediaUrl);
+    const description = await describeSticker(ai, inbound.mediaUrl, { companyId: config.business.id, conversationId: convo.conversationId, purpose: "sticker" });
     if (description) {
       await annotateMessageText(userMessageId, `[El cliente envió un sticker que muestra: ${description}]`);
     }
@@ -1764,7 +1764,7 @@ async function handleInboundImage(
 
   // 1) Visión (best-effort; requiere la API key del tenant).
   const ai = (config as { openai?: import("../../lib/ai-providers").AiSettings }).openai;
-  const receipt = ai?.apiKey ? await readReceiptImage(ai, imageUrl).catch(() => null) : null;
+  const receipt = ai?.apiKey ? await readReceiptImage(ai, imageUrl, { companyId, conversationId: convo.conversationId, purpose: "comprobante" }).catch(() => null) : null;
 
   // Datos de pago leídos (llaves de validación). Si hay datos, es comprobante seguro.
   const looksLikeReceipt = !!(receipt && (receipt.amountText || receipt.securityCode || receipt.operationNumber));

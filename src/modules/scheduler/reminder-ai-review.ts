@@ -180,6 +180,7 @@ export async function reviewReminderBeforeSend(
       baseUrl,
       temperature: 0,
       maxTokens: 150,
+      track: { companyId: row.companyId, conversationId: row.conversationId ?? null, purpose: "recordatorio" },
       messages: [
         {
           role: "system",

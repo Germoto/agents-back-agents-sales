@@ -58,6 +58,7 @@ export async function flowAiSuggestController(req: Request, res: Response) {
     model,
     baseUrl,
     temperature: 0.7,
+    track: { companyId, purpose: "flujo" },
     maxTokens: 300,
     messages: [
       {

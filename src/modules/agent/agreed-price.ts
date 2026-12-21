@@ -284,6 +284,7 @@ export async function agreedPriceGuard(ctx: AgreedPriceCtx, finalText: string | 
     if (!focusProduct || !mentionsLowerAmount(text, focusProduct.listPrice)) return;
     const reading = await readAdvisorPrice({
       ai: ctx.config.openai,
+      track: { companyId: ctx.companyId, conversationId: ctx.conversationId, purpose: "oferta_asesor" },
       text,
       // El texto final ya quedó registrado como el mensaje más reciente del chat.
       recent: await recentChat(ctx.conversationId, true),
@@ -365,6 +366,7 @@ export async function agreedPriceFromReceipt(opts: {
       const text = (c.r.message ?? "").trim();
       const reading = await readAdvisorPrice({
         ai: opts.config.openai,
+        track: { companyId: opts.companyId, conversationId: opts.conversationId, purpose: "oferta_asesor" },
         text,
         recent: chrono
           .slice(Math.max(0, c.i - CONTEXT_MESSAGES), c.i)

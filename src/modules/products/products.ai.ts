@@ -1,3 +1,4 @@
+import type { AiUsageTrack } from "../../lib/ai-usage";
 import { Request, Response } from "express";
 import { z } from "zod";
 import { prisma } from "../../lib/prisma";
@@ -169,6 +170,7 @@ async function callOpenAI(opts: {
   userPrompt: string;
   schema: object;
   schemaName: string;
+  track?: AiUsageTrack;
 }): Promise<unknown> {
   const useJsonSchema = opts.jsonSchema !== false;
   const response = await postChatCompletions(opts.baseUrl, opts.apiKey, {
@@ -197,7 +199,7 @@ async function callOpenAI(opts: {
             },
           }
         : {}),
-  });
+  }, opts.track);
 
   if (!response.ok) {
     let detail = "";
@@ -252,6 +254,7 @@ export async function aiSuggestProductFieldController(req: Request, res: Respons
     model: ai.model,
     baseUrl: ai.baseUrl,
     jsonSchema: ai.caps.jsonSchema,
+    track: { companyId, purpose: "producto" },
     systemPrompt,
     userPrompt,
     schema,

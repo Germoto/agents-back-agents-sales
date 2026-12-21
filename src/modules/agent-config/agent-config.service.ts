@@ -299,7 +299,7 @@ export async function testAgentVoice(
     select: { aiProvider: true, openaiModel: true, openaiApiKey: true, temperature: true },
   });
   const rewrittenRaw = row
-    ? await rewriteForSpeech({ ai: resolveAiSettings(row), text: literal, speechStyle: input.speechStyle, pronunciations: input.pronunciations, allowTags: keepTags })
+    ? await rewriteForSpeech({ ai: resolveAiSettings(row), text: literal, speechStyle: input.speechStyle, pronunciations: input.pronunciations, allowTags: keepTags, track: { companyId, purpose: "voz" } })
     : null;
   const candidate = rewrittenRaw ? clean(rewrittenRaw) : "";
   // La reescritura solo se usa si quedó válida (sin links y dentro del tope con holgura).

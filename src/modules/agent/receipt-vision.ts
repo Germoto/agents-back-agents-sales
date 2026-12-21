@@ -6,6 +6,7 @@
  * (suele aparecer como "código: 123"). No se infiere el nombre del pagador.
  */
 
+import type { AiUsageTrack } from "../../lib/ai-usage";
 import { chatBodyParams, parseJsonLoose, prepareImageUrl } from "../../lib/ai-providers";
 import { postChatCompletions } from "../../lib/openai";
 
@@ -68,6 +69,8 @@ const SCHEMA = {
 export async function readReceiptImage(
   ai: { apiKey: string; model: string; baseUrl?: string; caps?: { jsonSchema: boolean; inlineImages: boolean } },
   imageUrl: string,
+  /** Opcional: anota el consumo de la lectura. */
+  track?: AiUsageTrack,
 ): Promise<ReceiptData | null> {
   try {
     // Sin URL http(s) o data-URI no hay nada que leer: evita un 400 seguro del proveedor.
@@ -100,7 +103,7 @@ export async function readReceiptImage(
             ],
           },
         ],
-    });
+    }, track);
     if (!response.ok) {
       let detail = "";
       try {

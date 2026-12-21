@@ -14,6 +14,7 @@
  * cobrar un monto mal leído. Siempre queda una nota interna en el chat.
  */
 
+import type { AiUsageTrack } from "../../lib/ai-usage";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
@@ -122,6 +123,8 @@ export async function readAdvisorPrice(opts: {
   products: OfferProduct[];
   currencySymbol: string;
   focusProductId?: string | null;
+  /** Opcional: anota el consumo de la consulta. */
+  track?: AiUsageTrack;
 }): Promise<AdvisorPriceReading | null> {
   if (!opts.ai.apiKey || !opts.products.length) return null;
   const catalog = opts.products
@@ -138,6 +141,7 @@ export async function readAdvisorPrice(opts: {
         baseUrl: opts.ai.baseUrl,
         temperature: 0,
         maxTokens: 150,
+        track: opts.track,
         messages: [
           {
             role: "system",
@@ -317,6 +321,7 @@ export async function noteAdvisorMessage(companyId: string, conversationId: stri
       .map((r) => ({ who: r.role === "USER" ? ("cliente" as const) : ("negocio" as const), text: r.message ?? "" }));
     const reading = await readAdvisorPrice({
       ai: config.openai,
+      track: { companyId, conversationId: convo.id, purpose: "oferta_asesor" },
       text: message,
       recent,
       products,

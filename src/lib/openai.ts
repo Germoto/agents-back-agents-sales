@@ -8,6 +8,7 @@
 
 import { AppError } from "./app-error";
 import { chatBodyParams, claudeModelCaps, THINKING_MAX_TOKENS_FLOOR } from "./ai-providers";
+import { recordAiUsage, type AiUsageTrack, type RawAiUsage } from "./ai-usage";
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";
 
@@ -67,6 +68,35 @@ export async function postChatCompletions(
   baseUrl: string | undefined,
   apiKey: string,
   body: Record<string, unknown>,
+  /** Opcional: anota el consumo de esta llamada (no cambia la petición ni la respuesta). */
+  track?: AiUsageTrack,
+): Promise<Response> {
+  const response = await postChatCompletionsRaw(baseUrl, apiKey, body);
+  noteUsage(response, baseUrl, body, track);
+  return response;
+}
+
+/**
+ * Lee `usage` de una COPIA de la respuesta, en segundo plano: quien llamó recibe
+ * la respuesta intacta y sin esperar. En stream no hay cuerpo JSON: se omite.
+ */
+function noteUsage(response: Response, baseUrl: string | undefined, body: Record<string, unknown>, track?: AiUsageTrack): void {
+  if (!track || !response.ok || body.stream === true) return;
+  try {
+    void response
+      .clone()
+      .json()
+      .then((data) => recordAiUsage(track, { baseUrl, model: String(body.model ?? "") }, (data as { usage?: RawAiUsage })?.usage))
+      .catch(() => undefined);
+  } catch {
+    // Solo es una anotación: nunca afecta la llamada.
+  }
+}
+
+async function postChatCompletionsRaw(
+  baseUrl: string | undefined,
+  apiKey: string,
+  body: Record<string, unknown>,
 ): Promise<Response> {
   const base = (baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
   const post = (b: Record<string, unknown>) =>
@@ -100,6 +130,8 @@ export async function chatCompletion(opts: {
   maxTokens?: number;
   /** Base URL del proveedor (default OpenAI). Anthropic/Gemini exponen este mismo formato. */
   baseUrl?: string;
+  /** Opcional: anota el consumo de esta llamada para la consola (ver lib/ai-usage). */
+  track?: AiUsageTrack;
 }): Promise<ChatCompletionResult> {
   const caps = claudeModelCaps(opts.baseUrl, opts.model);
   const messages = [...opts.messages];
@@ -122,7 +154,7 @@ export async function chatCompletion(opts: {
     }),
     messages,
     ...(opts.tools && opts.tools.length ? { tools: opts.tools, tool_choice: toolChoice } : {}),
-  });
+  }, opts.track);
 
   if (!response.ok) {
     let detail = "";

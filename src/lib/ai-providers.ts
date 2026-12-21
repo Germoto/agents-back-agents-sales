@@ -201,3 +201,26 @@ export function parseJsonLoose(raw: string): unknown | null {
     return null;
   }
 }
+
+/**
+ * Precios para ESTIMAR el costo en la consola (USD por millón de tokens). Solo
+ * modelos con precio verificado en la documentación del proveedor; el resto se
+ * muestra en tokens, sin costo. `over100k`: multiplicador cuando la entrada de
+ * UNA llamada pasa de 100 mil tokens.
+ */
+const AI_PRICES: Record<string, { input: number; output: number; over100k: number; cacheRead: number; cacheWrite: number }> = {
+  "claude-haiku-5-5": { input: 0.1, output: 0.5, over100k: 5, cacheRead: 0.1, cacheWrite: 1.25 },
+};
+
+/** Costo estimado en USD, o null si el modelo no tiene precio verificado. */
+export function estimateAiCostUsd(
+  model: string,
+  t: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number },
+  over100k: boolean,
+): number | null {
+  const price = AI_PRICES[(model ?? "").trim().toLowerCase()];
+  if (!price) return null;
+  const mult = over100k ? price.over100k : 1;
+  const input = t.inputTokens + t.cacheReadTokens * price.cacheRead + t.cacheWriteTokens * price.cacheWrite;
+  return ((input * price.input + t.outputTokens * price.output) * mult) / 1_000_000;
+}

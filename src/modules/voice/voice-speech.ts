@@ -7,6 +7,7 @@
  * que usa «Probar voz» para sonar igual que un chat real.
  */
 
+import type { AiUsageTrack } from "../../lib/ai-usage";
 import { chatCompletion } from "../../lib/openai";
 
 /** Regla general de formato hablado. Los ejemplos son guía, no lista cerrada. */
@@ -58,6 +59,7 @@ export async function rewriteForSpeech(input: {
   speechStyle?: string;
   pronunciations?: string;
   allowTags: boolean;
+  track?: AiUsageTrack;
 }): Promise<string | null> {
   const { apiKey, model, baseUrl } = input.ai;
   if (!apiKey) return null;
@@ -70,6 +72,7 @@ export async function rewriteForSpeech(input: {
       baseUrl: baseUrl ?? undefined,
       temperature: 0.3,
       maxTokens: 500,
+      track: input.track,
       messages: [
         {
           role: "system",

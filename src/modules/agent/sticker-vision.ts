@@ -9,6 +9,7 @@
  * inline como data-URI.
  */
 
+import type { AiUsageTrack } from "../../lib/ai-usage";
 import sharp from "sharp";
 import { chatBodyParams } from "../../lib/ai-providers";
 import { postChatCompletions } from "../../lib/openai";
@@ -42,6 +43,8 @@ async function stickerToPngDataUri(url: string): Promise<string | null> {
 export async function describeSticker(
   ai: { apiKey: string; model: string; baseUrl?: string },
   stickerUrl: string,
+  /** Opcional: anota el consumo de la descripción. */
+  track?: AiUsageTrack,
 ): Promise<string | null> {
   try {
     if (!/^(https?:\/\/|data:)/i.test(stickerUrl)) return null;
@@ -60,7 +63,7 @@ export async function describeSticker(
           ],
         },
       ],
-    });
+    }, track);
     if (!response.ok) {
       let detail = "";
       try {

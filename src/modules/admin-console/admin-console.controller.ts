@@ -1,4 +1,5 @@
 import type { Request, Response } from "express";
+import { getAiUsage } from "./ai-usage.service";
 import {
   createClient,
   deleteClient,
@@ -136,6 +137,12 @@ export async function impersonateSalesAgentController(req: Request, res: Respons
 // ---------------------------------------------------------------------------
 // Cobros de la plataforma con Mercado Pago (tenants pagan plan/créditos solos)
 // ---------------------------------------------------------------------------
+
+export async function getAiUsageController(req: Request, res: Response) {
+  const q = req.query as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+  res.json(await getAiUsage({ from: str(q.from), to: str(q.to), companyId: str(q.companyId) }));
+}
 
 export async function getPlatformMpController(_req: Request, res: Response) {
   return res.json(await getPlatformMpBillingAdmin());

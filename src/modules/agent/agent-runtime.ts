@@ -639,6 +639,7 @@ export async function reasoningCut(ctx: TurnContext, text: string, customerText:
         baseUrl: ctx.config.openai.baseUrl,
         temperature: 0,
         maxTokens: 100,
+        track: { companyId: ctx.companyId, conversationId: ctx.conversationId, purpose: "revision" },
         messages: [
           {
             role: "system",
@@ -809,6 +810,7 @@ async function customerPromiseBackup(ctx: TurnContext, history: ChatMessage[], f
     baseUrl: ctx.config.openai.baseUrl,
     temperature: 0,
     maxTokens: 200,
+    track: { companyId: ctx.companyId, conversationId: ctx.conversationId, purpose: "revision" },
     messages: [
       {
         role: "system",
@@ -1178,6 +1180,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
       model: ctx.config.openai.model,
       baseUrl: ctx.config.openai.baseUrl,
       temperature: ctx.config.openai.temperature,
+      track: { companyId: ctx.companyId, conversationId: ctx.conversationId, purpose: "agente" },
       messages,
       // El producto en foco puede cambiar dentro del turno: el alcance se recalcula en cada vuelta.
       tools: toolDefinitionsFor(ctx.config, chatScopeOf(ctx)),
@@ -1449,6 +1452,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
     model: ctx.config.openai.model,
     baseUrl: ctx.config.openai.baseUrl,
     temperature: ctx.config.openai.temperature,
+    track: { companyId: ctx.companyId, conversationId: ctx.conversationId, purpose: "cierre" },
     messages: [
       ...messages,
       { role: "user", content: "Cierra el turno con un mensaje breve y claro para el cliente." },

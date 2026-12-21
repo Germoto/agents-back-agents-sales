@@ -52,6 +52,7 @@ export async function voiceRuleApplies(ctx: TurnContext, history: ChatMessage[])
       baseUrl,
       temperature: 0,
       maxTokens: 60,
+      track: { companyId: ctx.companyId, conversationId: ctx.conversationId, purpose: "revision" },
       messages: [
         {
           role: "system",

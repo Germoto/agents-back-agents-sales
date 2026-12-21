@@ -2281,7 +2281,7 @@ export async function submitStoreReceipt(
     const config = (await buildBotConfig(companyId)) as { openai?: AiSettings };
     const ai = config.openai;
     if (ai?.apiKey) {
-      const r = await readReceiptImage(ai, input.mediaUrl);
+      const r = await readReceiptImage(ai, input.mediaUrl, { companyId, purpose: "comprobante" });
       if (r) meta = { amountText: r.amountText, operationNumber: r.operationNumber, securityCode: r.securityCode, isReceipt: r.isReceipt, description: r.description };
     }
   } catch (err) {

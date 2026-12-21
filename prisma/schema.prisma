@@ -214,6 +214,7 @@ model Company {
   storeEvents          StoreEvent[]
   coupons              Coupon[]
   storeLinks           StoreLink[]
+  aiUsage              AiUsage[]
   storeLinkTemplates   StoreLinkTemplate[]
   storeEmails          StoreEmail[]
   storeEmailCampaigns  StoreEmailCampaign[]
@@ -3070,4 +3071,25 @@ model LibraryEntitlement {
 
   @@unique([companyId, libraryProductId])
   @@index([libraryProductId])
+}
+
+/// Consumo de IA: una fila por llamada al proveedor (tokens que cobra). Solo lectura
+/// para la consola; se borra pasados 90 días.
+model AiUsage {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId        String   @db.Uuid
+  conversationId   String?  @db.Uuid
+  /// agente | cierre | revision | comprobante | sticker | recordatorio | flujo | producto | oferta_asesor | voz
+  purpose          String
+  provider         String
+  model            String
+  inputTokens      Int      @default(0)
+  outputTokens     Int      @default(0)
+  cacheReadTokens  Int      @default(0)
+  cacheWriteTokens Int      @default(0)
+  createdAt        DateTime @default(now())
+  company          Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, createdAt])
+  @@index([createdAt])
 }

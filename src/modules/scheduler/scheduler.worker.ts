@@ -4,6 +4,7 @@
  * (sin Redis), arrancado desde server.ts.
  */
 
+import { purgeOldAiUsage } from "../../lib/ai-usage";
 import cron from "node-cron";
 import { Prisma, ScheduledMessageStatus, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
@@ -225,6 +226,12 @@ export function startScheduler(): void {
   cron.schedule("* * * * *", () => {
     void processDue().catch((err) =>
       console.error("[scheduler] tick error:", err instanceof Error ? err.message : err),
+    );
+  });
+  // Consumo de IA: una vez al día se borra lo anterior a 90 días.
+  cron.schedule("17 4 * * *", () => {
+    void purgeOldAiUsage().catch((err) =>
+      console.error("[scheduler] limpieza del consumo de IA:", err instanceof Error ? err.message : err),
     );
   });
   console.log("[scheduler] worker de recordatorios iniciado (cada 60s)");

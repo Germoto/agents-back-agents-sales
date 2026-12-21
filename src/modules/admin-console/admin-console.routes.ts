@@ -24,6 +24,7 @@ import {
   updateSalesAgentController,
   impersonateSalesAgentController,
   getPlatformMpController,
+  getAiUsageController,
   updatePlatformMpController,
 } from "./admin-console.controller";
 import {
@@ -123,6 +124,7 @@ router.put(
 );
 
 // Config global de plataforma: animación 3D del landing público.
+router.get("/ai-usage", requireAuth, requireRole("SUPERADMIN"), asyncHandler(getAiUsageController));
 router.get("/config/notifications", requireAuth, requireRole("SUPERADMIN"), asyncHandler(getNotifyConfigController));
 // Registro en un solo paso: activación automática al verificar el correo + IA de prueba con tope.
 router.get("/config/registration", requireAuth, requireRole("SUPERADMIN"), asyncHandler(getRegistrationSettingsController));
