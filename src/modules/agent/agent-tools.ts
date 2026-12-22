@@ -22,6 +22,7 @@ import { prisma } from "../../lib/prisma";
 import type { ToolDefinition } from "../../lib/openai";
 import { AGREED_PRICE_TOOL, agreedPriceFromReceipt, priceDealOf, runAgreedPriceTool } from "./agreed-price";
 import { isUnderpaid, paidAmountToSearch } from "./payment-amount";
+import { OPTIONAL_ACTION_WAIT_MS, actionVarPrefix, renderOptionalFollowups, savedDeliveryVars, stripActionParts, withDeadline } from "./delivery-optional";
 import type { getBotConfig } from "../bot/bot.service";
 import { symbolFor } from "../../lib/currency";
 import type { ConversationState } from "./conversation.service";
@@ -1626,6 +1627,8 @@ function renderCredentialDelivery(template: string, cred: CredentialLike, extraV
 export interface AutoSaleInfo {
   /** Solo entregas por acción HTTP que fallaron: motivo (el dueño debe entregar a mano). */
   error?: string;
+  /** Con `error`: la acción era solo un extra y el cliente SÍ recibió su entrega, sin esa parte. */
+  delivered?: boolean;
   name: string;
   plan: string | null;
   account: string | null; // identificador de la cuenta entregada (email/usuario)
@@ -1790,7 +1793,10 @@ export async function assignAndBuildDelivery(
       continue;
     }
 
-    if (mode === "HTTP_ACTION" && opts.resend) {
+    // La acción es solo un extra (apagado por defecto): si falla, el mensaje sale igual.
+    const actionOptional = mode === "HTTP_ACTION" && (dd as { httpActionOptional?: boolean }).httpActionOptional === true;
+
+    if (mode === "HTTP_ACTION" && opts.resend && !actionOptional) {
       // Reenvío: la acción externa no se vuelve a ejecutar (crearía otra cuenta/pedido).
       manualNeeded.push(p.name);
       continue;
@@ -1800,7 +1806,11 @@ export async function assignAndBuildDelivery(
       const actionId = (dd as { httpActionId?: string | null }).httpActionId ?? null;
       let vars: FlatVars | null = null;
       let failure = "";
-      if (!actionId) {
+      if (opts.resend) {
+        // Reenvío (solo con la acción como extra): nunca se ejecuta la acción; se usa la
+        // respuesta guardada de ESA venta de ESE cliente, o el mensaje va sin esa parte.
+        vars = await savedDeliveryVars({ companyId: opts.companyId, customerId: opts.customerId, productId: p.id }).catch(() => null);
+      } else if (!actionId) {
         failure = "sin acción HTTP configurada";
       } else if (opts.simulate) {
         vars = { "api.status": "200", "api.ok": "true", "api.body": "{simulado}" };
@@ -1820,7 +1830,7 @@ export async function assignAndBuildDelivery(
             ...(await contextVars({ companyId: opts.companyId, conversationId: opts.conversationId ?? null, customerId: opts.customerId, timezone: config.business.timezone ?? null })),
             ...Object.fromEntries(Object.entries(flowVars).filter(([k, v]) => !k.startsWith("_") && typeof v === "string")),
           };
-          const { result } = await executeAction({
+          const running = executeAction({
             companyId: opts.companyId,
             actionId,
             vars: inVars,
@@ -1828,11 +1838,54 @@ export async function assignAndBuildDelivery(
             refs: { customerId: opts.customerId, conversationId: opts.conversationId ?? null, receiptId: opts.receiptId ?? null, productId: p.id },
             idempotencyKey: opts.receiptId ? `delivery:${opts.receiptId}:${p.id}` : null,
           });
-          if (result.ok) vars = result.vars;
-          else failure = result.error ?? `HTTP ${result.httpStatus ?? "?"}`;
+          if (actionOptional) {
+            // Un extra no retiene la entrega: se espera poco y, si no llega, sale sin él.
+            const waited = await withDeadline(running, OPTIONAL_ACTION_WAIT_MS);
+            if (waited.timedOut) failure = `no respondió en ${OPTIONAL_ACTION_WAIT_MS / 1000} segundos`;
+            else if (waited.value.result.ok) vars = waited.value.result.vars;
+            else failure = waited.value.result.error ?? `HTTP ${waited.value.result.httpStatus ?? "?"}`;
+          } else {
+            const { result } = await running;
+            if (result.ok) vars = result.vars;
+            else failure = result.error ?? `HTTP ${result.httpStatus ?? "?"}`;
+          }
         } catch (err) {
           failure = err instanceof Error ? err.message : "error";
         }
+      }
+      if (actionOptional) {
+        // El mensaje sale con lo que haya: variables resueltas si la acción respondió y,
+        // si no, sin los párrafos que dependían de ella (nunca una variable a la vista).
+        const prefix = await actionVarPrefix(opts.companyId, actionId);
+        const template = dd.instructions ?? "";
+        const pre = vars ? { text: template, removed: false } : stripActionParts(template, prefix);
+        const main = stripActionParts(renderCredentialDelivery(pre.text, {}, vars ?? {}).trim(), prefix);
+        const extras = renderOptionalFollowups(dd.followupMessages, vars ?? {}, prefix);
+        const incomplete = pre.removed || main.removed || extras.removed;
+        if (main.text.trim()) {
+          if (!vars && !opts.resend) console.warn(`[agent] entrega HTTP_ACTION sin el extra para "${p.name}": ${failure}`);
+          outbox.push({ kind: "text", text: main.text });
+          pushFollowupList(outbox, extras.items);
+          const crossId = pushCrossSell(outbox, p, dd, find, skipCrossSell);
+          if (crossId) offeredCrossSellId = crossId;
+          delivered.push(p.name);
+          deliveredIds.push(p.id);
+          if (!opts.simulate && !opts.resend) {
+            autoSales.push(
+              !vars || incomplete
+                ? { name: p.name, plan: null, account: null, remaining: -1, delivered: true, error: failure || "la respuesta no trajo un dato que usa el mensaje" }
+                : { name: p.name, plan: null, account: null, remaining: -1 },
+            );
+          }
+          continue;
+        }
+        // Todo el mensaje dependía de la acción: no hay nada que entregar sin ella.
+        if (opts.resend) {
+          manualNeeded.push(p.name);
+          continue;
+        }
+        vars = null;
+        failure = failure || "el mensaje de entrega depende por completo de la acción";
       }
       if (!vars) {
         // Igual que el pool sin stock: el cliente recibe "te lo envía un asesor" y el dueño el aviso con el motivo.
@@ -1959,6 +2012,9 @@ export async function assignAndBuildDelivery(
 
 /** Formatea el aviso al dueño de una venta automática (entrega por inventario). */
 export function autoSaleNotice(s: AutoSaleInfo, customerPhone: string): string {
+  if (s.error && s.delivered) {
+    return `⚠️ Venta de *${s.name}* a ${customerPhone}: el cliente recibió su entrega, pero la acción falló (${s.error}). No recibió esa parte: envíasela a mano si hace falta.`;
+  }
   if (s.error) {
     return `⚠️ Venta de *${s.name}* a ${customerPhone}: la API de entrega falló (${s.error}). Le dijimos al cliente que un asesor le envía el acceso: entrégalo a mano desde el chat.`;
   }

@@ -23,6 +23,7 @@ import { normalizeFollowups } from "../../lib/product";
 import { applySpintax } from "./reminder-templates";
 import { digitalDeliveryEmail, type DeliveryEmailSection } from "./delivery.emails";
 import { notifyOwner } from "./conversation.service";
+import { actionVarPrefix, renderOptionalFollowups, stripActionParts } from "./delivery-optional";
 import { isStickerType } from "../stickers/sticker-url";
 
 const MAX_ATTACHMENTS_BYTES = 15 * 1024 * 1024;
@@ -125,6 +126,12 @@ export async function findEmailDeliverableReceipt(companyId: string, customerId:
     if (vars && Object.keys(vars).length) {
       httpVarsByProduct[p.id] = vars;
       eligible.push(p);
+    } else if (p.digitalDelivery!.httpActionOptional) {
+      // La acción era solo un extra: el correo sale sin los párrafos que dependían de ella
+      // (si el cuerpo entero dependía de la acción no hay nada que enviar).
+      const prefix = await actionVarPrefix(companyId, p.digitalDelivery!.httpActionId);
+      const body = (p.digitalDelivery!.emailBody?.trim() || p.digitalDelivery!.instructions || "").trim();
+      if (stripActionParts(body, prefix).text.trim()) eligible.push(p);
     }
   }
   const skipped = products.filter((p) => !eligible.includes(p)).map((p) => p.name);
@@ -218,7 +225,12 @@ export async function sendDigitalDeliveryEmail(input: SendDigitalDeliveryEmailIn
     };
     // Mensajes adicionales: mismo orden que en WhatsApp (texto → párrafo; media → adjunto/link).
     const extras: string[] = [];
-    for (const f of normalizeFollowups(dd)) {
+    // Acción como extra: mismas reglas que en WhatsApp (variables resueltas o párrafo fuera).
+    const optionalPrefix = dd.assignmentMode === "HTTP_ACTION" && dd.httpActionOptional ? await actionVarPrefix(input.companyId, dd.httpActionId) : null;
+    const followups = optionalPrefix
+      ? renderOptionalFollowups(normalizeFollowups(dd), httpVarsByProduct[p.id] ?? {}, optionalPrefix).items
+      : normalizeFollowups(dd);
+    for (const f of followups) {
       followupCount += 1;
       if (f.message?.trim()) extras.push(f.message.trim());
       const url = f.mediaUrl?.trim();
@@ -240,7 +252,11 @@ export async function sendDigitalDeliveryEmail(input: SendDigitalDeliveryEmailIn
     }
     sections.push({
       productName: p.name,
-      bodyText: applySpintax(renderSingleBrace((dd.emailBody?.trim() || dd.instructions).trim(), httpVarsByProduct[p.id] ?? {})),
+      bodyText: applySpintax(
+        optionalPrefix
+          ? stripActionParts(renderSingleBrace((dd.emailBody?.trim() || dd.instructions).trim(), httpVarsByProduct[p.id] ?? {}), optionalPrefix).text
+          : renderSingleBrace((dd.emailBody?.trim() || dd.instructions).trim(), httpVarsByProduct[p.id] ?? {}),
+      ),
       extras: extras.map(applySpintax),
       links,
     });

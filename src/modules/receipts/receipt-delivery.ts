@@ -273,7 +273,9 @@ export async function resendProductDelivery(
   if (product.productType !== "digital" || !product.digitalDelivery) return noResend("el producto no tiene entrega digital configurada", product.name);
   const mode = (product.digitalDelivery as { assignmentMode?: string }).assignmentMode ?? "STATIC";
   if (mode === "MANUAL") return noResend("este producto se entrega a mano: no hay una entrega configurada que reenviar", product.name);
-  if (mode === "HTTP_ACTION") return noResend("este producto se entrega con una acción externa, que no se vuelve a ejecutar", product.name);
+  // Con la acción como extra sí se reenvía: el mensaje sale sin ejecutar la acción.
+  const actionOptional = (product.digitalDelivery as { httpActionOptional?: boolean }).httpActionOptional === true;
+  if (mode === "HTTP_ACTION" && !actionOptional) return noResend("este producto se entrega con una acción externa, que no se vuelve a ejecutar", product.name);
 
   const del = await assignAndBuildDelivery(config, [product.id], {
     companyId,
@@ -283,7 +285,11 @@ export async function resendProductDelivery(
   });
   if (!del.delivered.length || !del.outbox.length) {
     return noResend(
-      mode === "POOL_AUTO" ? "este cliente no tiene una cuenta asignada de este producto" : "el producto no tiene mensaje de entrega",
+      mode === "POOL_AUTO"
+        ? "este cliente no tiene una cuenta asignada de este producto"
+        : mode === "HTTP_ACTION"
+          ? "el mensaje de entrega depende por completo de la acción externa, que no se vuelve a ejecutar"
+          : "el producto no tiene mensaje de entrega",
       product.name,
     );
   }

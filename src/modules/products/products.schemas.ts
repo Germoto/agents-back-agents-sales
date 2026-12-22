@@ -124,6 +124,8 @@ export const productBodySchema = z.object({
     assignmentMode: z.enum(["STATIC", "POOL_AUTO", "MANUAL", "HTTP_ACTION"]).optional().default("STATIC"),
     // HTTP_ACTION: acción HTTP (Integraciones → Acciones HTTP) que genera el acceso al confirmar el pago.
     httpActionId: z.string().uuid().nullable().optional(),
+    // HTTP_ACTION: la acción solo suma un extra; si falla, el mensaje de entrega sale igual.
+    httpActionOptional: z.boolean().optional().default(false),
     // Mensajes adicionales opcionales tras la entrega (cada uno media + texto) y cross-sell.
     followupMessages: followupListSchema,
     // Legacy single (compat; el front ya no los envía).

@@ -67,6 +67,7 @@ type ProductPayload = {
     instructions?: string;
     assignmentMode?: "STATIC" | "POOL_AUTO" | "MANUAL" | "HTTP_ACTION";
     httpActionId?: string | null;
+    httpActionOptional?: boolean;
     emailEnabled?: boolean;
     emailSubject?: string | null;
     emailBody?: string | null;
@@ -342,6 +343,7 @@ async function writeProductGraph(tx: Prisma.TransactionClient, productId: string
       instructions: payload.digitalDelivery.instructions ?? "",
       assignmentMode: payload.digitalDelivery.assignmentMode ?? "STATIC",
       httpActionId: payload.digitalDelivery.assignmentMode === "HTTP_ACTION" ? (payload.digitalDelivery.httpActionId ?? null) : null,
+      httpActionOptional: payload.digitalDelivery.assignmentMode === "HTTP_ACTION" && payload.digitalDelivery.httpActionOptional === true,
       followupMessages: cleanFollowupList(payload.digitalDelivery.followupMessages),
       // Legacy single: el front ya no los envía → quedan en "".
       followupMessage: payload.digitalDelivery.followupMessage ?? "",

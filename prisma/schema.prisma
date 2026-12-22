@@ -827,6 +827,9 @@ model DigitalDelivery {
   // HTTP_ACTION: acción HTTP que genera el acceso (licencia, cuenta…) al confirmar el pago.
   httpActionId               String?                @db.Uuid
   httpAction                 HttpAction?            @relation(fields: [httpActionId], references: [id], onDelete: SetNull)
+  // HTTP_ACTION: la acción solo aporta un extra. Si falla (o tarda), el mensaje de entrega
+  // sale igual sin los párrafos que usan sus variables. false = comportamiento de siempre.
+  httpActionOptional         Boolean                @default(false)
   // Mensajes adicionales opcionales tras la entrega: array de {message,mediaUrl,mediaType}.
   followupMessages           Json                   @default("[]")
   // Legacy (single) — conservados por compat; el array de arriba es la fuente de verdad.
