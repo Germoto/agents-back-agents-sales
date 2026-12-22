@@ -287,9 +287,9 @@ export function mapBotProduct(
             // HTTP_ACTION: acción que se ejecuta al confirmar el pago y si es solo un extra.
             httpActionId: product.digitalDelivery?.httpActionId ?? null,
             httpActionOptional: Boolean(product.digitalDelivery?.httpActionOptional),
-            // Entrega por correo a pedido del cliente (solo STATIC).
+            // Entrega por correo a pedido del cliente (mensaje fijo o «Generar por API»).
             emailEnabled:
-              (product.digitalDelivery?.assignmentMode ?? "STATIC") === "STATIC" &&
+              ["STATIC", "HTTP_ACTION"].includes(product.digitalDelivery?.assignmentMode ?? "STATIC") &&
               Boolean(product.digitalDelivery?.emailEnabled),
             emailSubject: product.digitalDelivery?.emailSubject ?? null,
             emailBody: product.digitalDelivery?.emailBody ?? null,

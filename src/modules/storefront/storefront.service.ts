@@ -31,6 +31,7 @@ import { socketService, SOCKET_EVENTS } from "../../lib/socket";
 import { normalizePhone, loadOrCreateConversation, notifyOwner, recordMessage, sendHumanReply, getConversationRuntime, saveState, type ConversationState } from "../agent/conversation.service";
 import { checkManualSendGate } from "../agent/manual-send-gate";
 import { sendDigitalDeliveryEmail, EmailDeliveryError } from "../agent/email-delivery";
+import { runDeliveryActionsForReceipt, storeDeliveryModeOk } from "../agent/delivery-action";
 import { closeWebCart, scheduleWebCartRecovery } from "./store-recovery.service";
 import { consumeStoreLink, isMaskedEmail, linkPrice, linkState, maskEmail, realPhoneDigits, resolveCheckoutLink, type LinkDiscount } from "./store-links.service";
 import { handleExternalPaymentApproved } from "../agent/agent.service";
@@ -307,7 +308,7 @@ export async function tlsAsk(domain: string): Promise<boolean> {
  * con correo. Tienda física: físicos, activos, en catálogo y con precio simple (los de
  * precio por plan o con opciones que cambian el precio quedan fuera).
  */
-async function eligibleProducts(companyId: string, productIds: string[], kind: StoreKind = "DIGITAL") {
+export async function eligibleProducts(companyId: string, productIds: string[], kind: StoreKind = "DIGITAL") {
   if (kind === "PHYSICAL") {
     const physical = await prisma.product.findMany({
       where: { companyId, active: true, showInCatalog: true, productType: "PHYSICAL", ...(productIds.length ? { id: { in: productIds } } : {}) },
@@ -323,12 +324,13 @@ async function eligibleProducts(companyId: string, productIds: string[], kind: S
       showInCatalog: true,
       productType: "DIGITAL",
       ...(productIds.length ? { id: { in: productIds } } : {}),
-      digitalDelivery: { is: { assignmentMode: "STATIC", emailEnabled: true } },
+      digitalDelivery: { is: { emailEnabled: true } },
     },
     include: productRelations,
     orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
   });
-  return rows;
+  // Entrega que la tienda puede cumplir por correo: mensaje fijo o «Generar por API».
+  return rows.filter((p) => storeDeliveryModeOk(p.digitalDelivery));
 }
 
 /** Métodos de pago disponibles en la tienda (MP y/o Yape-Plin manual). */
@@ -1664,6 +1666,9 @@ export async function fulfillStoreOrder(
   try {
     // Sin correo (compra solo con WhatsApp) no es un fallo: la entrega sale por el chat.
     if (order.email) {
+      // «Generar por API»: la acción corre antes del correo para que lleve lo que devuelve
+      // (la entrega por WhatsApp de abajo reutiliza esa respuesta, no llama otra vez).
+      await runDeliveryActionsForReceipt({ companyId, customerId: order.customerId, receiptId, productIds: orderProductIds(order) });
       await sendDigitalDeliveryEmail({ companyId, customerId: order.customerId, receiptId, email: order.email, trigger: "web" });
       emailOk = true;
     }
@@ -1681,6 +1686,8 @@ export async function fulfillStoreOrder(
       if (sender) {
         const convo = await loadOrCreateConversation(companyId, order.phone, null, storeLine);
         await handleExternalPaymentApproved({
+          // Con el comprobante, la acción de la entrega se reutiliza por su llave.
+          receiptId,
           companyId,
           conversationId: convo.conversationId,
           productIds: orderProductIds(order),
@@ -3101,7 +3108,7 @@ export async function storefrontStatus(companyId: string, enabled: boolean) {
           active: true,
           showInCatalog: true,
           productType: "DIGITAL",
-          OR: [{ digitalDelivery: null }, { digitalDelivery: { is: { OR: [{ emailEnabled: false }, { assignmentMode: { not: "STATIC" } }] } } }],
+          id: { notIn: eligible.map((p) => p.id) },
         },
         select: { id: true, name: true },
       });
