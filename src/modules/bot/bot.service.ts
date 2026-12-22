@@ -365,6 +365,7 @@ export async function buildBotConfig(companyId: string, account?: string) {
         : [],
       muteAfterSale: agentConfig.muteAfterSale ?? true,
       negotiationHandoff: agentConfig.negotiationHandoff ?? false,
+      promptCache: agentConfig.promptCache ?? false,
       // Compat: antes el toggle del panel guardaba una frase en `rules`; si sigue
       // ahí, el negocio lo tenía activado → se respeta sin obligar a re-guardar.
       unknownHandoff:

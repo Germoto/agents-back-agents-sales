@@ -9,6 +9,7 @@
 import { AppError } from "./app-error";
 import { chatBodyParams, claudeModelCaps, THINKING_MAX_TOKENS_FLOOR } from "./ai-providers";
 import { recordAiUsage, type AiUsageTrack, type RawAiUsage } from "./ai-usage";
+import { nativeAvailable, nativeCacheEligible, nativeChatCompletion, noteNativeResult } from "./anthropic-native";
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";
 
@@ -132,6 +133,11 @@ export async function chatCompletion(opts: {
   baseUrl?: string;
   /** Opcional: anota el consumo de esta llamada para la consola (ver lib/ai-usage). */
   track?: AiUsageTrack;
+  /**
+   * Opcional: caché del texto fijo (ver lib/anthropic-native). Con esto la llamada va
+   * por la conexión directa de Anthropic; si falla, sigue por el camino de siempre.
+   */
+  cache?: { systemBlocks: string[] } | null;
 }): Promise<ChatCompletionResult> {
   const caps = claudeModelCaps(opts.baseUrl, opts.model);
   const messages = [...opts.messages];
@@ -145,6 +151,28 @@ export async function chatCompletion(opts: {
       content: `En esta respuesta DEBES llamar primero la herramienta ${toolChoice.function.name}, antes de escribir cualquier texto.`,
     });
     toolChoice = "auto";
+  }
+  if (opts.cache && nativeCacheEligible(opts.baseUrl, opts.model) && nativeAvailable()) {
+    try {
+      const native = await nativeChatCompletion({
+        apiKey: opts.apiKey,
+        model: opts.model,
+        baseUrl: opts.baseUrl,
+        temperature: opts.temperature ?? 0.4,
+        maxTokens: opts.maxTokens ?? 900,
+        messages,
+        tools: opts.tools,
+        toolChoice,
+        systemBlocks: opts.cache.systemBlocks,
+      });
+      noteNativeResult(true);
+      recordAiUsage(opts.track, { baseUrl: opts.baseUrl, model: opts.model }, native.usage as RawAiUsage);
+      return native.result;
+    } catch (err) {
+      // Respaldo: la misma llamada sigue por la conexión de siempre, como si no hubiera caché.
+      noteNativeResult(false);
+      console.warn("[ai-cache] la conexión directa falló; sigue por la de siempre:", err instanceof Error ? err.message : err);
+    }
   }
   const response = await postChatCompletions(opts.baseUrl, opts.apiKey, {
     model: opts.model,

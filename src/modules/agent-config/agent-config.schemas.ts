@@ -241,6 +241,8 @@ export const coreAgentConfigSchema = z.object({
   negotiationHandoff: z.boolean().optional(),
   // Si el cliente pregunta algo que no está configurado: derivar (motivo CONSULTA) en vez de inventar.
   unknownHandoff: z.boolean().optional(),
+  // Caché del texto fijo (solo Anthropic): mismo texto, se cobra menos. Apagado por defecto.
+  promptCache: z.boolean().optional(),
   // Avisar al dueño cuando un cliente escribe en un chat en atención humana.
   humanChatAlerts: z.boolean().optional(),
   // Rubro Comercial: comportamiento del agente configurable.

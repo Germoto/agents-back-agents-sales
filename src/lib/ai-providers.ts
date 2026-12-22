@@ -209,7 +209,8 @@ export function parseJsonLoose(raw: string): unknown | null {
  * UNA llamada pasa de 100 mil tokens.
  */
 const AI_PRICES: Record<string, { input: number; output: number; over100k: number; cacheRead: number; cacheWrite: number }> = {
-  "claude-haiku-5-5": { input: 0.1, output: 0.5, over100k: 5, cacheRead: 0.1, cacheWrite: 1.25 },
+  // cacheWrite 2: la caché del texto fijo usa duración de 1 hora (la de 5 minutos sería 1.25).
+  "claude-haiku-5-5": { input: 0.1, output: 0.5, over100k: 5, cacheRead: 0.1, cacheWrite: 2 },
 };
 
 /** Costo estimado en USD, o null si el modelo no tiene precio verificado. */

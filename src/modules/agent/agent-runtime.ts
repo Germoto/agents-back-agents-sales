@@ -5,7 +5,8 @@
  */
 
 import { chatCompletion, type ChatMessage } from "../../lib/openai";
-import { buildSystemPrompt } from "./agent-prompt";
+import { buildSystemPrompt, splitCacheBlocks } from "./agent-prompt";
+import { nativeCacheEligible } from "../../lib/anthropic-native";
 import { loadExternalNotes } from "./external-notes";
 import { HUMAN_AGENT_TAG, REMINDER_TAG, type ConversationState } from "./conversation.service";
 import { buildKnowledgeHint, trailingUserText } from "./faq-match";
@@ -988,7 +989,13 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
   // las conoce aunque el cliente no las haya visto. Sin notas el prompt no cambia.
   const externalNotes = ctx.simulate ? null : await loadExternalNotes(ctx.conversationId, tzOf(ctx)).catch(() => null);
 
-  const systemPrompt = buildSystemPrompt(ctx.config, ctx.state, {
+  // Caché del texto fijo: solo si el negocio la encendió y usa el modelo verificado.
+  // Apagada, el texto y la llamada son exactamente los de siempre.
+  const cacheOn =
+    !!(ctx.config.agent as { promptCache?: boolean }).promptCache &&
+    nativeCacheEligible(ctx.config.openai.baseUrl, ctx.config.openai.model);
+  const builtPrompt = buildSystemPrompt(ctx.config, ctx.state, {
+    cacheLayout: cacheOn,
     flowVars: ctx.customerFlowVars ?? ((ctx.state.flow as { variables?: Record<string, string> } | undefined)?.variables ?? null),
     flowNote: (ctx.state.flow as { aiTakeover?: { note?: string } } | undefined)?.aiTakeover?.note ?? null,
     upcomingBooking,
@@ -997,6 +1004,9 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
     lastInboundWasAudio: ctx.lastInboundWasAudio,
     externalNotes,
   });
+  const cacheBlocks = cacheOn ? splitCacheBlocks(builtPrompt) : null;
+  const systemPrompt = cacheBlocks ? cacheBlocks.join("") : builtPrompt;
+  const cache = cacheBlocks && cacheBlocks.length > 1 ? { systemBlocks: cacheBlocks } : null;
   // Con Mercado Pago en el chat, el modelo no ve la URL de los links de pago ya
   // enviados (queda un marcador): así no puede copiar un link viejo en vez de llamar a
   // la herramienta de cobro. El cliente y el panel siguen viendo el mensaje completo.
@@ -1181,6 +1191,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
       baseUrl: ctx.config.openai.baseUrl,
       temperature: ctx.config.openai.temperature,
       track: { companyId: ctx.companyId, conversationId: ctx.conversationId, purpose: "agente" },
+      cache,
       messages,
       // El producto en foco puede cambiar dentro del turno: el alcance se recalcula en cada vuelta.
       tools: toolDefinitionsFor(ctx.config, chatScopeOf(ctx)),
@@ -1453,6 +1464,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
     baseUrl: ctx.config.openai.baseUrl,
     temperature: ctx.config.openai.temperature,
     track: { companyId: ctx.companyId, conversationId: ctx.conversationId, purpose: "cierre" },
+    cache,
     messages: [
       ...messages,
       { role: "user", content: "Cierra el turno con un mensaje breve y claro para el cliente." },

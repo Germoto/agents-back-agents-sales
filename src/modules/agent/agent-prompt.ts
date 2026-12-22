@@ -442,7 +442,28 @@ function verticalGuidance(
   }
 }
 
+/**
+ * Marca interna de corte para la caché del texto fijo (solo con `cacheLayout`): nunca
+ * sale hacia la IA, `splitCacheBlocks` la quita al partir el texto en bloques.
+ */
+const CACHE_MARK = "\u0000FLOWAPP_CACHE\u0000";
+
+/**
+ * Parte en bloques el texto construido con `cacheLayout`. Los bloques unidos tal cual
+ * (sin separador) son el texto completo. Sin marcas devuelve un solo bloque.
+ */
+export function splitCacheBlocks(prompt: string): string[] {
+  const parts = prompt.split(`\n${CACHE_MARK}\n`);
+  return parts.map((part, i) => (i < parts.length - 1 ? `${part}\n` : part));
+}
+
 export interface PromptExtras {
+  /**
+   * Caché del texto fijo: mismo contenido, pero la línea «Fecha y hora actual» baja a
+   * después del catálogo y se dejan dos marcas de corte (ver `splitCacheBlocks`). Sin
+   * esta opción el texto es exactamente el de siempre.
+   */
+  cacheLayout?: boolean;
   /** true si lo último que envió el cliente fue un audio (solo con notas de voz activas). */
   lastInboundWasAudio?: boolean;
   /** Variables del chatbot de flujos (respuestas del cliente): modo HYBRID. */
@@ -680,6 +701,7 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
   const postponedLine = postponed
     ? `SEGUIMIENTO POSPUESTO hasta ${formatPostponeDate(postponed.until, tz)} (a pedido del cliente): hasta entonces no le salen recordatorios automáticos y ese día se le enviará: «${postponed.body.slice(0, 300)}». Ya está programado: no hace falta volver a prometérselo. Esto es información interna: NUNCA le menciones al cliente la pausa, el seguimiento ni que algo quedó programado. Si el cliente solo confirma o agradece («ok», «gracias», 👍) y ya quedaron en la fecha, contesta exactamente SIN_RESPUESTA (sin nada más). Si retoma la compra ahora, llama posponer_seguimiento con cancelar:true; si pide otra fecha, vuelve a llamarla con la nueva.`
     : null;
+  const cacheLayout = !!extra?.cacheLayout;
   let nowLine = "";
   try {
     const nowFmt = new Intl.DateTimeFormat("es-PE", {
@@ -701,7 +723,7 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
     config.agent.basePrompt,
     "",
     `Negocio: ${config.business.name}. Estilo comercial: ${config.agent.salesStyle}.`,
-    nowLine,
+    ...(cacheLayout ? [] : [nowLine]),
     `Rubro del negocio: ${vertical ?? "INFOPRODUCT"}. ${verticalGuidance(vertical, {
       catalogMode: (config.agent as { catalogMode?: string }).catalogMode,
       keywordMode: (config.agent as { keywordMode?: string }).keywordMode,
@@ -864,12 +886,17 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
         ]
       : []),
     "",
+    // Corte 1: hasta aquí el texto es igual para todos los chats del negocio.
+    ...(cacheLayout ? [CACHE_MARK] : []),
     "Catálogo disponible:",
     renderCatalog(config.products, vertical, state.selectedProductId, symbolFor(config.business.currency)),
     "",
     "Métodos de pago configurados:",
     renderPaymentMethods(config.payment),
     "",
+    // Corte 2: hasta aquí es igual para los chats con el mismo producto en foco. Lo que
+    // sigue cambia en cada llamada, empezando por la fecha y hora.
+    ...(cacheLayout ? [CACHE_MARK, nowLine] : []),
     // Agenda: horarios que el agente ya ofreció (los resultados de tools no sobreviven
     // entre turnos; sin esto el modelo reconsulta y se contradice).
     ...(offeredSlotsLine(state, config) ? [offeredSlotsLine(state, config)!, ""] : []),

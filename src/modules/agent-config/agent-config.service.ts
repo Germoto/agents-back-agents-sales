@@ -34,6 +34,7 @@ function mapAgentConfig(config: {
   muteAfterSale?: boolean;
   negotiationHandoff?: boolean;
   unknownHandoff?: boolean;
+  promptCache?: boolean;
   humanChatAlerts?: boolean;
   crmToolConfig?: unknown;
   groupToolConfig?: unknown;
@@ -71,6 +72,7 @@ function mapAgentConfig(config: {
     muteAfterSale: config.muteAfterSale ?? true,
     negotiationHandoff: config.negotiationHandoff ?? false,
     unknownHandoff: config.unknownHandoff ?? false,
+    promptCache: config.promptCache ?? false,
     humanChatAlerts: config.humanChatAlerts ?? true,
     crmToolConfig: config.crmToolConfig ?? null,
     groupToolConfig: config.groupToolConfig ?? null,
@@ -108,6 +110,7 @@ export async function upsertAgentConfig(companyId: string, data: {
   rules: string[];
   negotiationHandoff?: boolean;
   unknownHandoff?: boolean;
+  promptCache?: boolean;
   humanChatAlerts?: boolean;
   catalogMode?: string;
   keywordMode?: string;
@@ -166,6 +169,7 @@ export async function upsertAgentConfig(companyId: string, data: {
       ? { negotiationHandoff: data.negotiationHandoff }
       : {}),
     ...(typeof data.unknownHandoff === "boolean" ? { unknownHandoff: data.unknownHandoff } : {}),
+    ...(typeof data.promptCache === "boolean" ? { promptCache: data.promptCache } : {}),
     ...(typeof data.humanChatAlerts === "boolean" ? { humanChatAlerts: data.humanChatAlerts } : {}),
     ...(data.catalogMode ? { catalogMode: data.catalogMode } : {}),
     ...(data.keywordMode ? { keywordMode: data.keywordMode } : {}),

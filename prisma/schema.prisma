@@ -395,6 +395,9 @@ model AgentConfig {
   // lo configurado (dato, producto, pedido especial), el agente NO inventa ni
   // promete consultar: deriva a un asesor con motivo CONSULTA. Apagado por defecto.
   unknownHandoff       Boolean  @default(false)
+  // Caché del texto fijo (solo Anthropic, ver lib/anthropic-native.ts): mismo texto,
+  // conexión directa con respaldo a la de siempre. Apagado por defecto.
+  promptCache          Boolean  @default(false)
   // Avisar al dueño por WhatsApp cuando un cliente escribe en un chat que está
   // en atención humana (con freno anti-spam). Activado por defecto.
   humanChatAlerts      Boolean  @default(true)
