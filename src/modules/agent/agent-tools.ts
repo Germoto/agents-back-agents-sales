@@ -21,6 +21,7 @@ import { Prisma, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import type { ToolDefinition } from "../../lib/openai";
 import { AGREED_PRICE_TOOL, agreedPriceFromReceipt, priceDealOf, runAgreedPriceTool } from "./agreed-price";
+import { isUnderpaid, paidAmountToSearch } from "./payment-amount";
 import type { getBotConfig } from "../bot/bot.service";
 import { symbolFor } from "../../lib/currency";
 import type { ConversationState } from "./conversation.service";
@@ -2251,18 +2252,36 @@ export async function tryApprovePayment(opts: {
     if (agreed) expected = agreed;
   }
 
-  const candidates = await matchPayments(companyId, {
-    payerName: payerName || undefined,
-    amountPaid: expected,
-    operationCodes: codes,
-    limit: 5,
-  } as any);
-  const top = candidates[0] as any;
-  const reasons: string[] = (top?.matchReasons ?? []) as string[];
-  const codeMatched = reasons.includes("operation_code_exact");
-  const nameMatched = reasons.includes("payer_name_exact") || reasons.includes("payer_name_similar");
+  const findPayment = async (amount: number | undefined) => {
+    const found = await matchPayments(companyId, {
+      payerName: payerName || undefined,
+      amountPaid: amount,
+      operationCodes: codes,
+      limit: 5,
+    } as any);
+    const first = found[0] as any;
+    const why: string[] = (first?.matchReasons ?? []) as string[];
+    const hit = !!first && (why.includes("operation_code_exact") || why.includes("payer_name_exact") || why.includes("payer_name_similar"));
+    return { top: first, reasons: why, hit };
+  };
+  // Primero por el precio vigente, como siempre. Si no aparece y la captura es por ese
+  // precio o más (payment-amount.ts), se busca por lo que el cliente realmente pagó: el
+  // comprobante aprobado conserva su monto real.
+  const readAmount = parseAmountNumber(state.lastReceipt?.amountText);
+  let match = await findPayment(expected);
+  if (!match.hit) {
+    const paid = paidAmountToSearch(expected, readAmount);
+    if (paid !== null) {
+      const byPaid = await findPayment(paid);
+      if (byPaid.hit) {
+        match = byPaid;
+        console.log(`[agent] pago por ${paid} aceptado con precio vigente ${expected} convo=${opts.conversationId}`);
+      }
+    }
+  }
+  const { top, reasons } = match;
 
-  if (top && (codeMatched || nameMatched)) {
+  if (match.hit) {
     const productIds = cart.productIds.length
       ? cart.productIds
       : state.selectedProductId
@@ -2386,10 +2405,10 @@ export async function tryApprovePayment(opts: {
     };
   }
 
-  // (c) Monto distinto al esperado (lo leído no cuadra): avisar.
-  const readAmount = parseAmountNumber(state.lastReceipt?.amountText);
+  // (c) Pagó MENOS que el precio vigente: avisar. Pagar de más no es un error: si aún
+  // no aparece el pago, sigue al reintento de (d).
   const sym = symbolFor(config.business.currency);
-  if (expected && readAmount && Math.abs(readAmount - expected) >= 0.5) {
+  if (expected && readAmount && isUnderpaid(expected, readAmount)) {
     return {
       approved: false,
       kind: "amount_mismatch",
