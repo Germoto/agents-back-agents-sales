@@ -36,12 +36,45 @@ export const WEBHOOK_EVENTS = [
   "chat.pasado_a_humano",
   "chat.devuelto_al_bot",
   "cliente.nuevo",
+  "comprobante.sin_validar",
 ] as const;
 export type WebhookEventName = (typeof WEBHOOK_EVENTS)[number];
 
 /** Esperas entre reintentos: 1 min, 5 min, 30 min, 2 h. Después queda como fallido. */
 export const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 60 * 60_000];
 const DELIVERY_TIMEOUT_MS = 10_000;
+
+/**
+ * «comprobante.sin_validar» suele abrir un trabajo en el destino (una sesión de un asistente):
+ * un reintento de más lo duplica. Solo se reintenta sin respuesta o con 5xx, dos veces como
+ * mucho, y la acción corre sin sus reintentos propios para que las dos capas no se sumen.
+ */
+export const UNVALIDATED_EVENT: WebhookEventName = "comprobante.sin_validar";
+export const UNVALIDATED_RETRY_DELAYS_MS = [60_000, 5 * 60_000];
+
+/** Esperas entre reintentos según el evento. */
+export function retryDelaysFor(event: string): number[] {
+  return event === UNVALIDATED_EVENT ? UNVALIDATED_RETRY_DELAYS_MS : RETRY_DELAYS_MS;
+}
+
+/** ¿Se reintenta este resultado para este evento? */
+export function isRetryableFor(event: string, httpStatus: number | null): boolean {
+  if (event === UNVALIDATED_EVENT) return httpStatus === null || httpStatus >= 500;
+  return isRetryable(httpStatus);
+}
+
+// Token inválido en el destino de «comprobante.sin_validar»: un aviso al dueño cada 6 h como mucho.
+const AUTH_ALERT_EVERY_MS = 6 * 60 * 60_000;
+const lastAuthAlert = new Map<string, number>();
+export function shouldAlertAuthFailure(input: { event: string; httpStatus: number | null; isAction: boolean; manual: boolean; key: string; now?: number }): boolean {
+  if (input.event !== UNVALIDATED_EVENT || !input.isAction || input.manual) return false;
+  if (input.httpStatus !== 401 && input.httpStatus !== 403) return false;
+  const now = input.now ?? Date.now();
+  const last = lastAuthAlert.get(input.key);
+  if (last !== undefined && now - last < AUTH_ALERT_EVERY_MS) return false;
+  lastAuthAlert.set(input.key, now);
+  return true;
+}
 
 // ---------------------------------------------------------------------------
 // Anti-bucles: lo que se ejecuta DENTRO de la entrega de un evento no emite eventos.
@@ -99,6 +132,10 @@ export interface EventRefs {
   extra?: Record<string, unknown>;
   /** Distingue dos hechos iguales del mismo elemento (por defecto, uno por elemento y evento). */
   dedupe?: string;
+  /** Campos que se suman al bloque `comprobante` (solo los eventos que los pasan). */
+  receiptExtra?: Record<string, unknown>;
+  /** Campos que se suman a la raíz de la carga (solo los eventos que los pasan). */
+  rootExtra?: Record<string, unknown>;
 }
 
 /**
@@ -167,6 +204,7 @@ async function buildPayload(companyId: string, eventId: string, event: WebhookEv
       // Número de operación del banco o billetera, si se leyó.
       operacion: (receipt as { operationCode?: string | null; externalId?: string | null }).operationCode ?? receipt.externalId ?? null,
       origen: receipt.source ?? null,
+      ...(refs.receiptExtra ?? {}),
     };
   }
   if (convo) {
@@ -175,6 +213,7 @@ async function buildPayload(companyId: string, eventId: string, event: WebhookEv
     payload.chat = { conversacionId: convo.id, canal: publicChannel(convo.channel), ...(line ? { linea: line.label, lineaNumero: line.phone } : {}) };
   }
   if (refs.extra && Object.keys(refs.extra).length) payload.datos = refs.extra;
+  if (refs.rootExtra) Object.assign(payload, refs.rootExtra);
   return payload;
 }
 
@@ -266,7 +305,7 @@ export async function deliverWebhookEvent(deliveryId: string, opts: { manual?: b
   try {
     if (!row.webhook.active && !opts.manual) throw new AppError("el webhook está apagado", 409);
     if (row.webhook.actionId) {
-      const r = await insideDelivery.run({ eventId: row.eventId }, () => runActionForEvent(row.companyId, row.webhook.actionId!, payload));
+      const r = await insideDelivery.run({ eventId: row.eventId }, () => runActionForEvent(row.companyId, row.webhook.actionId!, payload, row.event));
       ok = r.ok;
       httpStatus = r.httpStatus;
       error = r.error;
@@ -299,8 +338,8 @@ export async function deliverWebhookEvent(deliveryId: string, opts: { manual?: b
     if (err instanceof AppError) httpStatus = httpStatus ?? 0;
   }
 
-  const delay = RETRY_DELAYS_MS[attempts - 1];
-  const retry = !ok && httpStatus !== 0 && isRetryable(httpStatus) && delay !== undefined && !opts.manual;
+  const delay = retryDelaysFor(row.event)[attempts - 1];
+  const retry = !ok && httpStatus !== 0 && isRetryableFor(row.event, httpStatus) && delay !== undefined && !opts.manual;
   await prisma.outgoingWebhookEvent.update({
     where: { id: row.id },
     data: {
@@ -316,7 +355,25 @@ export async function deliverWebhookEvent(deliveryId: string, opts: { manual?: b
   if (shouldAlertPaymentFailure({ ok, isAction: Boolean(row.webhook.actionId), attempts, manual: opts.manual === true, event: row.event, payload })) {
     void alertPaymentActionFailure({ companyId: row.companyId, actionId: row.webhook.actionId!, payload, error, httpStatus: httpStatus === 0 ? null : httpStatus });
   }
+  // Token rechazado por el destino del aviso de pagos sin validar: no se reintenta y el dueño se entera.
+  if (!ok && shouldAlertAuthFailure({ event: row.event, httpStatus, isAction: Boolean(row.webhook.actionId), manual: opts.manual === true, key: `${row.companyId}:${row.webhook.actionId}` })) {
+    void alertAuthFailure(row.companyId, row.webhook.actionId!, httpStatus);
+  }
   return { ok, status: httpStatus === 0 ? null : httpStatus, error };
+}
+
+async function alertAuthFailure(companyId: string, actionId: string, httpStatus: number | null): Promise<void> {
+  try {
+    const action = await prisma.httpAction.findFirst({ where: { id: actionId, companyId }, select: { name: true, connection: { select: { name: true } } } });
+    const { notifyOwner } = await import("../agent/conversation.service");
+    const where = action?.connection?.name ? `la conexión «${action.connection.name}»` : `la acción «${action?.name ?? "HTTP"}»`;
+    await notifyOwner(
+      companyId,
+      `⚠️ El aviso de pagos sin validar no se pudo enviar: el destino rechazó la credencial de ${where} (HTTP ${httpStatus}). El token no sirve o venció: cámbialo en Integraciones → Conexiones. No se reintenta.`,
+    );
+  } catch (err) {
+    console.warn("[webhooks salientes] aviso de credencial rechazada falló:", err instanceof Error ? err.message : err);
+  }
 }
 
 /**
@@ -324,7 +381,7 @@ export async function deliverWebhookEvent(deliveryId: string, opts: { manual?: b
  * para el cliente (replyField), se le envía por el chat respetando «no contactar» y la
  * ventana de 24 h de Meta. No crea pedidos (eso lo hace el agente) ni emite eventos.
  */
-async function runActionForEvent(companyId: string, actionId: string, payload: Record<string, unknown>): Promise<{ ok: boolean; httpStatus: number | null; error: string | null }> {
+async function runActionForEvent(companyId: string, actionId: string, payload: Record<string, unknown>, event?: string): Promise<{ ok: boolean; httpStatus: number | null; error: string | null }> {
   // Imports diferidos: estos módulos importan a su vez medio agente.
   const { baseVars, contextVars, executeAction } = await import("../http-actions/http-actions.service");
   const { textAt, varsToSave, asSaveVars } = await import("../http-actions/http-action-response");
@@ -355,6 +412,8 @@ async function runActionForEvent(companyId: string, actionId: string, payload: R
     vars,
     source: "EVENT",
     refs: { customerId, conversationId: convo?.id ?? null },
+    // Los reintentos de este evento los lleva la cola (ver UNVALIDATED_RETRY_DELAYS_MS).
+    ...(event === UNVALIDATED_EVENT ? { retries: 0 } : {}),
   });
   if (!result.ok) return { ok: false, httpStatus: result.httpStatus, error: result.error ?? "la acción falló" };
 

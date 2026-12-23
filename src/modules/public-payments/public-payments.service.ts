@@ -566,6 +566,8 @@ export async function updatePaymentStatus(
       validationNote: input.note ?? null,
       validatedAt: new Date(),
       validationMode: input.validationMode ?? null,
+      // Cómo se aprobó (registro nuevo; no reemplaza a validationMode).
+      ...(input.status === "APROBADO" && input.validationMode ? { approvedVia: input.validationMode } : {}),
       matchScore: input.matchScore ?? null,
       matchStrategy: input.matchStrategy ?? null,
       matchedPayerNameInput: input.matchedPayerNameInput ?? null,

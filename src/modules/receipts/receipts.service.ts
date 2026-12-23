@@ -193,16 +193,26 @@ async function findReceipt(companyId: string, receiptId: string) {
  * actualiza su estado a COMPROBANTE_RECIBIDO — todo en una misma transacción.
  * Puede recibir un PrismaClient o una transacción Prisma existente.
  */
+export type ApprovedVia = "MANUAL" | "MCP";
+
 export async function applyReceiptApproval(
   tx: Prisma.TransactionClient,
   receiptId: string,
   digitalSaleId: string | null,
+  /** Quién aprueba: el panel (MANUAL) o el Copiloto/MCP (MCP). */
+  via: ApprovedVia = "MANUAL",
 ) {
+  // Registro de cómo y cuándo se aprobó. La hora y el modo anteriores solo se completan
+  // si estaban vacíos: lo que ya leen el dashboard y los reportes no cambia.
+  const before = await tx.paymentReceipt.findUnique({ where: { id: receiptId }, select: { validatedAt: true, validationMode: true } });
   const updated = await tx.paymentReceipt.update({
     where: { id: receiptId },
     data: {
       status: "APROBADO",
       rejectionReason: null,
+      approvedVia: via,
+      ...(before?.validatedAt ? {} : { validatedAt: new Date() }),
+      ...(before?.validationMode ? {} : { validationMode: "MANUAL" }),
     },
   });
 
@@ -223,6 +233,8 @@ export async function approveReceipt(
   payerPhone?: string | null,
   /** Pedido elegido por el dueño cuando el cliente tiene más de uno posible. */
   orderId?: string | null,
+  /** Quién aprueba (por defecto el panel). */
+  via: ApprovedVia = "MANUAL",
 ) {
   const receipt = await findReceipt(companyId, receiptId);
 
@@ -248,7 +260,7 @@ export async function approveReceipt(
   const orderPlan = await planReceiptOrder(companyId, { ...receipt, customerId: resolvedCustomerId ?? receipt.customerId }, orderId ?? null);
 
   const updated = await prisma.$transaction(async (tx) => {
-    const approved = await applyReceiptApproval(tx, receipt.id, receipt.digitalSaleId);
+    const approved = await applyReceiptApproval(tx, receipt.id, receipt.digitalSaleId, via);
     if (productId || normalizedPhone !== undefined || resolvedCustomerId) {
       return tx.paymentReceipt.update({
         where: { id: receipt.id },

@@ -630,6 +630,8 @@ model PaymentConfig {
   updatedAt            DateTime        @updatedAt
   company              Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
   methods              PaymentMethod[]
+  /// Minutos sin validar tras los que se emite «comprobante.sin_validar» (solo si hay un webhook suscrito).
+  unvalidatedAlertMinutes Int @default(3)
 }
 
 model PaymentMethod {
@@ -1727,6 +1729,10 @@ model PaymentReceipt {
   digitalSale           DigitalSale?   @relation(fields: [digitalSaleId], references: [id], onDelete: SetNull)
   webhookEvents         WebhookEvent[]
 
+  /// Cómo se aprobó: AUTO | MANUAL (panel) | MCP (Copiloto o MCP). Vacío en lo anterior al registro.
+  approvedVia           String?
+  /// Cuándo se avisó por el evento «comprobante.sin_validar» (una sola vez por comprobante).
+  unvalidatedNotifiedAt DateTime?
   @@unique([source, externalId])
   @@index([companyId, createdAt])
   @@index([companyId, status, createdAt])

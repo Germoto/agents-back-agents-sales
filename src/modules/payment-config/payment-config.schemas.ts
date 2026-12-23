@@ -32,6 +32,8 @@ export const upsertPaymentConfigSchema = z
     // Validación de comprobantes (omitidos = no cambian): AUTO = el agente valida; OWNER = el dueño revisa.
     receiptReviewMode: z.enum(["AUTO", "OWNER"]).optional(),
     receiptReviewMessage: z.string().trim().max(RECEIPT_REVIEW_MESSAGE_MAX).nullable().optional(),
+    // Minutos sin validar antes del evento «comprobante.sin_validar» (omitido = no cambia).
+    unvalidatedAlertMinutes: z.number().int().min(1).max(60).optional(),
   })
   // Contra entrega puede no tener medios digitales (se cobra al recibir); el resto exige al menos uno.
   .refine((v) => v.methods.length > 0 || v.paymentMode === "CASH_ON_DELIVERY", {

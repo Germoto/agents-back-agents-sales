@@ -34,7 +34,7 @@ t("var cliente", v["cliente.telefonoE164"], "+51999888777");
 t("var montos", [v["pedido.total"], v["pedido.saldo"], v["comprobante.monto"]], ["80", "50", "30.00"]);
 t("sin id suelto que pise variables", v.id, undefined);
 // eventos disponibles
-t("eventos", W.WEBHOOK_EVENTS.length, 7);
+t("eventos", W.WEBHOOK_EVENTS.length, 8);
 // anti-bucle: fuera de una entrega no está marcado
 t("fuera de entrega", W.isInsideEventDelivery(), false);
 console.log(`${ok} OK, ${bad} fallas`); process.exit(bad ? 1 : 0);

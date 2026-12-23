@@ -623,6 +623,8 @@ export interface ExecuteActionInput {
   source: HttpRunSource;
   refs?: { customerId?: string | null; conversationId?: string | null; receiptId?: string | null; productId?: string | null };
   idempotencyKey?: string | null;
+  /** Reintentos propios de la acción para esta ejecución (si se omite, los configurados). */
+  retries?: number;
 }
 
 /** Ejecuta una acción guardada del tenant. Lanza 404 si no existe. */
@@ -632,7 +634,7 @@ export async function executeAction(input: ExecuteActionInput) {
   const result = await runHttpAction({
     companyId: input.companyId,
     actionId: loaded.row.id,
-    request: loaded.request,
+    request: input.retries === undefined ? loaded.request : { ...loaded.request, retries: input.retries },
     connection: loaded.connection,
     vars: input.vars,
     source: input.source,

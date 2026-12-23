@@ -284,10 +284,13 @@ export async function upsertPaymentConfig(companyId: string, data: {
   /** Validación de comprobantes: undefined = no cambia. */
   receiptReviewMode?: "AUTO" | "OWNER";
   receiptReviewMessage?: string | null;
+  /** Minutos sin validar antes del evento «comprobante.sin_validar»: undefined = no cambia. */
+  unvalidatedAlertMinutes?: number;
 }) {
   // Solo se tocan si vienen en la petición (un panel viejo en caché no los borra).
   const chargeTexts = {
     ...(data.receiptReviewMode !== undefined ? { receiptReviewMode: data.receiptReviewMode } : {}),
+    ...(data.unvalidatedAlertMinutes !== undefined ? { unvalidatedAlertMinutes: data.unvalidatedAlertMinutes } : {}),
     ...(data.receiptReviewMessage !== undefined
       ? { receiptReviewMessage: data.receiptReviewMessage?.trim() || null }
       : {}),

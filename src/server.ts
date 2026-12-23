@@ -8,6 +8,7 @@ import { startReportsWorker } from "./modules/reports/reports.worker";
 import { resumeRunningCampaigns } from "./modules/campaigns/campaign-driver";
 import { startMetaEventsWorker } from "./modules/meta-capi/meta-sales.service";
 import { startStorefrontWorker } from "./modules/storefront/storefront.worker";
+import { startUnvalidatedReceiptsWorker } from "./modules/receipts/receipt-unvalidated.worker";
 import { ensureSalesAgentBootTouchups } from "./modules/admin-console/sales-agent.service";
 import { startDriveIndexWorker } from "./modules/drive/drive-index.worker";
 import { startCourierSyncWorker } from "./modules/shipping/courier-sync.worker";
@@ -32,6 +33,8 @@ httpServer.listen(env.PORT, () => {
   startReportsWorker();
   // Tienda web: reintenta validar pedidos Yape/Plin en revisión.
   startStorefrontWorker();
+  // Aviso «comprobante.sin_validar» (no hace nada sin webhooks suscritos a ese evento).
+  startUnvalidatedReceiptsWorker();
   // Índice en memoria de las carpetas de Drive de la entrega (solo con GOOGLE_DRIVE_API_KEY).
   startDriveIndexWorker();
   // Catálogo de agencias de courier (Shalom): copia local que se refresca sola.
