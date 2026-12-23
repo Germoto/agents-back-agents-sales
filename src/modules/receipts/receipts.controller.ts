@@ -57,7 +57,7 @@ export async function associateReceiptController(req: Request, res: Response) {
  * con la entrega SOLO por correo no hay mensajes de WhatsApp que muestren que se
  * entregó. Best-effort (si falla, el correo ya salió).
  */
-async function recordEmailDeliveryNote(
+export async function recordEmailDeliveryNote(
   companyId: string,
   customerId: string,
   conversationId: string | null | undefined,

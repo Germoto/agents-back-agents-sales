@@ -1264,6 +1264,55 @@ export const TOOLS: ToolDefinition[] = [
   {
     type: "function",
     function: {
+      name: "simular_conversacion",
+      description:
+        "PRUEBA al AGENTE como si fueras un cliente: envía UN mensaje al chat de simulación (el mismo de Agente IA → Pruebas del panel) y devuelve lo que el bot respondería. Corre el MISMO agente, con el prompt, las reglas, los productos y los recordatorios reales del negocio, pero NO envía nada por WhatsApp, NO programa recordatorios y NO escribe datos del negocio: el pago, la entrega, los pedidos y las citas son simulados (no prueba ValidPay, el correo ni el envío real). Devuelve: respuestas (los mensajes del bot en orden, con su multimedia), herramientas (qué herramientas usó el agente en ese turno y qué frenos del sistema actuaron), estado (etapa del chat y producto elegido), recordatorios (las secuencias que se dispararían, con sus tiempos) y avisos (lo que recibiría el dueño, p. ej. «pasaría a atención humana»). Úsala para revisar la configuración: antes y después de cambiar el prompt, una regla, un producto o los recordatorios, conversa varios turnos (saludo, pregunta de precio, objeción, «ya pagué», «luego te escribo») y dile al dueño qué responde bien y qué no. Empieza cada prueba con reiniciar:true para no arrastrar el chat anterior. CADA mensaje gasta IA igual que uno real (queda en Consumo de IA) y hay un tope de 40 mensajes simulados por hora: no la uses en bucle ni sin que el dueño o la tarea lo pidan. El chat de prueba es el mismo del panel: si el dueño está simulando a la vez, se mezclan.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["mensaje"],
+        properties: {
+          mensaje: { type: "string", description: "lo que escribe el cliente de prueba (máx. 1000 caracteres)" },
+          reiniciar: { type: "boolean", description: "true = empieza un chat de prueba nuevo antes de enviar este mensaje (borra historial, carrito y estado de la simulación)" },
+          modo: { type: "string", enum: ["agente", "flujos", "hibrido"], description: "qué se simula; si se omite, el modo del negocio" },
+          anuncio: { type: "string", description: "id del anuncio (ver_catalogo_anuncios) para simular que el cliente llega desde ese anuncio" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "ver_simulacion",
+      description: "Devuelve el chat de SIMULACIÓN completo tal como está ahora (mensajes del cliente de prueba y del bot, en orden). No gasta IA ni envía nada. Sirve para repasar una prueba hecha con simular_conversacion o desde el panel.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: { modo: { type: "string", enum: ["agente", "flujos", "hibrido"], description: "qué chat de prueba ver; por defecto el del agente" } },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "enviar_entrega_por_correo",
+      description:
+        "ENVÍA POR CORREO la entrega de una compra YA PAGADA: el mismo correo que manda el agente o el botón «Enviar por correo» de Comprobantes (mensaje de entrega, mensajes adicionales y archivos marcados para el correo). Para la entrega por WhatsApp usa reenviar_entrega. Reglas del servicio (no se pueden saltar): solo compras con pago APROBADO; solo productos con entrega por correo encendida (digitalDelivery.emailEnabled); no repite el mismo envío al mismo correo en pocos minutos; máximo 3 envíos por compra en 24 horas. Indica `phone` (usa la última compra aprobada de ese cliente) o `comprobante` (id de listar_comprobantes, para una compra concreta). `email` es opcional: si falta se usa el correo guardado del cliente; el correo usado queda guardado en su ficha. soloVer:true dice qué productos irían y a qué correo, sin enviar. Deja una nota en el chat del cliente. Llámala SOLO tras confirmación.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          phone: { type: "string", description: "teléfono (o id) del cliente" },
+          comprobante: { type: "string", description: "id del comprobante aprobado (opcional; por defecto la última compra aprobada del cliente)" },
+          email: { type: "string", description: "correo de destino (opcional si el cliente ya tiene uno guardado)" },
+          soloVer: { type: "boolean", description: "true = vista previa: no envía" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "enviar_respuesta_rapida",
       description:
         "Envía al cliente una RESPUESTA RÁPIDA del asesor (secuencia completa de mensajes/multimedia, con sus acciones de etiquetas/CRM/producto presentado), como el /comando del panel. Busca con ver_respuestas_rapidas. Por defecto toma el control del chat (pausa el agente IA y CANCELA los recordatorios automáticos pendientes de ese cliente; se reponen al devolverlo con atencion_humana {activar:false}). Respeta no contactar, ventana 24 h y ritmo anti-bloqueo.",
@@ -2934,7 +2983,7 @@ const EMAIL_DELIVERY_FIELDS =
 const COMMON_FIELDS =
   "Campos comunes de `data`: name*, price* (SOLO el monto, ej. '12' o '12.50', SIN símbolo ni palabras como 'Desde' o 'al mes' — está en la MONEDA del negocio, ver_configuracion la muestra; con texto el agente no puede cobrar), " +
   "planes ([{nombre, precio}] — PLANES con precio propio en CUALQUIER rubro: Mensual 19.99, 3 meses 49.99, 1 año 200…; el price queda en el del plan más barato y el agente cobra y valida el precio del plan que elija el cliente; [] los quita; NO uses variants para esto), " +
-  "shortDescription (1 línea vendedora), fullDescription, category, active (default true), aliases (string[] — sinónimos/abreviaturas con las que el cliente lo nombraría), benefits (string[]), includes (string[]), bonuses (string[]), faqs ([{question, answer}]), objections ([{question, answer}]), attributes (objeto clave→valor, ej. {\"Ingredientes\": \"pollo, papas\"}). " +
+  "shortDescription (1 línea vendedora), fullDescription, category, active (default true), pauseHumanAfterSale (MODO HUMANO DEL PRODUCTO, default false; panel: editar producto → «Pasar a atención humana tras vender este producto»: al vender ESTE producto el agente entrega y el chat pasa a una persona, el bot queda en pausa en ese chat; si el producto ofrece otro producto tras la venta, esa oferta sale primero; cámbialo solo si el dueño lo pide), aliases (string[] — sinónimos/abreviaturas con las que el cliente lo nombraría), benefits (string[]), includes (string[]), bonuses (string[]), faqs ([{question, answer}]), objections ([{question, answer}]), attributes (objeto clave→valor, ej. {\"Ingredientes\": \"pollo, papas\"}). " +
   "reminderConfig (recordatorios PROPIOS de este producto — si no se envía, hereda los generales del negocio): {abandonedCart?: {enabled, steps: [{delaySeconds (SEGUNDOS, ej. 3600=1h, 86400=24h), message, mediaUrl? (imagen/video/audio/archivo que sale con ese paso: URL de listar_recursos o de los archivos del producto), mediaType? ('image'|'video'|'audio'|'document'|'sticker'), offerPrice? (OFERTA ESCALONADA: al enviarse ese paso, el agente ofrece/cobra/valida ese precio SOLO a ese cliente; usa {oferta} en el mensaje para mostrarlo), extraMessages? ([{message, mediaUrl?, mediaType?}], hasta 5: más mensajes del MISMO paso que salen seguidos tras el principal, p. ej. texto + audio + texto)}]}, leftOnRead?: {enabled, steps: [...]}}; enviar null lo limpia (vuelve a heredar). " +
   "OFERTA CON VIGENCIA (global, todos los clientes): offerPrice (texto, ej. '49'), offerStartsAt/offerEndsAt (fecha-hora ISO, opcionales; sin fechas = activa hasta quitarla). Vigente => el agente presenta, cobra y valida ESE precio y el precio normal se muestra tachado como 'antes'. null limpia la oferta. " +
   "ENTREGA POR CORREO (a pedido del cliente): se activa POR PRODUCTO con digitalDelivery.emailEnabled=true. Con eso, cuando un cliente que YA PAGÓ pide recibir el acceso por email, el agente le pide el correo, se lo envía (el correo sale desde la dirección de FlowApp con el nombre del negocio como remitente) y guarda el correo en su ficha; la entrega por WhatsApp sigue igual. El correo replica la entrega de WhatsApp: mensaje de entrega + mensajes adicionales (followupMessages) con su multimedia adjunta. emailSubject/emailBody son opcionales (por defecto el asunto es 'Tu acceso a {producto} — {negocio}' y el cuerpo es el mismo mensaje de entrega; emailBody reemplaza solo el mensaje principal, los adicionales se agregan igual). Los archivos del producto se adjuntan ADEMÁS con configurar_archivo_producto adjuntarEnCorreo=true (tope 15 MB entre todos los adjuntos; lo que excede va como link). El servidor de correo es de la plataforma: NO se configura desde el panel ni desde aquí. Si el dueño pide activarlo 'en todos los productos', hazlo producto por producto con actualizar_producto tras UNA confirmación. Detección: basta con que el cliente ESCRIBA su correo (solo o junto al comprobante, ej. 'Enviar a: juan@gmail.com'); el sistema lo guarda como correo pendiente y envía el acceso al aprobar el pago, incluso si la aprobación fue en 2º plano (recheck o Mercado Pago). " +
@@ -3405,7 +3454,7 @@ function applyPlansToPayload(data: LooseData, payload: ReturnType<typeof buildPa
   }
 }
 
-function buildPayload(data: LooseData, existing: AdminProduct | null, replace = false) {
+export function buildPayload(data: LooseData, existing: AdminProduct | null, replace = false) {
   const e = existing;
   const additive = !replace && !!e;
   const name = asStr(data.name) ?? e?.name ?? "";
@@ -3441,7 +3490,8 @@ function buildPayload(data: LooseData, existing: AdminProduct | null, replace = 
     slug: e?.slug ?? slugify(name),
     active: typeof data.active === "boolean" ? data.active : (e?.active ?? true),
     showInCatalog: typeof data.showInCatalog === "boolean" ? data.showInCatalog : (e?.showInCatalog ?? true),
-    pauseHumanAfterSale: e?.pauseHumanAfterSale ?? false,
+    // Modo humano del producto: al venderlo, el chat pasa a una persona. Sin el campo se conserva.
+    pauseHumanAfterSale: typeof data.pauseHumanAfterSale === "boolean" ? data.pauseHumanAfterSale : (e?.pauseHumanAfterSale ?? false),
     productType: (asStr(data.productType) as "DIGITAL" | "PHYSICAL" | undefined) ?? e?.productType,
     name,
     price: asStr(data.price) ?? e?.price ?? "",
@@ -3892,6 +3942,57 @@ async function resolveCampaignSteps(companyId: string, pasos: unknown[], fallbac
 }
 
 /** Cliente por id o por teléfono (dígitos; coincidencia parcial). */
+// ---------------------------------------------------------------------------
+// Simulador por Copiloto/MCP: tope de gasto y lectura de lo que hizo el turno.
+// ---------------------------------------------------------------------------
+export const SIM_MAX_PER_HOUR = 40;
+const SIM_MESSAGE_MAX = 1000;
+const simUsage = new Map<string, number[]>();
+
+/** Reserva un mensaje simulado de la hora en curso (cada uno gasta IA como uno real). */
+export function takeSimQuota(companyId: string, now: number = Date.now()): { ok: true; left: number } | { ok: false; minutes: number } {
+  const recent = (simUsage.get(companyId) ?? []).filter((t) => now - t < 60 * 60_000);
+  if (recent.length >= SIM_MAX_PER_HOUR) {
+    simUsage.set(companyId, recent);
+    return { ok: false, minutes: Math.max(1, Math.ceil((60 * 60_000 - (now - recent[0])) / 60_000)) };
+  }
+  recent.push(now);
+  simUsage.set(companyId, recent);
+  return { ok: true, left: SIM_MAX_PER_HOUR - recent.length };
+}
+
+/** Modo del simulador a partir del argumento (undefined = el del negocio). */
+export function simModeArg(v: unknown): "AI" | "FLOW" | "HYBRID" | undefined | "invalid" {
+  if (v === undefined || v === null || v === "") return undefined;
+  const m = String(v).trim().toLowerCase();
+  if (["agente", "ia", "ai"].includes(m)) return "AI";
+  if (["flujos", "flujo", "flow"].includes(m)) return "FLOW";
+  if (["hibrido", "híbrido", "hybrid"].includes(m)) return "HYBRID";
+  return "invalid";
+}
+
+/** Qué hizo el agente en el turno simulado que acaba de correr (herramientas, frenos, etapa). */
+async function simSnapshot(companyId: string, startedAt: number): Promise<{ tools: Array<{ herramienta: string; ok: boolean; error?: string }>; guards: string[]; estado: Record<string, unknown> }> {
+  const convo = await prisma.conversation
+    .findFirst({
+      where: { companyId, channel: { in: ["sim", "sim-flow", "sim-hybrid"] } },
+      orderBy: { updatedAt: "desc" },
+      select: { state: true },
+    })
+    .catch(() => null);
+  const st = (convo?.state && typeof convo.state === "object" && !Array.isArray(convo.state) ? convo.state : {}) as Record<string, unknown>;
+  const log = Array.isArray(st.turnLog) ? (st.turnLog as Array<{ at?: string; tools?: Array<{ tool: string; ok: boolean; error?: string }>; guards?: string[] }>) : [];
+  const last = log[log.length - 1];
+  const mine = last?.at && new Date(last.at).getTime() >= startedAt - 1000 ? last : null;
+  const productId = typeof st.selectedProductId === "string" ? st.selectedProductId : null;
+  const product = productId ? await prisma.product.findFirst({ where: { companyId, ...(/^[0-9a-f-]{36}$/i.test(productId) ? { id: productId } : { slug: productId }) }, select: { name: true } }).catch(() => null) : null;
+  return {
+    tools: (mine?.tools ?? []).map((t) => ({ herramienta: t.tool, ok: t.ok, ...(t.error ? { error: t.error } : {}) })),
+    guards: mine?.guards ?? [],
+    estado: { etapa: typeof st.status === "string" ? st.status : null, producto: product?.name ?? null },
+  };
+}
+
 async function findCustomerRef(companyId: string, ref: unknown) {
   const raw = String(ref ?? "").trim();
   if (!raw) throw new AppError("Indica el teléfono o el id del cliente", 400);
@@ -6127,6 +6228,129 @@ export async function runCopilotTool(
         };
       } catch (err) {
         return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "no encontrado" }), wrote: false };
+      }
+    }
+
+    case "simular_conversacion": {
+      const mensaje = String(args.mensaje ?? "").trim();
+      if (!mensaje) return { result: JSON.stringify({ ok: false, error: "indica el mensaje del cliente de prueba" }), wrote: false };
+      if (mensaje.length > SIM_MESSAGE_MAX) return { result: JSON.stringify({ ok: false, error: `el mensaje no puede pasar de ${SIM_MESSAGE_MAX} caracteres` }), wrote: false };
+      const mode = simModeArg(args.modo);
+      if (mode === "invalid") return { result: JSON.stringify({ ok: false, error: "modo debe ser 'agente', 'flujos' o 'hibrido'" }), wrote: false };
+      const quota = takeSimQuota(companyId);
+      if (!quota.ok) {
+        return { result: JSON.stringify({ ok: false, error: `Se alcanzó el tope de ${SIM_MAX_PER_HOUR} mensajes simulados por hora (cada uno gasta IA). Vuelve a intentar en unos ${quota.minutes} min.` }), wrote: false };
+      }
+      try {
+        const sim = await import("../agent/agent-simulate.service");
+        const reiniciado = args.reiniciar === true;
+        if (reiniciado) await sim.resetSim(companyId, mode);
+        const startedAt = Date.now();
+        const anuncio = asStr(args.anuncio);
+        const r = await sim.simulateTurn(companyId, mensaje, mode, anuncio ? { adSourceId: anuncio } : undefined);
+        const snap = await simSnapshot(companyId, startedAt);
+        return {
+          result: JSON.stringify({
+            ok: true,
+            ...(reiniciado ? { reiniciado: true } : {}),
+            respuestas: r.replies.map((m) => ({ texto: m.text, ...(m.mediaUrl ? { multimedia: m.mediaUrl, tipo: m.mediaKind ?? null } : {}), ...(m.source ? { de: m.source === "flow" ? "flujo" : "agente" } : {}) })),
+            ...(r.replies.length ? {} : { nota: "El bot no respondió nada en este turno (silencio)." }),
+            herramientas: snap.tools,
+            ...(snap.guards.length ? { frenosDelSistema: snap.guards } : {}),
+            estado: snap.estado,
+            recordatorios: r.reminders.map((x) => ({ tipo: x.label, pasos: x.steps.map((s) => ({ enMinutos: Math.round(s.delaySeconds / 60), texto: s.text.slice(0, 300), ...(s.mediaUrl ? { multimedia: s.mediaUrl } : {}) })) })),
+            avisosAlDueno: r.notices ?? [],
+            ...(r.trace?.length ? { flujo: r.trace.map((t) => t.event) } : {}),
+            simulacion: `No se envió nada por WhatsApp ni se programaron recordatorios. Pago y entrega simulados. Quedan ${quota.left} mensajes simulados en esta hora.`,
+          }),
+          wrote: false,
+        };
+      } catch (err) {
+        return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "no se pudo simular" }), wrote: false };
+      }
+    }
+
+    case "ver_simulacion": {
+      const mode = simModeArg(args.modo);
+      if (mode === "invalid") return { result: JSON.stringify({ ok: false, error: "modo debe ser 'agente', 'flujos' o 'hibrido'" }), wrote: false };
+      try {
+        const sim = await import("../agent/agent-simulate.service");
+        const msgs = await sim.getSimMessages(companyId, mode);
+        return {
+          result: JSON.stringify({
+            ok: true,
+            mensajes: msgs.map((m) => ({ de: m.role === "user" ? "cliente de prueba" : "bot", texto: m.text, ...(m.mediaUrl ? { multimedia: m.mediaUrl } : {}) })),
+            total: msgs.length,
+          }),
+          wrote: false,
+        };
+      } catch (err) {
+        return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "no se pudo leer la simulación" }), wrote: false };
+      }
+    }
+
+    case "enviar_entrega_por_correo": {
+      try {
+        const mail = await import("../agent/email-delivery");
+        const receiptRef = asStr(args.comprobante);
+        let customerId: string | null = null;
+        let receiptId: string | null = null;
+        if (receiptRef) {
+          const rc = await prisma.paymentReceipt.findFirst({ where: { id: receiptRef, companyId }, select: { id: true, customerId: true } }).catch(() => null);
+          if (!rc) return { result: JSON.stringify({ ok: false, error: "comprobante no encontrado (usa el id de listar_comprobantes)" }), wrote: false };
+          if (!rc.customerId) return { result: JSON.stringify({ ok: false, error: "ese comprobante no está vinculado a un cliente: asócialo primero (asociar_comprobante)" }), wrote: false };
+          customerId = rc.customerId;
+          receiptId = rc.id;
+        } else if (asStr(args.phone)) {
+          customerId = (await findCustomerRef(companyId, args.phone)).id;
+        } else {
+          return { result: JSON.stringify({ ok: false, error: "indica phone (teléfono o id del cliente) o comprobante (id)" }), wrote: false };
+        }
+        const customer = await prisma.customer.findFirst({ where: { id: customerId, companyId }, select: { id: true, name: true, phone: true, email: true } });
+        if (!customer) return { result: JSON.stringify({ ok: false, error: "cliente no encontrado" }), wrote: false };
+        const email = asStr(args.email) ?? customer.email ?? null;
+        if (!email) return { result: JSON.stringify({ ok: false, error: "el cliente no tiene un correo guardado: indica `email`" }), wrote: false };
+        const cliente = { phone: customer.phone, nombre: customer.name };
+        try {
+          if (args.soloVer === true) {
+            const f = await mail.findEmailDeliverableReceipt(companyId, customer.id, receiptId);
+            return {
+              result: JSON.stringify({
+                ok: f.eligible.length > 0,
+                cliente,
+                correo: email,
+                comprobante: f.receipt.id,
+                irian: f.eligible.map((p) => p.name),
+                noIrian: f.skipped,
+                nota: f.eligible.length ? "Vista previa: no se envió nada." : "Ninguno de los productos pagados tiene entrega por correo habilitada.",
+              }),
+              wrote: false,
+            };
+          }
+          const r = await mail.sendDigitalDeliveryEmail({ companyId, customerId: customer.id, receiptId, email, trigger: "panel" });
+          const { recordEmailDeliveryNote } = await import("../receipts/receipts.controller");
+          await recordEmailDeliveryNote(companyId, customer.id, null, r);
+          return {
+            result: JSON.stringify({
+              ok: true,
+              cliente,
+              correo: r.email,
+              comprobante: r.receiptId,
+              productos: r.products,
+              ...(r.skippedProducts.length ? { productosSinCorreo: r.skippedProducts } : {}),
+              adjuntos: r.attachments,
+              ...(r.byLinks ? { nota: "Algunos archivos fueron como enlace en vez de adjunto (por tamaño o por ser protegidos)." } : {}),
+            }),
+            wrote: true,
+          };
+        } catch (err) {
+          if (err instanceof mail.EmailDeliveryError) {
+            return { result: JSON.stringify({ ok: false, codigo: err.code, error: err.message, cliente, correo: email, ...err.extra }), wrote: false };
+          }
+          throw err;
+        }
+      } catch (err) {
+        return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "no se pudo enviar el correo" }), wrote: false };
       }
     }
 
@@ -9124,6 +9348,7 @@ const SYSTEM_GUIDE = [
   "MAPA DEL PANEL (menú lateral, cinco grupos siempre visibles): INICIO (Inicio, Dashboard), BANDEJA (Conversaciones, Comprobantes y la página del rubro: Pedidos / Reservas / Vencimientos), VENTAS (CRM, Productos, Tienda web, Campañas, Embudo), AUTOMATIZACIÓN (Agente IA, Flujos, Recordatorios, Respuestas rápidas) y CONFIGURACIÓN (Empresa, Pagos, Canales, Integraciones, Mi plan). Las páginas de configuración usan PESTAÑAS y SUB-PESTAÑAS en la URL (?tab=…&sub=…) y una sola barra flotante «Guardar cambios». Centro de ayuda está fijo al PIE del menú. En móvil hay un menú inferior con Inicio, Chats, Ventas, Agente y Más: LINKS DE COMPRA (Tienda web → Links de compra; ver_links_compra, crear_link_compra, desactivar_link_compra, guardar_plantilla_link): un link abre la PÁGINA DEL PRODUCTO (landing con el detalle) mostrando el precio normal tachado, el precio del link y el contador si vence; «Comprar ahora» lleva al pago de esa página con el descuento aplicado, sin cupón. El link de un carrito abandonado abre directo en el pago. Antes de repartir links conviene que la landing del producto tenga contenido (foto o video, qué incluye, muestra). PERSONAL = para un cliente (un uso, 48 h por defecto, su celular ya puesto y el correo enmascarado); GENERAL = para grupo, anuncios o redes (sin datos de nadie, con límite de usos y vencimiento opcionales). Vencido o agotado abre igual la página del producto a precio normal con el aviso «esta oferta ya venció»; el descuento del link no se suma con cupones. VARIABLE {link_oferta}: en el cross-sell apunta al producto ofrecido y en los recordatorios al producto del recordatorio (con el precio de oferta del paso); {link_oferta:CODIGO} usa una plantilla y sirve además en el mensaje de entrega, los mensajes adicionales y las respuestas rápidas; cada cliente recibe su propio link y el agente respeta ese mismo precio si prefiere pagar por el chat. Cada venta guarda el link y su origen; los resultados (generados, abiertos, pagos iniciados, compras, monto) se ven por origen. CHECKOUT CORTO: el celular es el primer campo y el correo es opcional cuando hay celular. RECUPERACIÓN DE CARRITO POR WHATSAPP (Tienda web → Recuperación → WhatsApp; configurar_recuperacion_carrito; apagada al nacer): si el comprador deja su celular y no paga, el negocio le escribe con su link personal; el chat queda como «carrito abandonado web», el agente retoma esa compra y a ese chat no le salen los recordatorios de leads normales; al pagar por la web o por el chat el pedido se cierra solo (estado «Pagado por chat» cuando paga en el chat). CROSS-SELL Y ATENCIÓN HUMANA: si el producto pasa a atención humana tras vender, la oferta de otro producto sale primero y recién después se pasa el chat. RECOMPRA: si un cliente que ya compró envía el comprobante de otra compra, el sistema abre la venta nueva y la valida; si no se puede saber qué producto pagó, lo pasa a un asesor. Si el agente no tiene una entrega pendiente que enviar no dice «ya se te envió», y al segundo reclamo de «no me llegó» pasa el chat a un asesor (motivo RECLAMO).",
   "- Inicio (/inicio): estado del sistema (WhatsApp, bot, comprobantes por revisar, chats con una persona, recordatorios atrasados, tienda web), checklist de puesta en marcha con % de avance (se oculta al 100%), cifras de hoy, atajos y la lista de chats que necesitan una persona. /activacion redirige aquí.",
   "- Dashboard (/dashboard): solo métricas, con filtro de periodo/producto y pestañas Resumen · Embudo · Por anuncio · Pagos y entregas · Reportes programados (los reportes automáticos por correo/WhatsApp se configuran AQUÍ, ya no en Empresa).",
+  "- PROBAR AL AGENTE (Agente IA → Pruebas; simular_conversacion / ver_simulacion): conversa con el agente real del negocio en un chat de simulación, sin enviar nada por WhatsApp ni programar recordatorios, con pago y entrega simulados. Sirve para dar feedback de la configuración: prueba varios turnos antes y después de cambiar el prompt, una regla, un producto o los recordatorios y reporta qué respondió, qué herramientas usó y qué recordatorios saldrían. Cada mensaje gasta IA como uno real y hay un tope de 40 por hora: úsalo cuando el dueño o la tarea lo pidan, no en bucle. ENTREGA POR CORREO de una compra ya pagada: enviar_entrega_por_correo (mismo servicio y límites que el botón de Comprobantes); por WhatsApp es reenviar_entrega.",
   "- Conversaciones (/conversaciones): chats en vivo; el asesor humano puede intervenir (el bot se pausa), usar respuestas rápidas con /comando y reactivar el bot. Los mensajes enviados muestran su estado: 🕓 enviando, ✓ enviado, ✓✓ entregado, ✓✓ azul leído, ⚠ no se pudo entregar y ✓ tenue cuando WhatsApp no confirmó la entrega. Lo llevan las respuestas del agente, los mensajes del asesor, las respuestas rápidas, los recordatorios y las confirmaciones de pago; las notas del sistema y el chat web no. Sin ✓✓ azul no hay error: el cliente (o la cuenta del negocio) tiene apagadas las confirmaciones de lectura. También se ven las reacciones emoji del cliente y las respuestas citadas. En atención humana el asesor también puede REACCIONAR con emoji a cualquier mensaje y RESPONDER CITANDO un mensaje (como en WhatsApp), pasando el mouse sobre la burbuja. El chat muestra en vivo cuando el cliente está escribiendo o grabando audio, y el cliente ve 'escribiendo…' en su WhatsApp cuando el asesor o el bot redactan. Las llamadas entrantes se rechazan automáticamente y aparecen como evento 📞 en el chat (el bot responde por texto). CHATS FIJADOS: el dueño puede fijar chats sin límite (botón Fijar en el chat o fijar_conversacion por aquí); la lista muestra los 2 fijados más recientes y el resto con 'Ver más'. CHATS FAVORITOS (distinto de fijar): «Marcar favorito» en el menú ⋯ pone un corazón en la lista y el filtro «Solo favoritos» los aísla (favorito en listar_conversaciones, filtro favoritos:true). MENSAJES DESTACADOS: la estrella de cada burbuja (hover en escritorio, mantener pulsado en móvil) lo marca y la pestaña «Destacados» del panel lateral los lista y salta al mensaje (destacado:true en leer_conversacion). CITAS: tocar la cita de un mensaje salta al mensaje citado. AUDIOS: se transcriben solos si hay key de OpenAI para audios; si no se transcribió (o el chat está en atención humana y quieres leerlo), el asesor usa clic derecho → Transcribir sobre el audio (en el celular, mantener pulsado) o tú transcribir_audio; no dispara al agente. STICKERS: los que manda el cliente se ven sin burbuja y se guardan en la galería del negocio con «Guardar sticker»; el asesor envía stickers desde el botón del composer (galería + «Subir imagen», que se convierte sola a WebP 512×512); STICKERS FUERA DEL CHAT: un sticker de la galería también puede ir en respuestas rápidas, campañas, recordatorios, mensajes adicionales de la entrega y de la ficha (followupMessages / presentationFollowups), venta cruzada y flujos (bloque send-sticker), y por aquí con enviar_mensaje_cliente: usa type/mediaType 'sticker' con una mediaUrl de la galería (listar_recursos tipo STICKER da las URLs; otra URL se rechaza o sale como imagen). Un sticker no lleva texto pegado: si hay texto, sale como mensaje aparte después. No se adjunta al correo de entrega. NOTAS DE VOZ DEL AGENTE (Agente IA → Voz, apagadas al nacer; herramienta configurar_voz_agente: sin argumentos muestra la configuración y las voces; también configurar_agente voiceTool): el agente puede responder con una nota de voz generada con la voz del dueño (ElevenLabs, con la clave y el plan del propio negocio). El dueño pega su clave en el panel (nunca por chat), elige la voz (la clonada se crea en elevenlabs.io), escribe CUÁNDO usarla y fija topes (caracteres por nota y notas por día). Para que suene natural: el campo «Cómo hablas» (su forma de hablar al mandar un audio), «Expresividad», estabilidad más baja y los modelos expresivos (Eleven v4 / v3). El agente escribe la nota como se pronuncia (unidades, monedas, siglas en palabras) y el dueño puede dejar una lista «Pronunciación» (GB = gigas). «Probar voz» también pasa el texto por la IA del negocio antes de generar el audio; el acento depende del audio con que se clonó la voz. Reglas del sistema: una nota por turno, sale antes del texto, sin links; precios, links, cuentas y códigos van además por texto; si la voz falla o se llega al tope, el agente responde por texto y el dueño recibe un aviso. El cliente ve «grabando audio…» y en el chat del panel queda el texto dicho; el estado «Escuchado» (aspas azules con 🎧) aparece cuando el cliente la reproduce. Los audios .ogg/.opus de entregas, recordatorios, campañas y respuestas rápidas también salen como nota de voz. En Pruebas (simulador) no se genera audio: se muestra el texto con 🎙️. STICKERS DEL AGENTE (Agente IA → Stickers, apagado al nacer; configurar_agente stickerTool): el dueño elige qué stickers puede enviar el agente y escribe CUÁNDO usa cada uno; el agente envía como máximo uno por turno, después de su texto. El agente IA SÍ 've' los stickers que manda el cliente: visión los describe en una frase (personaje, emoción, texto) y responde en contexto; no pasan por la lectura de comprobantes. NOTAS vs RESPUESTAS DEL FLUJO: la pestaña Notas son notas privadas del equipo (el agente NO las ve); las «Respuestas del flujo» (lo que el cliente contestó en bloques de pregunta de un flujo, chips 📝 en las tarjetas del CRM y lista en Contacto) SÍ entran al contexto del agente y se borran con la × (en el CRM o en Contacto) o con gestionar_cliente_crm quitarRespuestasFlujo. NO CONTACTAR: si un cliente pide que no le escriban más (ya no me escribas, no me molestes…), el agente se despide en una línea, pasa el chat a atención humana, cancela TODOS sus recordatorios pendientes y avisa al dueño por WhatsApp; el cliente queda marcado 'No contactar' (noContactar en ver_cliente/listar_conversaciones) y campañas de WhatsApp y correo + recordatorios automáticos lo excluyen aunque se reactive el bot. La marca se quita desde el chat (Quitar marca) o con actualizar_cliente {noContactar:false}; se pone a mano con {noContactar:true}. ACCIONES HTTP (Integraciones → Acciones HTTP, como el nodo HTTP Request de n8n): el dueño guarda CONEXIONES (URL base + credencial cifrada: Bearer, API key en cabecera o query, Basic; el secreto solo se escribe en el panel y nunca se muestra) y ACCIONES (peticiones con método, URL, query, cabeceras y cuerpo JSON con variables {{nombre}}, {{telefono}}, {{correo}}, {{producto}}, {{precio}}, {{pedido}}, variables del flujo y {{param.x}}; además variables de contexto: {{mensajeId}}, {{conversacionId}}, {{clienteId}}, {{negocioId}}, {{canal}}, {{telefonoE164}} (+51…; vacío si no es un número real), {{telefonoValido}} (false = número oculto de WhatsApp: ahí conviene pedirle el celular al cliente), {{fechaHoy}} (AAAA-MM-DD), {{horaActual}} (HH:mm) y {{zonaHoraria}} del negocio; la lista completa está en crear_accion_http). LLAVE DE IDEMPOTENCIA (por acción, apagada por defecto; en el panel: «Evitar duplicados»): con idempotencyAuto las peticiones que escriben (POST/PUT/PATCH/DELETE) llevan una cabecera, por defecto Idempotency-Key, con valor mensaje:acción:huella; un reintento manda la misma llave y el sistema externo no duplica la reserva o el cobro (solo sirve si esa API la soporta). PARÁMETROS CON TIPO (agentParams): cada dato que manda el agente puede tener type (string, number, integer, boolean, date AAAA-MM-DD, datetime ISO, enum con lista), pattern, min, max, default y source {accion, campo}; con source el valor tiene que copiarse TAL CUAL de la respuesta de otra acción ya ejecutada en el chat (ej. el id de la cancha y la hora que devolvió «consultar disponibilidad»): si el agente lo inventa o le cambia el formato, el sistema no llama a la API y le devuelve los valores válidos. La validación ocurre antes de llamar y el cliente nunca ve ese error. MANEJO DE LA RESPUESTA (por acción, en el panel pestaña «Respuesta»): responseSelect + responseMaxItems dejan pasar al agente solo los campos elegidos (evita respuestas enormes); replyField es un texto ya listo que el sistema envía tal cual y cierra el turno; errorMap decide qué hacer ante cada error (reintentar, consultar otra acción, explicar el motivo, pasar a una persona, callar); saveVars guarda campos de la respuesta en la ficha del cliente como {{var.nombre}} para otras acciones y para los recordatorios; requireConfirmation obliga a que el cliente confirme antes de ejecutar. INSTRUCCIONES DE LA INTEGRACIÓN: cada conexión puede llevar un texto para el agente (editar_conexion_http agentInstructions) que solo entra a su prompt mientras esa conexión tenga acciones activas para el agente; ahí va el «cómo se usa esta integración», no en el prompt general. Para depurar: ver_cliente muestra `variables` (lo que guardaron las acciones, la última respuesta de cada acción y las respuestas del chatbot) y leer_conversacion → turnosDelAgente dice si la acción se llamó. PEDIDO VINCULADO (createOrder en la acción; panel: pestaña «Pedido»): una acción puede crear un pedido de FlowApp con el monto, el adelanto, la referencia y el vencimiento que devuelve el sistema externo; así una reserva o un pedido hecho en ese sistema se COBRA con el flujo normal (mensaje de cobro, comprobante, modo «la reviso yo», Mercado Pago) en cualquier rubro, también servicios. En Pedidos se ve con su referencia externa (listar_pedidos origen ACCION_EXTERNA, filtro referenciaExterna); vencido sin pago se cancela solo. La CONFIRMACIÓN de vuelta al sistema externo cuando el pago se aprueba se hace con un WEBHOOK SALIENTE del evento comprobante.aprobado cuyo destino es una acción (ej. «confirmar reserva» con {{pedido.referenciaExterna}}); si esa acción devuelve un mensaje listo (replyField), el cliente lo recibe. WEBHOOKS SALIENTES (panel: Integraciones → Acciones HTTP → Webhooks): avisan a un sistema externo de comprobantes aprobados o rechazados, cambios de estado de pedidos (pagado, cancelado, vencido, entregado), pagos de Mercado Pago, chats pasados a una persona o devueltos al bot y clientes nuevos; destino URL (POST firmado con HMAC, cabecera X-FlowApp-Signature) o una Acción HTTP; reintentos 1 min, 5 min, 30 min, 2 h; el mismo id de evento en cada reintento. EVENTO «comprobante.sin_validar»: se emite UNA sola vez por comprobante cuando lleva N minutos en PENDIENTE o EN_REVISION sin resolverse (N en Pagos, configurar_pagos {minutosAvisoSinValidar}, 3 por defecto); si al cumplirse el tiempo ya está aprobado, rechazado o ignorado no sale; no sale con el modo ausente encendido ni para comprobantes de más de 2 horas; tope de 20 por hora por negocio. Su carga suma comprobante.metodo, comprobante.pagador, comprobante.motivo (sin_captura | nombre_no_coincide | monto_distinto | sin_cliente | validador_sin_respuesta | otro), comprobante.minutosEsperando y clienteProbable {id, nombre, telefono} (el único chat que espera ese monto, o null); con destino Acción HTTP son variables: {{comprobante.id}}, {{comprobante.monto}}, {{comprobante.moneda}}, {{comprobante.metodo}}, {{comprobante.pagador}}, {{comprobante.motivo}}, {{clienteProbable.telefono}}. Sirve para avisar a otro sistema (por ejemplo una tarea programada de un asistente que abre una sesión por cada aviso): este evento reintenta solo sin respuesta o con 5xx, 2 veces como mucho (al minuto y a los 5 minutos), la acción corre sin sus reintentos propios, y ante 401/403 no reintenta y avisa al dueño por WhatsApp que el token no sirve. El token va en la CONEXIÓN (Bearer), cargado por enlace seguro: nunca por chat. Herramientas: listar_webhooks, configurar_webhook_saliente, eliminar_webhook, ver_eventos_webhook, reenviar_evento. El secreto de la firma solo se ve en el panel. Un negocio sin webhooks no ejecuta nada de esto. CREDENCIALES SIN CHAT: crear_enlace_conexion crea una conexión y devuelve un enlace de un solo uso (30 min) donde el dueño escribe la credencial; rotar_credencial hace lo mismo para cambiarla; crear_enlace_secreto_webhook deja ver una vez el secreto de la firma de un webhook. Nunca pidas ni escribas credenciales en el chat. La credencial de una conexión solo viaja al dominio de su URL base (o a sus «dominios permitidos»): una acción con otra dirección queda bloqueada. OAUTH2: una conexión puede usar OAuth2 client credentials (crear_enlace_conexion con tipoAuth OAUTH2, client id, urlToken y scope); FlowApp pide y renueva el token solo y el client secret se escribe por el enlace. FIRMA DE PETICIONES: crear_enlace_firma_conexion enciende la firma de una conexión (cabecera X-FlowApp-Signature, HMAC-SHA256) y deja ver su secreto una vez. API ENTRANTE: un sistema externo del negocio puede hablarle a FlowApp con una clave (panel: Integraciones → Acciones HTTP → API entrante): enviar mensajes, programar o cancelar recordatorios, consultar y mover pedidos, pasar un chat a una persona o devolverlo al agente, y etiquetar o mover en el CRM. generar_clave_api_entrante da un enlace donde el dueño ve la clave una sola vez; listar_claves_api_entrante muestra las claves y la referencia de la API; revocar_clave_api_entrante la corta al instante. La API respeta «no contactar», la ventana de 24 h de Meta y el ritmo anti-bloqueo, y lo que cambia por la API no vuelve a ejecutar acciones hacia afuera (evita bucles). EJECUTAR A PEDIDO DEL DUEÑO: ejecutar_accion_http corre una acción sin pasar por el agente (confirmar o cancelar una reserva, consultar algo); las que escriben piden confirmación con vista previa, y al cliente solo se le escribe si el dueño lo pide. ALCANCE: una acción puede limitarse a ciertos productos o anuncios (scope). PAGOS DE PEDIDOS CREADOS POR UNA ACCIÓN: el pago se acredita al pedido que el chat estaba cobrando o, si el cliente tiene uno solo posible, a ese; con más de uno y sin señal clara NO se adivina: el chat pasa a una persona y al aprobar el comprobante hay que indicar el pedido (aprobar_comprobante con `pedido`). Un pedido que venció hace poco sin pagos acepta el pago dentro de su plazo (createOrder.pagoTardioMin): se reabre y se avisa al sistema externo. Si la acción enlazada a un evento de pago responde error, se avisa al dueño por WhatsApp y el chat pasa a atención humana. AVISOS ENTRANTES (panel: Integraciones → Acciones HTTP → Avisos): cada conexión puede tener UNA URL que el sistema externo pega en su sección de webhooks; FlowApp valida la firma, no procesa dos veces el mismo aviso y hace lo que diga el mapeo evento → acciones (actualizar pedido por su referencia externa (estado, datos de envío o registrar lo pagado acumulado), enviar mensaje, programar o cancelar recordatorio, pasar a humano o devolver al bot, etiquetar o mover en CRM, o dejar una NOTA interna en el chat que el cliente no ve y el agente sí lee). crear_url_avisos da la URL y un enlace seguro para el secreto (verlo, o pegarlo con secretoExterno:true si lo da el otro sistema); configurar_mapeo_avisos define campos, firma y acciones con {{aviso.campo}} (si el sistema manda la firma en una cabecera y el timestamp en otra, usa el modo HMAC_TIMESTAMP_CABECERA; el id único del aviso también puede leerse de una cabecera con cabeceraId); probar_mapeo_avisos simula sin ejecutar; ver_avisos_recibidos muestra la configuración y el registro. Nace apagada. Un cambio causado por un aviso no se le avisa de vuelta al mismo sistema. Es lo contrario de la API entrante: ahí el sistema externo llama ruta por ruta con una clave; aquí solo pega una dirección. CATÁLOGO DE INTEGRACIONES (panel: Integraciones → Acciones HTTP → Catálogo): paquetes listos que publica FlowApp (por ejemplo WooCommerce, Hotmart o «Make / Zapier / n8n» para llegar a Google Sheets y otras apps), con logo, categoría, versión y una guía «Cómo conectarla» en lenguaje simple (campo comoConectarla de ver_catalogo_integraciones y `guia` al instalar): sigue esa guía paso a paso con el dueño. ver_catalogo_integraciones los lista con su estado en este negocio; instalar_integracion instala o actualiza (siempre vista previa primero; las acciones nuevas nacen sin acceso del agente, los webhooks apagados y la conexión sin credencial); desinstalar_integracion borra solo lo que la instalación creó; probar_integracion corre todas las acciones de una conexión contra el entorno de prueba (sin entorno de prueba solo ejecuta las consultas y simula lo que escribe). Orden recomendado tras instalar: credencial por enlace, probar_integracion, y recién entonces dar acceso al agente y encender los webhooks. COPIA DE INTEGRACIONES: exportar_integracion genera un manifiesto JSON (sin credenciales) de conexiones y acciones; importar_integracion lo aplica en este u otro negocio, emparejando por nombre, SIEMPRE con vista previa primero (previsualizar:true) y aplicando solo tras la confirmación del dueño. En el panel: Integraciones → Acciones HTTP → «Exportar» / «Importar». Úsalo como respaldo antes de cambios grandes y para pasar una integración de un negocio de prueba al real. REGISTRO Y ALERTAS: ver_logs_accion_http lista las ejecuciones con filtros (acción, cliente, estado, origen, fechas, entorno) y qué se envió y qué respondió el sistema externo; leer_conversacion trae en cada turno `accionesHttp` con lo que mandó el agente. configurar_alertas_http enciende el aviso por WhatsApp al dueño cuando una acción falla N veces seguidas o recibe 401/403 (apagado por defecto: recomiéndalo cuando el negocio tenga integraciones en uso). LÍMITES: cada acción puede tener un tope por minuto y por cliente al día (maxPerMinute, maxPerCustomerDay); al pasarlo queda «BLOCKED» y el agente deja de insistir. ENTORNO DE PRUEBA: cada conexión puede tener una dirección y una credencial de prueba (se escriben solo en el panel) y un interruptor (editar_conexion_http useTest) que manda todas sus acciones a prueba; esas ejecuciones quedan marcadas «prueba» y no cuentan para las alertas. Si el dueño va a probar una integración nueva, sugiérele encender el entorno de prueba y apagarlo al terminar. HISTORIAL DE CAMBIOS: toda alta, edición, borrado o restauración de una acción o conexión queda guardada con autor (Panel · nombre, Copiloto, MCP) y campos cambiados; ver_historial_integracion la muestra y restaurar_version vuelve a una versión (la credencial nunca se guarda ni se restaura); en el panel: menú de la fila → «Historial». Si el dueño dice que una integración dejó de funcionar tras un cambio, mira primero el historial. En un mismo turno el agente no repite la misma acción con los mismos datos, pero sí puede llamarla con datos distintos (otra fecha), hasta 3 acciones por turno. La respuesta queda aplanada en variables {{api.status}}, {{api.body}}, {{api.<campo>.<subcampo>}} (responseVar cambia el prefijo). Se usan en TRES lugares: (1) FLUJOS, bloque «Petición HTTP» (http-request, salidas success/error); (2) ENTREGA DEL PRODUCTO, digitalDelivery.assignmentMode 'HTTP_ACTION' + httpActionId: al confirmar el pago se llama a la API y el mensaje de entrega usa {api.campo}; si la API falla el cliente recibe 'un asesor te lo envía', el dueño un aviso con el error y la venta queda en entrega manual; no se genera dos veces para la misma venta. TIENDA WEB: un producto «Generar por API» con entrega por correo encendida SÍ es elegible en la tienda; en una compra web la acción se ejecuta antes del correo (una sola vez por venta, el WhatsApp reutiliza esa respuesta) y el correo lleva lo que devuelve. Si la acción es obligatoria y falla, ese producto no va en el correo y queda para entrega manual. ACCIÓN COMO EXTRA (digitalDelivery.httpActionOptional, por producto, apagada por defecto; panel: editar producto → Entrega del acceso → «Si la acción falla, entregar igual el mensaje»): úsala cuando el mensaje ya entrega el producto (links fijos) y la acción solo suma algo más (un enlace de activación, una licencia de regalo). Encendida: si la acción falla, no responde en 8 segundos o el producto no tiene acción, el cliente recibe igual el mensaje de entrega y los mensajes adicionales SIN los párrafos que usan variables de la acción (un párrafo es el texto entre líneas en blanco, por eso el extra va en su propio párrafo), la venta queda entregada, el chat no pasa a una persona y el dueño recibe un aviso de que faltó el extra; con ella los mensajes adicionales también resuelven {api.campo} y reenviar_entrega vuelve a funcionar sin ejecutar la acción. NO la recomiendes cuando la acción es la que CREA el acceso (licencia, cuenta): ahí debe quedar apagada. No la enciendas por tu cuenta: solo si el dueño lo pide; (3) AGENTE IA: una acción con agentEnabled se vuelve la herramienta accion_<slug> (agentDescription = cuándo usarla; agentParams = datos que pide al cliente; oncePerCustomer = una vez por cliente, p. ej. una licencia demo); CUÁNDO ofrecerla lo decide el prompt del dueño, no el sistema. SUBIR ARCHIVOS DESDE CLAUDE.AI: las imágenes o archivos que el dueño pega en el chat de Claude NO llegan a FlowApp; usa crear_enlace_subida {productId} y dale el enlace (30 min) para que los suba ahí; luego configúralos. Herramientas: listar_acciones_http, probar_accion_http (llama a la API real), crear_accion_http / editar_accion_http (edición PARCIAL: solo lo que mandas cambia; sin credenciales en headers), liberar_accion_http (vuelve a permitir una acción 'una vez por cliente' a un cliente; reiniciar_conversacion también la libera). Si el agente recibe bloqueado:true es que esa acción ya se usó con el cliente y sigue la regla del prompt del dueño. El panel tiene «Importar cURL» y «Probar». Historial de ejecuciones en Integraciones → Acciones HTTP → Ejecuciones (secretos enmascarados). ARCHIVOS: se puede subir y enviar cualquier archivo pdf, xml, xls/xlsx, doc/docx, zip, rar, 7z, txt, csv o pptx (hasta 100 MB; imagen/video/audio hasta 50 MB) desde Recursos, respuestas rápidas, campañas, recordatorios, flujos (bloque Enviar documento), presentación y entrega del producto, tienda y el chat; el cliente lo recibe como documento descargable con su nombre. En Meta solo txt/xls/xlsx/doc/docx/ppt/pptx/pdf viajan como documento; zip/rar/7z/csv/xml se envían como enlace. El agente IA ve los archivos que manda el cliente como '[el cliente envió un archivo: nombre]' (no los abre) y puede enviar los del producto con enviar_multimedia. PESTAÑA RECURSOS del chat (junto a Contacto/Respuestas/Notas): lista la BIBLIOTECA de multimedia del negocio — archivos de productos + multimedia de recordatorios (generales y por producto), banner y mensajes adicionales de presentación y mensajes post-venta — con su origen, filtro por producto y buscador; el asesor la envía al cliente con un clic, con o sin su descripción (al enviarla, el panel resuelve las variantes {a|b} y {nombre}); la misma biblioteca se consulta por aquí con listar_recursos. AVISOS AL DUEÑO: cuando el agente deriva a humano (consulta sin respuesta, negociación, reclamo, pago, flujo, campaña) y cuando un cliente escribe en un chat en atención humana, el dueño recibe un WhatsApp con el link directo al chat (flowapp.pe/conversaciones?id=…). TOMAR EL CONTROL DE UN CHAT DESDE AQUÍ (lo mismo que hace el asesor en el panel): leer_conversacion (trae el id de cada mensaje) → enviar_mensaje_cliente (texto y/o imagen/video/audio/archivo por URL, citando con citarMensajeId; por defecto pasa el chat a atención humana) o enviar_respuesta_rapida (/comando con sus acciones) o reenviar_entrega (vuelve a mandar la entrega configurada del producto, sin venta nueva; en el panel es el botón «Reenviar entrega» de la pestaña Contacto del chat) o reaccionar_mensaje (emoji) → programar_recordatorio_cliente para un seguimiento a una hora → al terminar, atencion_humana {activar:false} REACTIVA el bot (si no, el agente IA no vuelve a responderle). Reactivar el bot (desde el panel, con BOT <número> por WhatsApp o con atencion_humana) limpia la derivación: el agente retoma con lo que respondió el asesor y NO vuelve a derivar por el mismo motivo (solo si el cliente pide una persona o hay un problema nuevo). atencion_humana {activar:true} pausa el bot sin escribir. iniciar_conversacion abre un chat con un número nuevo (solo tras confirmación; en Meta no se puede sin plantilla). reiniciar_conversacion borra el historial (irreversible, solo tras confirmación). Límites automáticos de los envíos del copiloto: nunca a clientes noContactar; en Meta solo dentro de la ventana de 24 h desde el último mensaje del cliente (fuera de ella usa un recordatorio o campaña con plantilla); ritmo anti-bloqueo igual al de los recordatorios (tope por hora y separación entre clientes distintos; si devuelve reintentarEnSeg, espera). La firma del negocio se agrega sola a cada mensaje. Escribe como una persona del negocio: corto, una idea y una pregunta; precios, pagos y enlaces SOLO de ver_producto/ver_configuracion/ver_tienda, nunca inventados.",
   "- CONVERSACIONES (/conversaciones): la lista del panel busca y filtra en TODO el historial del negocio (nombre, teléfono, etapa, etiqueta, anuncio) con scroll infinito, y los mensajes de cada chat se cargan por tramos (los más recientes primero, «Cargar anteriores» arriba). En móvil: lista → chat (atrás vuelve a la lista) → herramientas en hoja inferior (Contacto, Respuestas, Notas, Destacados, Recursos); el menú ⋯ del chat tiene Mensajes destacados, Fijar, Marcar favorito, Etiquetas, Recordatorio, No contactar, Fondo, Reiniciar y Eliminar; escribir en un chat con el bot activo toma el control automáticamente.\n" +
   "- BÚSQUEDA EN GOOGLE DRIVE (entrega): si la entrega de un producto digital (digitalDelivery.instructions / followupMessages) trae links de carpetas públicas de Drive, el servidor arma un ÍNDICE EN MEMORIA por producto (nombres, rutas, tamaños; nada en la base; se rehace al reiniciar, cada 12 h y cuando cambian los links; tope 30 000 entradas: packs enormes quedan 'parcial' y lo que falta se busca en vivo). El agente busca en TODOS los niveles con búsqueda aproximada (tool buscar_en_drive: mayúsculas, tildes, orden y errores pequeños no importan), lista carpetas paginadas (carpetaId + offset), saca UNA muestra directa (obtener_muestra: un archivo suelto, nunca carpeta; clasifica la coincidencia exacta/parcial/débil con `puntaje` 0-1 y NO da por encontrado lo débil —solo parecido de letras, ej. 'metallica' ≈ 'medallita'—: responde encontrado:false con `sugerencias` de carpetas/categorías cercanas; `minCoincidencia` ajusta el umbral, default parcial) y adjunta archivos pequeños (enviar_archivo_drive). Qué comparte antes/después del pago lo escribe el dueño en el PROMPT del agente (Agente → prompt/reglas o configurar_agente), sin reglas fijas; PERO el SISTEMA, por su cuenta, retira cualquier link de CARPETA de la entrega que el bot intente mandar a un cliente que no compró (deja nota 🔒 en el chat); si VARIOS productos comparten carpetas (el mismo contenido vendido con distinto ángulo), basta con haber comprado UNO para que esas carpetas pasen; las carpetas de muestra que el dueño puso en la ficha, FAQs, objeciones o recordatorios del producto siempre pasan, y los links de archivos sueltos no se tocan. Con resultados de Drive en el turno, el agente NO deriva por CONSULTA. Requiere carpetas 'cualquiera con el enlace' y la API key de Google de la plataforma (ver_configuracion → driveBusqueda muestra el estado del índice por producto; no la configura el dueño). El dueño prueba aquí con buscar_en_drive / obtener_muestra (reindexar=true fuerza el índice). Comillas: el sistema decodifica entidades HTML (&quot;) en mensajes entrantes y salientes. ADJUNTOS DE DRIVE, dos reglas del sistema: (1) antes de adjuntar un .mp4/.m4v/.3gp/.m4a revisa su formato REAL (no solo la extensión): si el video no es MP4 con H.264 (ej. un MOV o un HEVC/H.265 renombrado a .mp4, que muchos celulares y el panel no reproducen) o el audio no es AAC, NO lo adjunta y el agente lo manda por link; la solución de fondo es volver a exportar ese archivo en MP4 H.264. (2) Un mismo archivo de Drive no se adjunta dos veces al mismo cliente: si el agente lo vuelve a pedir (ej. el cliente dice 'no carga'), el sistema manda el link del archivo en su lugar.",

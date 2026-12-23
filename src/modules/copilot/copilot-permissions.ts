@@ -16,6 +16,8 @@ type Args = Record<string, unknown>;
 
 /** Solo leen: nunca piden confirmación. */
 const READ_TOOLS = new Set([
+  // Simulador: conversa con el agente en el chat de prueba; no envía nada ni guarda datos del negocio.
+  "simular_conversacion", "ver_simulacion",
   "listar_productos", "ver_producto", "previsualizar_ficha", "ver_configuracion", "ver_crm", "ver_respuestas_rapidas",
   "ver_tienda", "ver_links_compra", "listar_campanas_correo", "previsualizar_audiencia_correo", "ver_cupones", "ver_metricas", "listar_ventas",
   "listar_comprobantes", "listar_pedidos", "listar_conversaciones", "leer_conversacion", "ver_cliente", "buscar_agencias",
