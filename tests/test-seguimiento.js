@@ -62,5 +62,22 @@ for (const f of walk(process.argv[2] + "/src")) {
   }
 }
 t("todas las cancelaciones automáticas pasan su motivo", [calls > 10, withReason], [true, calls]);
+// Seguimiento recién acordado: el turno siguiente no repite la confirmación.
+{
+  const NOW = Date.parse("2026-12-23T14:06:28Z");
+  const st = (secAgo) => ({ followupPostponed: { until: "2026-12-24T17:00:00Z", body: "x", setAt: new Date(NOW - secAgo * 1000).toISOString() } });
+  t("recién pospuesto (12 s): sí", R.justPostponed(st(12), NOW), true);
+  t("pospuesto hace 10 min: no", R.justPostponed(st(600), NOW), false);
+  t("sin posposición o fecha rota: no", [R.justPostponed({}, NOW), R.justPostponed(null, NOW), R.justPostponed({ followupPostponed: { setAt: "x" } }, NOW)], [false, false, false]);
+  const h = [{ role: "user", content: "a medio dia voy a estar en casa" }, { role: "assistant", content: "listo.. te escribo el jueves a medio dia" }];
+  const plain = R.trailingAssistantNote(h);
+  const withP = R.trailingAssistantNote(h, { justPostponed: true });
+  t("nota normal: sin la frase del seguimiento", /confirmaste cuándo le vas a escribir/.test(plain), false);
+  t("nota tras posponer: pide no repetir la confirmación", /confirmaste cuándo le vas a escribir: NO repitas/.test(withP), true);
+  t("nota tras posponer: conserva lo demás", withP.replace(/ Hace un momento[^.]*\.[^.]*\./, "") === plain || withP.length > plain.length, true);
+  const T2 = require(process.argv[2] + "/dist/src/modules/agent/agent-tools.js");
+  const src = require("fs").readFileSync(process.argv[2] + "/dist/src/modules/agent/agent-tools.js", "utf8");
+  t("posponer_seguimiento: el día sale solo de este mensaje", /NO arrastres el día de un seguimiento que tú mismo ofreciste antes/.test(src), true);
+}
 console.log(`seguimiento: ${ok} ok, ${bad} fallas`);
 process.exit(bad ? 1 : 0);

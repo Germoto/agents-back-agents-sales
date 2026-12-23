@@ -170,18 +170,29 @@ export function repeatsRecentBotText(text: string, history: ChatMessage[]): bool
   return recentBotTexts(history, 6).some((t) => comparableText(t) === mine);
 }
 
+/** ¿El seguimiento se acordó hace menos de 3 minutos? (el turno anterior, no una promesa vieja). */
+export function justPostponed(state: { followupPostponed?: { setAt?: string } | null } | null | undefined, now: number = Date.now()): boolean {
+  const at = state?.followupPostponed?.setAt ? new Date(state.followupPostponed.setAt).getTime() : NaN;
+  return Number.isFinite(at) && now - at >= 0 && now - at < 3 * 60_000;
+}
+
 /**
  * Nota del turno que corre porque el cliente escribió mientras el bot respondía. Cita el
  * último texto del bot para que el modelo no lo repita; sin texto (solo multimedia) queda
  * la nota de siempre.
  */
-export function trailingAssistantNote(history: ChatMessage[]): string {
+export function trailingAssistantNote(history: ChatMessage[], opts: { justPostponed?: boolean } = {}): string {
   const last = recentBotTexts(history, 1)[0];
   if (!last) return TRAILING_ASSISTANT_NOTE;
   const quoted = last.length > 300 ? `${last.slice(0, 300)}…` : last;
+  // El turno anterior acaba de acordar cuándo se le escribe: repetirlo suena a robot
+  // (pasó en prod: dos mensajes seguidos con «te escribo el jueves a mediodía»).
+  const postponed = opts.justPostponed
+    ? " Hace un momento ya le confirmaste cuándo le vas a escribir: NO repitas esa confirmación ni vuelvas a posponer el seguimiento, salvo que el cliente haya pedido OTRO momento en sus últimos mensajes."
+    : "";
   return (
     "[Sistema: el cliente escribió sus últimos mensajes MIENTRAS respondías, así que tu última respuesta no los tuvo en cuenta. " +
-    `Tu último mensaje fue: «${quoted}». NO lo repitas ni lo digas con otras palabras. ` +
+    `Tu último mensaje fue: «${quoted}». NO lo repitas ni lo digas con otras palabras.${postponed} ` +
     `Si el cliente hizo una PREGUNTA, respóndela siempre en un mensaje corto, aunque creas que tus mensajes anteriores ya lo dicen. ` +
     `Solo si NO preguntó nada y ya está todo cubierto, contesta exactamente ${NO_REPLY_TOKEN} (sin nada más).]`
   );
@@ -1141,7 +1152,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
   // después de las notas de sistema, para que sea el último mensaje de la petición.
   const trailingAssistant = history.length > 0 && history[history.length - 1].role === "assistant";
   if (trailingAssistant) {
-    messages.push({ role: "user", content: trailingAssistantNote(history) });
+    messages.push({ role: "user", content: trailingAssistantNote(history, { justPostponed: justPostponed(ctx.state) }) });
     console.log(`[agent] historial termina en el bot (cliente escribió durante la respuesta): nota de cierre convo=${ctx.conversationId}`);
   }
 
