@@ -6,6 +6,7 @@
  */
 
 import { purgeOldStoreVisitors } from "./store-visitor.service";
+import { sendJourneyToMeta } from "./store-journey.service";
 import cron from "node-cron";
 import { purgeOldStoreEvents, recheckStoreOrdersInReview } from "./storefront.service";
 import { processStoreEmails } from "./storefront-email.service";
@@ -25,6 +26,8 @@ export function startStorefrontWorker() {
       const mails = await processStoreEmails();
       if (mails) console.log(`[store-email] enviados ${mails}`);
       if (mails) await reconcileCampaigns();
+      // Recorrido de la tienda a Meta (solo negocios que lo encendieron).
+      await sendJourneyToMeta();
       // Purga diaria de eventos de analítica (> 180 días).
       const day = new Date().toISOString().slice(0, 10);
       if (day !== lastPurgeDay) {

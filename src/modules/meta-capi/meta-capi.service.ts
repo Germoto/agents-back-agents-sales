@@ -35,6 +35,8 @@ export async function getMetaCapiConfig(companyId: string) {
     pixelEnabled: config?.pixelEnabled ?? false,
     // Reportar también ventas de clientes sin clic de anuncio guardado.
     reportWithoutClick: config?.reportWithoutClick ?? false,
+    // Enviar a Meta el recorrido de la tienda (visitas, carrito, checkout, videos).
+    storeJourney: config?.storeJourney ?? false,
     // Diagnóstico del último intento (para no depurar a ciegas desde el panel).
     lastAttemptAt: config?.lastAttemptAt ?? null,
     lastResult: config?.lastResult ?? null,
@@ -51,6 +53,7 @@ export async function updateMetaCapiConfig(
     testEventCode?: string | null;
     pixelEnabled?: boolean;
     reportWithoutClick?: boolean;
+    storeJourney?: boolean;
   },
 ) {
   const existing = await prisma.metaCapiConfig.findUnique({ where: { companyId }, select: { id: true, accessToken: true } });
@@ -66,6 +69,7 @@ export async function updateMetaCapiConfig(
     testEventCode: data.testEventCode?.trim() || null,
     ...(data.pixelEnabled !== undefined ? { pixelEnabled: data.pixelEnabled } : {}),
     ...(data.reportWithoutClick !== undefined ? { reportWithoutClick: data.reportWithoutClick } : {}),
+    ...(data.storeJourney !== undefined ? { storeJourney: data.storeJourney } : {}),
     // Keep-if-empty: la key guardada se conserva salvo que tipeen una nueva.
     ...(typedToken ? { accessToken: encryptCredential(typedToken) } : {}),
   };

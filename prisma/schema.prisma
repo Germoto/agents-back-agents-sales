@@ -475,6 +475,9 @@ model MetaCapiConfig {
   // Reportar también las ventas de clientes SIN clic de anuncio guardado (solo
   // teléfono cifrado + pageId; Meta atribuye si tocó un anuncio en los últimos 7 días).
   reportWithoutClick Boolean @default(false)
+  // Recorrido de la tienda a Meta (visitas, vistas de producto, carrito, checkout, videos)
+  // por Conversions API con el mismo event_id del píxel. Apagado por defecto.
+  storeJourney  Boolean   @default(false)
   // Diagnóstico del último intento de envío (visible en la card del panel).
   lastAttemptAt DateTime?
   lastResult    String?
@@ -2260,12 +2263,24 @@ model StoreEvent {
   // Link de compra abierto (eventos LINK_OPEN).
   linkId     String?  @db.Uuid
   sessionId  String
+  /// Recorrido: visitante (id de StoreVisitor) y cliente, cuando ya se conocen.
+  visitorId  String?
+  customerId String?  @db.Uuid
+  /// Mismo id que usa el píxel en el navegador: Meta no cuenta el evento dos veces.
+  eventId    String?
+  /// Detalle del evento: {url, method, title, index}.
+  meta       Json?
+  /// Envío a la Conversions API: null (no se envía) | PENDING | SENT | FAILED | SKIPPED.
+  capiStatus String?
   createdAt  DateTime @default(now())
   company    Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
 
   @@index([companyId, createdAt])
   @@index([companyId, type, createdAt])
   @@index([campaignId])
+  @@index([companyId, customerId, createdAt])
+  @@index([companyId, visitorId])
+  @@index([capiStatus, createdAt])
 }
 
 /// Visitante de la tienda web: de dónde llegó (anuncio, clic de Meta, utm). Se liga al

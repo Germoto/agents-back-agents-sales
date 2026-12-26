@@ -20,6 +20,8 @@ const updateSchema = z.object({
   pixelEnabled: z.boolean().optional(),
   // Reportar también ventas de clientes sin clic de anuncio (apagado por defecto).
   reportWithoutClick: z.boolean().optional(),
+  // Enviar el recorrido de la tienda a Meta (apagado por defecto).
+  storeJourney: z.boolean().optional(),
 });
 
 const router = Router();

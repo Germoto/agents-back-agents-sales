@@ -30,6 +30,7 @@ import { listStoreEmails, sendStoreTestEmail, subscribeToStore, unsubscribeByTok
 import { cancelCampaign, createCampaign, deleteCampaign, duplicateCampaign, getCampaign, listCampaigns, listEmailTags, previewAudience, searchEmailContacts, sendCampaignTest, startCampaign, updateCampaign } from "./storefront-campaigns.service";
 import { prisma } from "../../lib/prisma";
 import { recordStoreVisit, type StoreVisitInput } from "./store-visitor.service";
+import { customerStoreJourney } from "./store-journey.service";
 
 // ---------------- Público ----------------
 
@@ -81,8 +82,8 @@ export async function storeReceiptController(req: Request, res: Response) {
 }
 
 export async function storeEventsController(req: Request, res: Response) {
-  const body = req.body as { sessionId: string; events: { type: string; productId?: string | null; campaignId?: string | null }[] };
-  return res.json(await recordStoreEvents(String(req.params.slug), body.sessionId, body.events));
+  const body = req.body as { sessionId: string; visitorId?: string | null; events: { type: string; productId?: string | null; campaignId?: string | null; eventId?: string | null; meta?: unknown }[] };
+  return res.json(await recordStoreEvents(String(req.params.slug), body.sessionId, body.events, body.visitorId ?? null));
 }
 
 /** Visita a la tienda: guarda de dónde llegó (anuncio, clic de Meta, utm). */
@@ -162,6 +163,11 @@ export async function deleteCouponController(req: Request, res: Response) {
 export async function storeMetricsController(req: Request, res: Response) {
   const q = req.query as { days?: string; from?: string; to?: string; productId?: string };
   return res.json(await storeMetrics(req.user!.companyId, { days: q.days ? Number(q.days) : undefined, from: q.from, to: q.to, productId: q.productId ?? null }));
+}
+
+/** Recorrido de un cliente en la tienda (línea de tiempo de su ficha). */
+export async function customerJourneyController(req: Request, res: Response) {
+  return res.json(await customerStoreJourney(req.user!.companyId, String(req.params.id)));
 }
 
 export async function deleteStoreOrderController(req: Request, res: Response) {

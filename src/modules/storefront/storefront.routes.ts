@@ -7,6 +7,7 @@ import { validate } from "../../middlewares/validate";
 import { approveStoreOrderSchema, campaignAudiencePreviewSchema, campaignIdParamsSchema, campaignStartSchema, campaignTestSchema, couponIdParamsSchema, createCampaignSchema, createCouponSchema, emailContactsQuerySchema, rejectStoreOrderSchema, storeEmailTestSchema, storeEmailsQuerySchema, updateCampaignSchema, updateCouponSchema, storeMetricsQuerySchema, storeOrderParamsSchema, storeOrdersQuerySchema, updateStorefrontConfigSchema } from "./storefront.schemas";
 import {
   approveStoreOrderController,
+  customerJourneyController,
   deleteStoreOrderController,
   cancelCampaignController,
   campaignTestController,
@@ -65,6 +66,8 @@ router.post("/email-campaigns/:id/test", validate({ params: campaignIdParamsSche
 router.post("/email-campaigns/:id/start", validate({ params: campaignIdParamsSchema, body: campaignStartSchema }), asyncHandler(startCampaignController));
 router.post("/email-campaigns/:id/cancel", validate({ params: campaignIdParamsSchema }), asyncHandler(cancelCampaignController));
 router.get("/metrics", validate({ query: storeMetricsQuerySchema }), asyncHandler(storeMetricsController));
+// Recorrido de un cliente en la tienda (pestaña «Tienda» de su ficha).
+router.get("/customers/:id/journey", validate({ params: campaignIdParamsSchema }), asyncHandler(customerJourneyController));
 router.get("/orders", validate({ query: storeOrdersQuerySchema }), asyncHandler(listStoreOrdersController));
 // Pedidos Yape/Plin: aprobar (crea el comprobante y entrega) o rechazar.
 router.post("/orders/:id/approve", validate({ params: storeOrderParamsSchema, body: approveStoreOrderSchema }), asyncHandler(approveStoreOrderController));

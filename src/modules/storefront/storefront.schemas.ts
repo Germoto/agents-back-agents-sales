@@ -248,8 +248,17 @@ export const storeVisitSchema = z.object({
 // POST /:slug/events (analítica ligera, lote)
 export const storeEventsSchema = z.object({
   sessionId: z.string().trim().min(4).max(64),
+  // Visitante (cookie propia): une los eventos con su anuncio y, luego, con el cliente.
+  visitorId: z.string().trim().max(64).optional().nullable(),
   events: z
-    .array(z.object({ type: z.string().trim().min(2).max(20), productId: z.string().uuid().optional().nullable(), campaignId: z.string().uuid().optional().nullable() }))
+    .array(z.object({
+      type: z.string().trim().min(2).max(20),
+      productId: z.string().uuid().optional().nullable(),
+      campaignId: z.string().uuid().optional().nullable(),
+      // Mismo id que el píxel usó en el navegador (para no contar doble en Meta).
+      eventId: z.string().trim().max(64).optional().nullable(),
+      meta: z.record(z.string(), z.union([z.string().max(500), z.number()])).optional().nullable(),
+    }))
     .min(1)
     .max(20),
 });

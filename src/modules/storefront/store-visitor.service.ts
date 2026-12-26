@@ -238,6 +238,8 @@ export async function linkVisitorToCustomer(
     const v = await prisma.storeVisitor.update({ where: { id: found.id }, data: patch, select: VISITOR_SELECT });
     const origin = currentOrigin(v);
     if (origin.adId) await stampCustomerOrigin(companyId, customerId, origin.adId, origin.utmCampaign);
+    // Lo que hizo antes de identificarse pasa a su ficha (recorrido en la tienda).
+    await prisma.storeEvent.updateMany({ where: { companyId, visitorId: v.id, customerId: null }, data: { customerId } }).catch(() => undefined);
     return mergeWebClient(client, v);
   } catch (err) {
     console.warn("[storefront] no se ligó el visitante al cliente:", err instanceof Error ? err.message : err);

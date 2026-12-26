@@ -45,6 +45,7 @@ import { claimPayment, matchPayments, updatePaymentStatus } from "../public-paym
 import type { AiSettings } from "../../lib/ai-providers";
 import { reportStorePurchase, storePixelId, type StoreWebClient } from "../meta-capi/meta-capi.service";
 import { linkVisitorToCustomer } from "./store-visitor.service";
+import { journeyRows, journeyToMeta, recordServerEvent, storeAdFunnel, visitorContext, type JourneyEventInput } from "./store-journey.service";
 import { signDownloadToken } from "../../lib/jwt";
 import {
   cancelOrderEmails,
@@ -2388,6 +2389,8 @@ export async function submitStoreReceipt(
   });
 
   void cancelOrderEmails(order.id, "El comprador confirmó su pago");
+  // Recorrido: este paso separa a quien solo llenó el formulario de quien dijo «ya pagué».
+  void recordServerEvent({ companyId, type: "RECEIPT_SENT", order, meta: { method: payMethod ?? "YAPE", ...(input.mediaUrl ? { title: "con captura" } : {}) } });
 
   // 2) Matching inmediato.
   const approved = await tryMatchStoreOrder(order.id);
@@ -2559,30 +2562,25 @@ export async function deliveryFileLinks(companyId: string, productIds: string[],
 // ---------------------------------------------------------------------------
 
 export const STORE_EVENT_TYPES = ["VIEW", "PRODUCT_VIEW", "ADD_TO_CART", "CHECKOUT", "WA_CLICK", "PURCHASE", "DOWNLOAD", "RESOURCE_VIEW", "EMAIL_CLICK"] as const;
+// Los pasos nuevos del recorrido (videos, clic en «Comprar», método de pago, pago confirmado)
+// se guardan igual, pero no entran en los contadores de arriba: los lee el recorrido.
 export type StoreEventType = (typeof STORE_EVENT_TYPES)[number];
 const STORE_EVENT_RETENTION_DAYS = 180;
 
 /** Eventos enviados por el navegador (lote). Ignora tipos desconocidos; PURCHASE solo lo escribe el backend. */
-export async function recordStoreEvents(slug: string, sessionId: string, events: { type: string; productId?: string | null; campaignId?: string | null }[]) {
+export async function recordStoreEvents(slug: string, sessionId: string, events: JourneyEventInput[], visitorKey?: string | null) {
   const { company } = await resolveStore(slug);
   const sid = sessionId.trim().slice(0, 64);
   if (!sid) return { ok: true, saved: 0 };
-  const rows = events
-    .filter((e) => (STORE_EVENT_TYPES as readonly string[]).includes(e.type) && e.type !== "PURCHASE" && e.type !== "DOWNLOAD")
-    .slice(0, 20)
-    .map((e) => ({ companyId: company.id, type: e.type, productId: e.productId || null, campaignId: e.campaignId || null, sessionId: sid }));
+  // Con visitante conocido, cada evento queda ligado a su anuncio y, si ya compró o dejó su número, a su ficha.
+  const [who, toMeta] = await Promise.all([visitorContext(company.id, visitorKey), journeyToMeta(company.id)]);
+  const rows = journeyRows(company.id, sid, events, { ...who, toMeta });
   if (rows.length) await prisma.storeEvent.createMany({ data: rows });
   return { ok: true, saved: rows.length };
 }
 
 async function recordPurchaseEvent(order: StoreOrderRow) {
-  const web = ((order.metadata ?? {}) as { web?: { sessionId?: string | null } }).web;
-  const sessionId = web?.sessionId || `order:${order.id}`;
-  await prisma.storeEvent
-    .createMany({
-      data: orderProductIds(order).map((productId) => ({ companyId: order.companyId, type: "PURCHASE", productId, orderId: order.id, sessionId })),
-    })
-    .catch(() => undefined);
+  await recordServerEvent({ companyId: order.companyId, type: "PURCHASE", order, productIds: orderProductIds(order) });
 }
 
 /** Purga eventos antiguos (worker, una vez al día). */
@@ -2623,7 +2621,8 @@ export async function storeMetrics(companyId: string, opts: StoreMetricsOpts | n
     // Con filtro de producto solo cuentan los eventos de ese producto (las visitas = sesiones que lo vieron).
     if (productId && e.productId !== productId) continue;
     sessions.add(e.sessionId);
-    const t = e.type as StoreEventType;
+    // Reproducir un video (principal o muestra) cuenta como muestra vista, igual que antes.
+    const t = (e.type === "VIDEO_PLAY" || e.type === "SAMPLE_PLAY" ? "RESOURCE_VIEW" : e.type) as StoreEventType;
     if (t in count) count[t] += 1;
     if (t === "PURCHASE") buyers.add(e.sessionId);
     if (e.productId) {
@@ -2701,6 +2700,8 @@ export async function storeMetrics(companyId: string, opts: StoreMetricsOpts | n
     pendientes: { pedidos: pending.length, monto: Number(pendMonto.toFixed(2)), montoText: money(pendMonto) },
     conversion: visitas > 0 ? Number(((buyers.size / visitas) * 100).toFixed(1)) : null,
     embudo,
+    // Por anuncio (solo visitas con visitante conocido): visitas → carrito → checkout → confirmó → compra.
+    porAnuncio: productId ? [] : await storeAdFunnel(companyId, since, until).catch(() => []),
     porProducto: [...byProduct.entries()]
       .map(([pid, m]) => ({ productId: pid, name: nameOf.get(pid) ?? "(producto eliminado)", ...m }))
       .sort((a, b) => b.compras - a.compras || b.vistas - a.vistas)
