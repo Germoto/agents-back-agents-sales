@@ -151,19 +151,25 @@ function round2(n: number): number {
  *  - "unavailable": Mercado Pago no respondió o falló (se ofrece el pago al número).
  */
 export class MpYapeError extends Error {
-  constructor(public kind: "input" | "unavailable", message: string) {
+  constructor(
+    public kind: "input" | "unavailable",
+    message: string,
+    /** En qué llamada falló y qué respondió Mercado Pago (para el diagnóstico; no se le muestra al comprador). */
+    public step: "token" | "pago" = "token",
+    public httpStatus: number = 0,
+  ) {
     super(message);
   }
 }
 
-async function yapeFetch<T>(url: string, init: RequestInit): Promise<T> {
+async function yapeFetch<T>(step: "token" | "pago", url: string, init: RequestInit): Promise<T> {
   let res: Response;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 20_000);
   try {
     res = await fetch(url, { ...init, signal: ctrl.signal });
   } catch (err) {
-    throw new MpYapeError("unavailable", err instanceof Error ? err.message : "sin respuesta");
+    throw new MpYapeError("unavailable", err instanceof Error ? err.message : "sin respuesta", step, 0);
   } finally {
     clearTimeout(timer);
   }
@@ -175,22 +181,24 @@ async function yapeFetch<T>(url: string, init: RequestInit): Promise<T> {
     body = null;
   }
   if (!res.ok) {
-    const message = (body as { message?: string } | null)?.message ?? `HTTP ${res.status}`;
+    const b = body as { message?: string; error?: string; cause?: Array<{ code?: unknown; description?: string }> } | null;
+    const cause = Array.isArray(b?.cause) && b.cause.length ? ` [${b.cause.map((c) => `${c.code ?? ""} ${c.description ?? ""}`.trim()).join("; ")}]` : "";
+    const message = `${b?.message ?? b?.error ?? `HTTP ${res.status}`}${cause}`.slice(0, 300);
     // 401/403 es un problema de credenciales del negocio, no del comprador.
     const kind = res.status >= 500 || res.status === 429 || res.status === 401 || res.status === 403 ? "unavailable" : "input";
-    throw new MpYapeError(kind, message);
+    throw new MpYapeError(kind, message, step, res.status);
   }
   return body as T;
 }
 
 /** Token de un solo uso para cobrar con Yape: celular + código de aprobación de la app. */
 export async function mpCreateYapeToken(publicKey: string, input: { phone: string; otp: string; requestId: string }): Promise<string> {
-  const out = await yapeFetch<{ id?: string }>(`${MP_API}/platforms/pci/yape/v1/payment?public_key=${encodeURIComponent(publicKey)}`, {
+  const out = await yapeFetch<{ id?: string }>("token", `${MP_API}/platforms/pci/yape/v1/payment?public_key=${encodeURIComponent(publicKey)}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ phoneNumber: input.phone, otp: input.otp, requestId: input.requestId }),
   });
-  if (!out?.id) throw new MpYapeError("unavailable", "Mercado Pago no devolvió el token de Yape");
+  if (!out?.id) throw new MpYapeError("unavailable", "Mercado Pago no devolvió el token de Yape", "token", 200);
   return out.id;
 }
 
@@ -203,7 +211,7 @@ export function mpCreateYapePayment(
   accessToken: string,
   opts: { token: string; amount: number; description: string; email: string; externalReference: string; notificationUrl?: string; idempotencyKey: string },
 ): Promise<MpYapePayment> {
-  return yapeFetch<MpYapePayment>(`${MP_API}/v1/payments`, {
+  return yapeFetch<MpYapePayment>("pago", `${MP_API}/v1/payments`, {
     method: "POST",
     headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json", "X-Idempotency-Key": opts.idempotencyKey },
     body: JSON.stringify({

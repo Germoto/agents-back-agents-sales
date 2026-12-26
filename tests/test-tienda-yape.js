@@ -42,6 +42,15 @@ let ok = 0, bad = 0; const t = (n, g, w) => { if (JSON.stringify(g) === JSON.str
   t("sin red: no disponible", await kind(() => { throw new Error("ECONNRESET"); }), "unavailable");
   t("respuesta sin token: no disponible", await kind(() => ({ ok: true, status: 200, text: async () => "{}" })), "unavailable");
   global.fetch = realFetch;
+  // ---------- detalle de Mercado Pago para el diagnóstico
+  const realFetch2 = global.fetch;
+  const fail = async (r, fn) => { global.fetch = async () => r(); try { await fn(); return null; } catch (e) { return [e.kind, e.step, e.httpStatus, e.message]; } };
+  t("el error dice en qué paso falló, el HTTP y el mensaje", await fail(() => ({ ok: false, status: 401, text: async () => JSON.stringify({ message: "Unauthorized use of live credentials", cause: [{ code: 7, description: "x" }] }) }), () => MP.mpCreateYapePayment("AT", { token: "t", amount: 10, description: "d", email: "a@b.pe", externalReference: "r", idempotencyKey: "k" })), ["unavailable", "pago", 401, "Unauthorized use of live credentials [7 x]"]);
+  t("fallo del token: paso token", (await fail(() => ({ ok: false, status: 400, text: async () => JSON.stringify({ message: "invalid otp" }) }), () => MP.mpCreateYapeToken("PK", { phone: "9", otp: "1", requestId: "r" }))).slice(0, 3), ["input", "token", 400]);
+  global.fetch = realFetch2;
+  t("texto para el panel: paso, HTTP y mensaje del último intento", S.yapeAttemptText({ yapeAttempts: [{ resultado: "datos", paso: "token", http: 400, mensaje: "viejo" }, { resultado: "no_disponible", paso: "pago", http: 401, mensaje: "Unauthorized use of live credentials" }] }), "Mercado Pago no aceptó la solicitud (al crear el pago, HTTP 401): Unauthorized use of live credentials");
+  t("rechazo de Yape y sin respuesta", [S.yapeAttemptText({ yapeAttempts: [{ resultado: "rechazado", paso: "pago", http: 201, mensaje: "rejected: cc_rejected_insufficient_amount" }] }), S.yapeAttemptText({ yapeAttempts: [{ resultado: "no_disponible", paso: "token", http: 0, mensaje: "ECONNRESET" }] })], ["Yape rechazó el cobro (al crear el pago, HTTP 201): rejected: cc_rejected_insufficient_amount", "Mercado Pago no aceptó la solicitud (al crear el token, sin respuesta): ECONNRESET"]);
+  t("sin intentos: nada", [S.yapeAttemptText({}), S.yapeAttemptText(null), S.yapeAttemptText({ yapeAttempts: [] })], [null, null, null]);
   t("códigos que lee la tienda", [S.YAPE_REJECTED, S.YAPE_UNAVAILABLE], ["YAPE_REJECTED", "YAPE_UNAVAILABLE"]);
 
   console.log(`tienda yape: ${ok} ok, ${bad} fallas`); process.exit(bad ? 1 : 0);

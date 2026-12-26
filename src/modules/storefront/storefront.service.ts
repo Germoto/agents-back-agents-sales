@@ -1494,6 +1494,8 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
         ...(client ? { web: client } : {}),
         // Recuperación por WhatsApp: se conserva lo ya enviado al completar el borrador.
         ...(draftMd.recovery ? { recovery: draftMd.recovery } : {}),
+        // Intentos fallidos de Yape con aprobación: se conservan al reintentar o pasar al respaldo.
+        ...(draftMd.yapeAttempts ? { yapeAttempts: draftMd.yapeAttempts } : {}),
       } as Prisma.InputJsonValue,
       linkId: linkRef?.link.id ?? null,
   };
@@ -1599,6 +1601,30 @@ export function yapeInput(raw: { phone?: string | null; otp?: string | null } | 
   return /^9\d{8}$/.test(phone) && /^\d{6}$/.test(otp) ? { phone, otp } : null;
 }
 
+export type YapeAttempt = { at: string; resultado: "datos" | "no_disponible" | "rechazado"; paso: "token" | "pago"; http: number; mensaje: string; pagoId?: string };
+
+/** Texto del último intento fallido de Yape con aprobación, para el panel y el Copiloto. Puro. */
+export function yapeAttemptText(metadata: unknown): string | null {
+  const list = ((metadata ?? {}) as { yapeAttempts?: unknown }).yapeAttempts;
+  const last = Array.isArray(list) && list.length ? (list[list.length - 1] as YapeAttempt) : null;
+  if (!last) return null;
+  const what = last.resultado === "rechazado" ? "Yape rechazó el cobro" : last.resultado === "datos" ? "Mercado Pago rechazó el celular o el código" : "Mercado Pago no aceptó la solicitud";
+  return `${what} (${last.paso === "token" ? "al crear el token" : "al crear el pago"}${last.http ? `, HTTP ${last.http}` : ", sin respuesta"}): ${last.mensaje}`;
+}
+
+/** Guarda en el pedido lo que respondió Mercado Pago (últimos 5 intentos). Nunca lanza. */
+async function saveYapeAttempt(orderId: string, attempt: Omit<YapeAttempt, "at">): Promise<void> {
+  try {
+    const row = await prisma.storeOrder.findUnique({ where: { id: orderId }, select: { metadata: true } });
+    const md = (row?.metadata ?? {}) as Record<string, unknown>;
+    const prev = Array.isArray(md.yapeAttempts) ? (md.yapeAttempts as YapeAttempt[]) : [];
+    const next = [...prev, { at: new Date().toISOString(), ...attempt, mensaje: attempt.mensaje.slice(0, 300) }].slice(-5);
+    await prisma.storeOrder.update({ where: { id: orderId }, data: { metadata: { ...md, yapeAttempts: next } as unknown as Prisma.InputJsonValue } });
+  } catch (err) {
+    console.warn("[storefront] no se guardó el intento de Yape:", err instanceof Error ? err.message : err);
+  }
+}
+
 /** Códigos que lee la tienda para decidir: reintentar con otro código, o pasar al pago al número. */
 export const YAPE_REJECTED = "YAPE_REJECTED";
 export const YAPE_UNAVAILABLE = "YAPE_UNAVAILABLE";
@@ -1630,11 +1656,17 @@ async function chargeOrderWithYape(
     });
   } catch (err) {
     const kind = err instanceof MpYapeError ? err.kind : "unavailable";
-    console.warn(`[storefront] Yape con aprobación ${kind === "input" ? "rechazó los datos" : "no disponible"} order=${order.id}:`, err instanceof Error ? err.message : err);
+    const step = err instanceof MpYapeError ? err.step : "token";
+    const http = err instanceof MpYapeError ? err.httpStatus : 0;
+    const detail = err instanceof Error ? err.message : "error";
+    console.warn(`[storefront] Yape con aprobación ${kind === "input" ? "rechazó los datos" : "no disponible"} order=${order.id} paso=${step} http=${http}: ${detail}`);
+    await saveYapeAttempt(order.id, { resultado: kind === "input" ? "datos" : "no_disponible", paso: step, http, mensaje: detail });
     if (kind === "input") throw new AppError("Revisa tu celular de Yape y el código de aprobación. Genera un código nuevo en tu app e inténtalo otra vez.", 400, { code: YAPE_REJECTED, details: retry });
     throw new AppError(opts.canFallBack ? "Yape no está respondiendo en este momento. Puedes pagar al número y confirmarlo aquí." : "Yape no está respondiendo en este momento. Inténtalo en unos minutos o paga con tarjeta.", 503, { code: YAPE_UNAVAILABLE, details: { ...retry, respaldo: opts.canFallBack } });
   }
   if (payment.status !== "approved") {
+    console.warn(`[storefront] Yape con aprobación rechazado order=${order.id} pago=${payment.id} estado=${payment.status} detalle=${payment.status_detail ?? ""}`);
+    await saveYapeAttempt(order.id, { resultado: "rechazado", paso: "pago", http: 201, mensaje: `${payment.status}${payment.status_detail ? `: ${payment.status_detail}` : ""}`, pagoId: String(payment.id ?? "") });
     throw new AppError(yapeRejectionText(payment.status_detail), 402, { code: YAPE_REJECTED, details: retry });
   }
   await fulfillStoreOrderFromMp(order.companyId, order.id, payment);
@@ -3492,7 +3524,8 @@ function serializeOrderRow(o: OrderRowSel) {
     recheckAttempts: o.recheckAttempts,
     receiptId: o.receiptId,
     deliveredAt: o.deliveredAt,
-    failureReason: o.failureReason,
+    // Un pedido pendiente cuyo Yape con aprobación falló muestra lo que respondió Mercado Pago.
+    failureReason: o.failureReason ?? yapeAttemptText(md),
     createdAt: o.createdAt,
     customerId: o.customerId,
     cupon: (md.coupon as { code?: string; discount?: number } | undefined)?.code ?? null,
