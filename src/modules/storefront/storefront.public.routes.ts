@@ -13,6 +13,7 @@ import {
   storeCouponPreviewController,
   storeQuoteController,
   storeEventsController,
+  storeCardStatusController,
   storeVisitController,
   storeOgController,
   storeReceiptController,
@@ -53,6 +54,8 @@ router.post(
   validate({ body: storeReceiptBodySchema }),
   asyncHandler(storeReceiptController),
 );
+// Tarjeta en el formulario: tras la verificación del banco, la tienda pregunta cómo quedó el pago.
+router.post("/order/:id/card-status", orderLimiter, validate({ params: storeOrderParamsSchema, query: storeOrderQuerySchema }), asyncHandler(storeOrderAccess), asyncHandler(storeCardStatusController));
 router.get("/:slug", catalogLimiter, validate({ params: storeSlugParamsSchema }), asyncHandler(getPublicStoreController));
 // Buscador de agencias del checkout físico (solo las couriers que usa el negocio).
 router.get("/:slug/agencies", agenciesLimiter, validate({ params: storeSlugParamsSchema, query: storeAgenciesQuerySchema }), asyncHandler(storeAgenciesController));

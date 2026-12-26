@@ -3,6 +3,7 @@ import type { StoreOrderStatus } from "@prisma/client";
 import { AppError } from "../../lib/app-error";
 import {
   approveStoreOrder,
+  checkCardPayment,
   createCoupon,
   createStoreCheckout,
   deleteCoupon,
@@ -79,6 +80,13 @@ export async function storeReceiptController(req: Request, res: Response) {
   // La captura es opcional: alcanza con el titular o el código de seguridad.
   const mediaUrl = req.file ? storeReceiptPublicUrl(order.companyId, req.file.filename) : null;
   return res.json(await submitStoreReceipt(order.id, { mediaUrl, payerName: str(req.body?.payerName), method: str(req.body?.method), securityCode: str(req.body?.securityCode) }));
+}
+
+/** Tarjeta en el formulario: cómo quedó el pago después de la verificación del banco. */
+export async function storeCardStatusController(req: Request, res: Response) {
+  const order = (req as StoreOrderRequest).storeOrder;
+  if (!order) throw new AppError("Pedido no encontrado", 404);
+  return res.json(await checkCardPayment(order.id));
 }
 
 export async function storeEventsController(req: Request, res: Response) {

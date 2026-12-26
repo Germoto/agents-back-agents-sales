@@ -19,7 +19,7 @@ import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
 import { env } from "../../config/env";
 import { decryptCredential } from "../../lib/credentials-crypto";
-import { mpCreatePreference, mpCreateYapePayment, mpCreateYapeToken, mpLinkAmount, MpYapeError, yapeRejectionText, type MpPayment, type MpYapePayment } from "../../lib/mercadopago-client";
+import { cardRejectionText, isRiskRejection, mpCategoryFor, mpCreateCardPayment, mpCreatePreference, mpCreateYapePayment, mpCreateYapeToken, mpGetPaymentStatus, mpLinkAmount, MpYapeError, rejectionReasonText, yapeRejectionText, type MpPayment, type MpYapePayment } from "../../lib/mercadopago-client";
 import { mapBotProduct, productRelations } from "../../lib/product";
 import { symbolFor } from "../../lib/currency";
 import { normalizeEmail } from "../../lib/email";
@@ -356,8 +356,12 @@ async function storePaymentOptions(companyId: string, cfg: { manualPaymentsEnabl
       ? { percent: Number(pc.mpFeePercent), fixed: Number(pc.mpFeeFixed), igv: pc.mpFeeIgv }
       : null;
   // Yape con aprobación: usa la misma cuenta de Mercado Pago y además su clave pública.
-  const yapeMp = Boolean(mercadoPago && pc?.mpPublicKey && salesSettingsOf(cfg.salesSettings).yapeMercadoPago);
-  return { mercadoPago, manual, mpRecargo, pc, yapeMp };
+  const sales = salesSettingsOf(cfg.salesSettings);
+  const yapeMp = Boolean(mercadoPago && pc?.mpPublicKey && sales.yapeMercadoPago);
+  // Tarjeta dentro del formulario: misma cuenta y misma clave pública.
+  const cardMp = Boolean(mercadoPago && pc?.mpPublicKey && sales.cardInForm);
+  const cuotasMax = cardMp && sales.cardInstallments ? sales.cardInstallmentsMax : 1;
+  return { mercadoPago, manual, mpRecargo, pc, yapeMp, cardMp, cuotasMax, cuotasEnFicha: cardMp && sales.cardInstallments && sales.cardInstallmentsTeaser, pedirDocumento: cardMp && sales.cardAskDocument };
 }
 
 const isYapeMethod = (m: { method: string }) => /yape/i.test(m.method);
@@ -504,7 +508,17 @@ export async function getPublicStore(slug: string) {
     prefijoTelefono: defaultDialPrefix(company.currency),
     envio: isPhysical ? { tipos: entregas, maxPorProducto: physical.maxQtyPerItem, prefijoTelefono: defaultDialPrefix(company.currency) } : null,
     // Yape con aprobación solo existe en el checkout digital: la tienda física conserva su Yape al número.
-    pagos: { ...publicPaymentMethods({ ...pay, yapeMp: pay.yapeMp && !isPhysical }), mpRecargo: pay.mpRecargo },
+    pagos: {
+      ...publicPaymentMethods({ ...pay, yapeMp: pay.yapeMp && !isPhysical }),
+      mpRecargo: pay.mpRecargo,
+      // Tarjeta dentro del formulario (solo tienda digital). La clave pública no es secreta:
+      // el navegador la necesita para cambiar la tarjeta por un token en Mercado Pago.
+      ...(pay.cardMp && !isPhysical
+        ? { tarjeta: { publicKey: pay.pc!.mpPublicKey!, cuotasMax: pay.cuotasMax, cuotasEnFicha: pay.cuotasEnFicha, pedirDocumento: pay.pedirDocumento } }
+        : {}),
+      // Script de seguridad de Mercado Pago (identificador del dispositivo) en el checkout.
+      dispositivo: !isPhysical && (pay.yapeMp || pay.cardMp),
+    },
     portada: { slides, autoplay: cfg.carouselAutoplay, intervalSec: cfg.carouselIntervalSec },
     anuncio: anuncio.enabled && anuncio.text ? { text: anuncio.text, endsAt: anuncioEndsAt && new Date(anuncioEndsAt).getTime() > Date.now() ? anuncioEndsAt : null } : null,
     combos: combos.enabled && (combos.tiers.length || allBundleOn || combosArmados.length)
@@ -713,7 +727,7 @@ function syntheticPhone(email: string): string {
   return `web:${crypto.createHash("sha256").update(email).digest("hex").slice(0, 12)}`;
 }
 
-export type StoreCheckoutMethod = "MERCADOPAGO" | "MANUAL" | "YAPE_MP";
+export type StoreCheckoutMethod = "MERCADOPAGO" | "MANUAL" | "YAPE_MP" | "CARD_MP";
 
 /** Ítem guardado en el pedido. Tienda física: suma lo elegido en la ficha (texto y pares grupo/opción). */
 export type StoreOrderItem = { productId: string; name: string; unitPrice: number; qty: number; variant?: string | null; options?: VariantChoice[] };
@@ -742,6 +756,10 @@ export type StoreCheckoutInput = {
   yape?: { phone: string; otp: string } | null;
   /** Eligió «Plin u otra billetera» (al número) en una tienda con Yape con aprobación. */
   wallet?: boolean;
+  /** Tarjeta en el formulario: token de Mercado Pago (nunca los datos de la tarjeta), medio, emisor y cuotas. */
+  card?: unknown;
+  /** Identificador del dispositivo del comprador (script de seguridad de Mercado Pago). */
+  deviceId?: string | null;
   coupon?: string | null;
   emailMarketing?: boolean;
   bumpProductId?: string | null;
@@ -1400,7 +1418,7 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
   if (store.kind === "PHYSICAL") return createPhysicalCheckout(store, input, client);
   const { company, cfg, ent } = store;
   const companyId = company.id;
-  const method: StoreCheckoutMethod = input.method === "MANUAL" ? "MANUAL" : input.method === "YAPE_MP" ? "YAPE_MP" : "MERCADOPAGO";
+  const method: StoreCheckoutMethod = input.method === "MANUAL" ? "MANUAL" : input.method === "YAPE_MP" ? "YAPE_MP" : input.method === "CARD_MP" ? "CARD_MP" : "MERCADOPAGO";
 
   const name = input.name.trim();
   // Un número local toma el prefijo del país de la tienda (980742446 → 51980742446).
@@ -1426,6 +1444,11 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
   const pc = pay.pc;
   if (method === "MERCADOPAGO" && (!pay.mercadoPago || !pc?.mpAccessToken)) {
     throw new AppError("Esta tienda aún no tiene pagos con Mercado Pago habilitados", 409);
+  }
+  const card = method === "CARD_MP" ? cardInput(input.card, pay.cuotasMax) : null;
+  if (method === "CARD_MP") {
+    if (!pay.cardMp || !pc?.mpAccessToken) throw new AppError("Esta tienda no tiene el pago con tarjeta en el formulario habilitado", 409);
+    if (!card) throw new AppError("No pudimos leer los datos de la tarjeta. Revísalos e inténtalo otra vez.", 400);
   }
   const yape = method === "YAPE_MP" ? yapeInput(input.yape) : null;
   if (method === "YAPE_MP") {
@@ -1480,10 +1503,11 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
       amount: new Prisma.Decimal(linkAmount.toFixed(2)),
       currency: company.currency,
       // Yape con aprobación se cobra por Mercado Pago: el pedido es de ese medio.
-      paymentMethod: method === "YAPE_MP" ? "MERCADOPAGO" : method,
+      paymentMethod: method === "YAPE_MP" || method === "CARD_MP" ? "MERCADOPAGO" : method,
       accessToken,
       metadata: {
         ...(method === "YAPE_MP" ? { yapeMp: true } : {}),
+        ...(method === "CARD_MP" ? { cardMp: true } : {}),
         // «Plin u otra billetera»: la página de confirmación abre en ese modo (nombre o código de Yape).
         ...(method === "MANUAL" && input.wallet ? { payChoice: "WALLET" } : {}),
         listPrice: subtotal,
@@ -1504,6 +1528,7 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
         ...(draftMd.recovery ? { recovery: draftMd.recovery } : {}),
         // Intentos fallidos de Yape con aprobación: se conservan al reintentar o pasar al respaldo.
         ...(draftMd.yapeAttempts ? { yapeAttempts: draftMd.yapeAttempts } : {}),
+        ...(draftMd.payAttempts ? { payAttempts: draftMd.payAttempts } : {}),
       } as Prisma.InputJsonValue,
       linkId: linkRef?.link.id ?? null,
   };
@@ -1532,17 +1557,40 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
     };
   }
 
+  const deviceId = typeof input.deviceId === "string" && /^[A-Za-z0-9:_-]{8,120}$/.test(input.deviceId.trim()) ? input.deviceId.trim() : null;
+  const chargeOpts: ChargeOpts = {
+    accessToken: pc?.mpAccessToken ? decryptCredential(pc.mpAccessToken) : "",
+    amount: linkAmount,
+    email: email ?? `comprador-${order.id.slice(0, 8)}@${env.STORE_DOMAIN || "flowapp.pe"}`,
+    description: productName,
+    category: mpCategoryFor(company.vertical),
+    deviceId,
+    canFallBack: pay.manual.length > 0,
+  };
+
+  if (method === "CARD_MP" && card) {
+    // Tarjeta dentro del formulario: el navegador ya cambió la tarjeta por un token en Mercado Pago.
+    const r = await chargeOrderWithCard(order, card, chargeOpts);
+    return {
+      orderId: order.id,
+      token: accessToken,
+      method,
+      initPoint: null,
+      amount: linkAmount,
+      amountText,
+      feeIncluded: linkAmount > priceNum,
+      metodos: [] as { method: string; number: string; holder: string }[],
+      items,
+      descuento: coupon ? { code: coupon.code, amount: coupon.discount } : null,
+      // El banco pide verificar la compra: la tienda abre su ventana y luego consulta el pago.
+      ...(r.estado === "verificar" ? { verificar: { url: r.url, creq: r.creq } } : {}),
+    };
+  }
+
   if (method === "YAPE_MP" && yape) {
     // Cobra dentro del formulario. Aprobado: el pedido se entrega aquí mismo. Rechazado o
     // caído: el pedido queda pendiente y el comprador reintenta sobre ese mismo pedido.
-    await chargeOrderWithYape(order, yape, {
-      accessToken: decryptCredential(pc!.mpAccessToken!),
-      publicKey: pc!.mpPublicKey!,
-      amount: linkAmount,
-      email: email ?? `comprador-${order.id.slice(0, 8)}@${env.STORE_DOMAIN || "flowapp.pe"}`,
-      description: productName,
-      canFallBack: pay.manual.length > 0,
-    });
+    await chargeOrderWithYape(order, yape, { ...chargeOpts, publicKey: pc!.mpPublicKey! });
     return {
       orderId: order.id,
       token: accessToken,
@@ -1609,75 +1657,232 @@ export function yapeInput(raw: { phone?: string | null; otp?: string | null } | 
   return /^9\d{8}$/.test(phone) && /^\d{6}$/.test(otp) ? { phone, otp } : null;
 }
 
-export type YapeAttempt = { at: string; resultado: "datos" | "no_disponible" | "rechazado"; paso: "token" | "pago"; http: number; mensaje: string; pagoId?: string };
+export type PayAttempt = {
+  at: string;
+  medio: "yape" | "tarjeta";
+  resultado: "datos" | "no_disponible" | "rechazado" | "riesgo";
+  paso: "token" | "pago";
+  http: number;
+  mensaje: string;
+  /** `status_detail` de Mercado Pago cuando el pago se creó y fue rechazado. */
+  detalle?: string | null;
+  pagoId?: string;
+  /** ¿El cobro llevó el identificador del dispositivo del comprador? */
+  conDispositivo?: boolean;
+};
 
-/** Texto del último intento fallido de Yape con aprobación, para el panel y el Copiloto. Puro. */
+/** Intentos de pago guardados en el pedido (incluye los de antes, cuando solo había Yape). Puro. */
+export function payAttemptsOf(metadata: unknown): PayAttempt[] {
+  const md = (metadata ?? {}) as { payAttempts?: unknown; yapeAttempts?: unknown };
+  const old = Array.isArray(md.yapeAttempts) ? (md.yapeAttempts as PayAttempt[]).map((x) => ({ ...x, medio: "yape" as const })) : [];
+  const cur = Array.isArray(md.payAttempts) ? (md.payAttempts as PayAttempt[]) : [];
+  return [...old, ...cur].filter((x) => x && typeof x === "object");
+}
+
+function attemptReason(x: PayAttempt): string {
+  if (x.resultado === "rechazado" || x.resultado === "riesgo") return rejectionReasonText(x.detalle ?? (x.mensaje.split(": ")[1] || null));
+  if (x.resultado === "datos") return "Mercado Pago rechazó los datos escritos";
+  return x.http === 401 || x.http === 403 ? "las credenciales de Mercado Pago no fueron aceptadas" : "Mercado Pago no respondió";
+}
+
+/** Texto del último intento fallido, para el panel y el Copiloto. Puro. */
 export function yapeAttemptText(metadata: unknown): string | null {
-  const list = ((metadata ?? {}) as { yapeAttempts?: unknown }).yapeAttempts;
-  const last = Array.isArray(list) && list.length ? (list[list.length - 1] as YapeAttempt) : null;
+  const list = payAttemptsOf(metadata);
+  const last = list[list.length - 1];
   if (!last) return null;
-  const what = last.resultado === "rechazado" ? "Yape rechazó el cobro" : last.resultado === "datos" ? "Mercado Pago rechazó el celular o el código" : "Mercado Pago no aceptó la solicitud";
-  return `${what} (${last.paso === "token" ? "al crear el token" : "al crear el pago"}${last.http ? `, HTTP ${last.http}` : ", sin respuesta"}): ${last.mensaje}`;
+  const who = last.medio === "tarjeta" ? "Tarjeta" : "Yape";
+  return `${who}: ${attemptReason(last)} (${last.paso === "token" ? "al crear el token" : "al crear el pago"}${last.http ? `, HTTP ${last.http}` : ", sin respuesta"}): ${last.mensaje}`;
+}
+
+/** Intentos de pago en palabras simples (panel, Copiloto y contexto del agente). Puro. */
+export function payAttemptsView(metadata: unknown): { fecha: string; medio: string; resultado: string; motivo: string; detalle: string | null }[] {
+  return payAttemptsOf(metadata).map((x) => ({
+    fecha: x.at,
+    medio: x.medio === "tarjeta" ? "Tarjeta" : "Yape",
+    resultado: x.resultado === "riesgo" ? "rechazado por riesgo" : x.resultado === "rechazado" ? "rechazado" : x.resultado === "datos" ? "datos incorrectos" : "sin respuesta",
+    motivo: attemptReason(x),
+    detalle: x.detalle ?? null,
+  }));
 }
 
 /** Guarda en el pedido lo que respondió Mercado Pago (últimos 5 intentos). Nunca lanza. */
-async function saveYapeAttempt(orderId: string, attempt: Omit<YapeAttempt, "at">): Promise<void> {
+async function savePayAttempt(orderId: string, attempt: Omit<PayAttempt, "at">): Promise<void> {
   try {
     const row = await prisma.storeOrder.findUnique({ where: { id: orderId }, select: { metadata: true } });
     const md = (row?.metadata ?? {}) as Record<string, unknown>;
-    const prev = Array.isArray(md.yapeAttempts) ? (md.yapeAttempts as YapeAttempt[]) : [];
+    const prev = Array.isArray(md.payAttempts) ? (md.payAttempts as PayAttempt[]) : [];
     const next = [...prev, { at: new Date().toISOString(), ...attempt, mensaje: attempt.mensaje.slice(0, 300) }].slice(-5);
-    await prisma.storeOrder.update({ where: { id: orderId }, data: { metadata: { ...md, yapeAttempts: next } as unknown as Prisma.InputJsonValue } });
+    await prisma.storeOrder.update({ where: { id: orderId }, data: { metadata: { ...md, payAttempts: next } as unknown as Prisma.InputJsonValue } });
   } catch (err) {
-    console.warn("[storefront] no se guardó el intento de Yape:", err instanceof Error ? err.message : err);
+    console.warn("[storefront] no se guardó el intento de pago:", err instanceof Error ? err.message : err);
   }
 }
 
-/** Códigos que lee la tienda para decidir: reintentar con otro código, o pasar al pago al número. */
+/** Códigos que lee la tienda para decidir: reintentar, pasar al pago al número o al checkout de Mercado Pago. */
 export const YAPE_REJECTED = "YAPE_REJECTED";
 export const YAPE_UNAVAILABLE = "YAPE_UNAVAILABLE";
+/** Rechazo por riesgo: no se ofrece reintentar con el mismo medio (reintentar empeora el resultado). */
+export const YAPE_RISK = "YAPE_RISK";
+export const CARD_REJECTED = "CARD_REJECTED";
+export const CARD_UNAVAILABLE = "CARD_UNAVAILABLE";
+export const CARD_RISK = "CARD_RISK";
+
+type ChargeOpts = { accessToken: string; amount: number; email: string; description: string; category: string; deviceId?: string | null; canFallBack: boolean };
+
+/** Lo que acompaña a todo cobro: comprador, productos, referencia y dispositivo. */
+function chargeCommon(order: StoreOrderRow, opts: ChargeOpts, attemptKey: string) {
+  const items = (Array.isArray(order.items) ? (order.items as unknown as StoreOrderItem[]) : []).map((it) => ({ id: it.productId, title: it.name, quantity: it.qty, unitPrice: it.unitPrice }));
+  return {
+    amount: opts.amount,
+    description: opts.description,
+    buyer: { name: order.name, email: opts.email, phone: order.phone && !order.phone.startsWith("web:") ? order.phone : null },
+    items: items.length ? items : [{ id: order.productId, title: order.productName, quantity: 1, unitPrice: opts.amount }],
+    category: opts.category,
+    externalReference: JSON.stringify({ storeOrderId: order.id }),
+    notificationUrl: `${env.PUBLIC_BASE_URL}/api/webhooks/mercadopago/${order.companyId}`,
+    // Un intento = una llave: un doble clic no cobra dos veces; otro código o token es otro intento.
+    idempotencyKey: `${order.id}:${attemptKey}`.slice(0, 64),
+    deviceId: opts.deviceId ?? null,
+  };
+}
 
 /**
  * Cobra un pedido con Yape (celular + código de aprobación) por Mercado Pago y, si se
- * aprueba, lo entrega. Si Yape lo rechaza lanza YAPE_REJECTED con el motivo para el
- * comprador; si Mercado Pago no responde lanza YAPE_UNAVAILABLE (la tienda ofrece el pago
- * al número como respaldo). En ambos casos devuelve el pedido para reintentar sobre él.
+ * aprueba, lo entrega. Rechazo normal: YAPE_REJECTED con el motivo, y el comprador
+ * reintenta. Rechazo por riesgo: YAPE_RISK, y la tienda pasa de una al pago al número.
+ * Mercado Pago no responde: YAPE_UNAVAILABLE, mismo respaldo. Siempre devuelve el pedido
+ * para seguir sobre él.
  */
-async function chargeOrderWithYape(
-  order: StoreOrderRow,
-  yape: { phone: string; otp: string },
-  opts: { accessToken: string; publicKey: string; amount: number; email: string; description: string; canFallBack: boolean },
-): Promise<void> {
+async function chargeOrderWithYape(order: StoreOrderRow, yape: { phone: string; otp: string }, opts: ChargeOpts & { publicKey: string }): Promise<void> {
   const retry = { orderId: order.id, token: order.accessToken };
+  const conDispositivo = Boolean(opts.deviceId);
   let payment: MpYapePayment;
   try {
     const token = await mpCreateYapeToken(opts.publicKey, { phone: yape.phone, otp: yape.otp, requestId: crypto.randomUUID() });
-    payment = await mpCreateYapePayment(opts.accessToken, {
-      token,
-      amount: opts.amount,
-      description: opts.description,
-      email: opts.email,
-      externalReference: JSON.stringify({ storeOrderId: order.id }),
-      notificationUrl: `${env.PUBLIC_BASE_URL}/api/webhooks/mercadopago/${order.companyId}`,
-      // Un intento = una llave: un doble clic no cobra dos veces; otro código es otro intento.
-      idempotencyKey: `${order.id}:${yape.otp}`,
-    });
+    payment = await mpCreateYapePayment(opts.accessToken, { ...chargeCommon(order, opts, yape.otp), token });
   } catch (err) {
     const kind = err instanceof MpYapeError ? err.kind : "unavailable";
     const step = err instanceof MpYapeError ? err.step : "token";
     const http = err instanceof MpYapeError ? err.httpStatus : 0;
     const detail = err instanceof Error ? err.message : "error";
     console.warn(`[storefront] Yape con aprobación ${kind === "input" ? "rechazó los datos" : "no disponible"} order=${order.id} paso=${step} http=${http}: ${detail}`);
-    await saveYapeAttempt(order.id, { resultado: kind === "input" ? "datos" : "no_disponible", paso: step, http, mensaje: detail });
+    await savePayAttempt(order.id, { medio: "yape", resultado: kind === "input" ? "datos" : "no_disponible", paso: step, http, mensaje: detail, conDispositivo });
     if (kind === "input") throw new AppError("Revisa tu celular de Yape y el código de aprobación. Genera un código nuevo en tu app e inténtalo otra vez.", 400, { code: YAPE_REJECTED, details: retry });
     throw new AppError(opts.canFallBack ? "Yape no está respondiendo en este momento. Puedes pagar al número y confirmarlo aquí." : "Yape no está respondiendo en este momento. Inténtalo en unos minutos o paga con tarjeta.", 503, { code: YAPE_UNAVAILABLE, details: { ...retry, respaldo: opts.canFallBack } });
   }
   if (payment.status !== "approved") {
-    console.warn(`[storefront] Yape con aprobación rechazado order=${order.id} pago=${payment.id} estado=${payment.status} detalle=${payment.status_detail ?? ""}`);
-    await saveYapeAttempt(order.id, { resultado: "rechazado", paso: "pago", http: 201, mensaje: `${payment.status}${payment.status_detail ? `: ${payment.status_detail}` : ""}`, pagoId: String(payment.id ?? "") });
+    const risk = isRiskRejection(payment.status_detail);
+    console.warn(`[storefront] Yape con aprobación rechazado order=${order.id} pago=${payment.id} estado=${payment.status} detalle=${payment.status_detail ?? ""} dispositivo=${conDispositivo}`);
+    await savePayAttempt(order.id, { medio: "yape", resultado: risk ? "riesgo" : "rechazado", paso: "pago", http: 201, mensaje: `${payment.status}${payment.status_detail ? `: ${payment.status_detail}` : ""}`, detalle: payment.status_detail ?? null, pagoId: String(payment.id ?? ""), conDispositivo });
+    if (risk) {
+      throw new AppError(opts.canFallBack ? "Yape no pudo aprobar este pago. Paga al número y confírmalo aquí." : "Yape no pudo aprobar este pago. Paga con otro método.", 402, { code: YAPE_RISK, details: { ...retry, respaldo: opts.canFallBack } });
+    }
     throw new AppError(yapeRejectionText(payment.status_detail), 402, { code: YAPE_REJECTED, details: retry });
   }
   await fulfillStoreOrderFromMp(order.companyId, order.id, payment);
+}
+
+export type CardInput = { token: string; paymentMethodId: string; issuerId?: string | null; installments: number; identification?: { type: string; number: string } | null };
+
+/** Datos de la tarjeta que manda el navegador (solo el token de Mercado Pago, nunca la tarjeta), ya limpios. Puro. */
+export function cardInput(raw: unknown, maxInstallments: number): CardInput | null {
+  const o = (raw ?? {}) as Record<string, unknown>;
+  const str = (v: unknown, max: number) => (typeof v === "string" || typeof v === "number" ? String(v).trim().slice(0, max) : "");
+  const token = str(o.token, 80);
+  const paymentMethodId = str(o.paymentMethodId, 30).toLowerCase();
+  if (!/^[A-Za-z0-9]{16,80}$/.test(token) || !/^[a-z0-9_]{2,30}$/.test(paymentMethodId)) return null;
+  const wanted = Math.round(Number(o.installments) || 1);
+  const id = (o.identification ?? {}) as Record<string, unknown>;
+  const idType = str(id.type, 12).toUpperCase();
+  const idNumber = str(id.number, 20).replace(/[^0-9A-Za-z]/g, "");
+  return {
+    token,
+    paymentMethodId,
+    issuerId: str(o.issuerId, 20) || null,
+    // Nunca más cuotas que el tope del negocio (1 si las cuotas están apagadas).
+    installments: Math.min(Math.max(1, wanted), Math.max(1, maxInstallments)),
+    identification: idType && idNumber.length >= 6 ? { type: idType, number: idNumber } : null,
+  };
+}
+
+export type CardChargeResult =
+  | { estado: "aprobado" }
+  | { estado: "revision" }
+  | { estado: "verificar"; paymentId: string; url: string; creq: string };
+
+/**
+ * Cobra un pedido con tarjeta por Mercado Pago, dentro del checkout. Aprobado: entrega.
+ * El banco pide verificar: devuelve los datos de su ventana. En revisión: el pedido queda
+ * pendiente y lo entrega el aviso de Mercado Pago. Rechazado: CARD_REJECTED (o CARD_RISK,
+ * sin reintento con tarjeta). Mercado Pago no responde: CARD_UNAVAILABLE, y la tienda usa
+ * el checkout de Mercado Pago de siempre.
+ */
+async function chargeOrderWithCard(order: StoreOrderRow, card: CardInput, opts: ChargeOpts): Promise<CardChargeResult> {
+  const retry = { orderId: order.id, token: order.accessToken };
+  const conDispositivo = Boolean(opts.deviceId);
+  let payment: MpYapePayment;
+  try {
+    payment = await mpCreateCardPayment(opts.accessToken, {
+      ...chargeCommon(order, opts, card.token.slice(0, 24)),
+      token: card.token,
+      paymentMethodId: card.paymentMethodId,
+      issuerId: card.issuerId,
+      installments: card.installments,
+      identification: card.identification,
+    });
+  } catch (err) {
+    const http = err instanceof MpYapeError ? err.httpStatus : 0;
+    const detail = err instanceof Error ? err.message : "error";
+    const input = err instanceof MpYapeError && err.kind === "input";
+    console.warn(`[storefront] tarjeta en el formulario ${input ? "rechazó los datos" : "no disponible"} order=${order.id} http=${http}: ${detail}`);
+    await savePayAttempt(order.id, { medio: "tarjeta", resultado: input ? "datos" : "no_disponible", paso: "pago", http, mensaje: detail, conDispositivo });
+    throw new AppError("No pudimos procesar la tarjeta aquí. Puedes pagar en la página de Mercado Pago.", 503, { code: CARD_UNAVAILABLE, details: retry });
+  }
+  const paymentId = String(payment.id ?? "");
+  if (paymentId) await prisma.storeOrder.update({ where: { id: order.id }, data: { mpPaymentId: paymentId } }).catch(() => undefined);
+  return settleCardPayment(order, payment, { conDispositivo, canFallBack: opts.canFallBack });
+}
+
+/** Qué hacer con la respuesta de Mercado Pago a un cobro con tarjeta (también tras la verificación del banco). */
+async function settleCardPayment(order: StoreOrderRow, payment: MpYapePayment, ctx: { conDispositivo: boolean; canFallBack: boolean; afterChallenge?: boolean }): Promise<CardChargeResult> {
+  const retry = { orderId: order.id, token: order.accessToken };
+  const paymentId = String(payment.id ?? "");
+  if (payment.status === "approved") {
+    await fulfillStoreOrderFromMp(order.companyId, order.id, payment);
+    return { estado: "aprobado" };
+  }
+  if (payment.status === "pending" && payment.status_detail === "pending_challenge") {
+    const info = payment.three_ds_info;
+    if (!ctx.afterChallenge && info?.external_resource_url && info.creq) return { estado: "verificar", paymentId, url: info.external_resource_url, creq: info.creq };
+    return { estado: "revision" };
+  }
+  if (payment.status === "in_process" || payment.status === "pending" || payment.status === "authorized") return { estado: "revision" };
+  const risk = isRiskRejection(payment.status_detail);
+  console.warn(`[storefront] tarjeta rechazada order=${order.id} pago=${paymentId} estado=${payment.status} detalle=${payment.status_detail ?? ""} dispositivo=${ctx.conDispositivo}`);
+  await savePayAttempt(order.id, { medio: "tarjeta", resultado: risk ? "riesgo" : "rechazado", paso: "pago", http: 201, mensaje: `${payment.status}${payment.status_detail ? `: ${payment.status_detail}` : ""}`, detalle: payment.status_detail ?? null, pagoId: paymentId, conDispositivo: ctx.conDispositivo });
+  if (risk) throw new AppError("No pudimos aprobar el pago con esta tarjeta. Paga con otro método.", 402, { code: CARD_RISK, details: { ...retry, respaldo: ctx.canFallBack } });
+  throw new AppError(cardRejectionText(payment.status_detail), 402, { code: CARD_REJECTED, details: retry });
+}
+
+/**
+ * Público: el comprador terminó (o dejó) la verificación de su banco. Consulta el pago en
+ * Mercado Pago y cierra el pedido si ya se aprobó.
+ */
+export async function checkCardPayment(orderId: string): Promise<{ estado: "aprobado" | "revision" }> {
+  const order = await prisma.storeOrder.findUnique({ where: { id: orderId } });
+  if (!order) throw new AppError("Pedido no encontrado", 404);
+  if (order.status === "PAGADO" || order.status === "ENTREGADO") return { estado: "aprobado" };
+  if (!order.mpPaymentId || !((order.metadata ?? {}) as { cardMp?: unknown }).cardMp) throw new AppError("Este pedido no tiene un pago con tarjeta en curso", 409);
+  const pc = await prisma.paymentConfig.findUnique({ where: { companyId: order.companyId }, select: { mpAccessToken: true } });
+  if (!pc?.mpAccessToken) throw new AppError("Esta tienda no tiene Mercado Pago conectado", 409);
+  let payment: MpYapePayment;
+  try {
+    payment = await mpGetPaymentStatus(decryptCredential(pc.mpAccessToken), order.mpPaymentId);
+  } catch {
+    return { estado: "revision" };
+  }
+  const r = await settleCardPayment(order, payment, { conDispositivo: false, canFallBack: true, afterChallenge: true });
+  return { estado: r.estado === "aprobado" ? "aprobado" : "revision" };
 }
 
 // ---------------------------------------------------------------------------
@@ -3536,6 +3741,8 @@ function serializeOrderRow(o: OrderRowSel) {
     deliveredAt: o.deliveredAt,
     // Un pedido pendiente cuyo Yape con aprobación falló muestra lo que respondió Mercado Pago.
     failureReason: o.failureReason ?? yapeAttemptText(md),
+    // Intentos de pago con Yape o tarjeta dentro del checkout, con su motivo en palabras simples.
+    intentosPago: payAttemptsView(md),
     createdAt: o.createdAt,
     customerId: o.customerId,
     cupon: (md.coupon as { code?: string; discount?: number } | undefined)?.code ?? null,
@@ -3582,8 +3789,8 @@ async function findCheckoutDraft(companyId: string, id: string | null | undefine
   if (!id || !token) return null;
   const row = await prisma.storeOrder.findFirst({ where: { id, companyId, accessToken: token, status: "PENDIENTE" } });
   // Se completa un borrador, o se reintenta un pedido cuyo Yape con aprobación no pasó.
-  const md = (row?.metadata ?? {}) as { draft?: boolean; yapeMp?: boolean };
-  if (!row || !(md.draft || md.yapeMp)) return null;
+  const md = (row?.metadata ?? {}) as { draft?: boolean; yapeMp?: boolean; cardMp?: boolean };
+  if (!row || !(md.draft || md.yapeMp || md.cardMp)) return null;
   return row;
 }
 

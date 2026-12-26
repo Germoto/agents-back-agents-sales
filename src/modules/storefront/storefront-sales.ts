@@ -53,6 +53,15 @@ export type SalesSettings = {
   autoMatchLoosePayments: boolean;
   /** Yape con código de aprobación (Mercado Pago) dentro del formulario, sin redirigir. */
   yapeMercadoPago: boolean;
+  /** Tarjeta dentro del formulario (Mercado Pago), sin redirigir. */
+  cardInForm: boolean;
+  /** Deja elegir cuotas, hasta `cardInstallmentsMax`. */
+  cardInstallments: boolean;
+  cardInstallmentsMax: number;
+  /** Frase «o hasta N cuotas de…» en la ficha del producto. */
+  cardInstallmentsTeaser: boolean;
+  /** Pide el documento del titular (solo si Mercado Pago lo exige). */
+  cardAskDocument: boolean;
   ctaColor: string | null;
   catalogTitle: string;
   comboSection: ComboSection;
@@ -192,6 +201,9 @@ export function guaranteeOf(v: unknown, base: Guarantee = DEFAULT_GUARANTEE): Gu
   };
 }
 
+/** Cuotas que ofrece Mercado Pago en Perú para tarjetas de crédito. */
+export const CARD_INSTALLMENT_STEPS = [1, 3, 6, 9, 12, 18, 24];
+
 export function salesSettingsOf(v: unknown): SalesSettings {
   const o = obj(v);
   const combo = obj(o.comboSection);
@@ -216,6 +228,12 @@ export function salesSettingsOf(v: unknown): SalesSettings {
     autoMatchLoosePayments: o.autoMatchLoosePayments === true,
     // Yape con código de aprobación por Mercado Pago, dentro del checkout (apagado por defecto).
     yapeMercadoPago: o.yapeMercadoPago === true,
+    // Tarjeta dentro del formulario (Mercado Pago) y sus cuotas. Todo apagado por defecto.
+    cardInForm: o.cardInForm === true,
+    cardInstallments: o.cardInstallments === true,
+    cardInstallmentsMax: CARD_INSTALLMENT_STEPS.includes(Number(o.cardInstallmentsMax)) ? Number(o.cardInstallmentsMax) : 12,
+    cardInstallmentsTeaser: o.cardInstallmentsTeaser === true,
+    cardAskDocument: o.cardAskDocument === true,
   };
 }
 
