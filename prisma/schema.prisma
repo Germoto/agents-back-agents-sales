@@ -596,6 +596,9 @@ model PaymentConfig {
   // Access Token de la aplicación MP del tenant, cifrado AES-256-GCM (credentials-crypto).
   mpEnabled            Boolean         @default(false)
   mpAccessToken        String?
+  /// Clave pública de la misma aplicación de Mercado Pago. Solo la usa «Yape con aprobación»
+  /// de la tienda web para armar el token del pago. Se escribe en el panel.
+  mpPublicKey          String?
   // Comisión de MP: quién la asume y cómo se calcula el recargo del link.
   // TENANT = el negocio la absorbe (link por el precio exacto); CUSTOMER = se
   // traslada al cliente (link con gross-up: (precio + fijo·igv) / (1 − %·igv)).

@@ -44,6 +44,8 @@ export const upsertPaymentConfigSchema = z
 export const updateMercadoPagoSchema = z.object({
   // undefined = no cambiar token; null = desconectar; string = nuevo token
   accessToken: z.string().trim().max(300).nullable().optional(),
+  // Clave pública de la aplicación (para «Yape con aprobación» en la tienda web).
+  publicKey: z.string().trim().max(120).nullable().optional(),
   enabled: z.boolean().default(false),
   feeMode: z.enum(["TENANT", "CUSTOMER"]).default("TENANT"),
   feePercent: z.coerce.number().min(0).max(30).default(3.99),

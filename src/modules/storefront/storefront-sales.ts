@@ -51,6 +51,8 @@ export type SalesSettings = {
   confirmReminder: boolean;
   /** Aprueba y entrega solo un pago suelto que calza con un único pedido web. */
   autoMatchLoosePayments: boolean;
+  /** Yape con código de aprobación (Mercado Pago) dentro del formulario, sin redirigir. */
+  yapeMercadoPago: boolean;
   ctaColor: string | null;
   catalogTitle: string;
   comboSection: ComboSection;
@@ -212,6 +214,8 @@ export function salesSettingsOf(v: unknown): SalesSettings {
     // un pago suelto (Yape/Plin sin chat) cuando calza con un único pedido web.
     confirmReminder: o.confirmReminder === true,
     autoMatchLoosePayments: o.autoMatchLoosePayments === true,
+    // Yape con código de aprobación por Mercado Pago, dentro del checkout (apagado por defecto).
+    yapeMercadoPago: o.yapeMercadoPago === true,
   };
 }
 

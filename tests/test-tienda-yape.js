@@ -1,0 +1,48 @@
+// Tienda web: Yape con código de aprobación por Mercado Pago (token, cobro, rechazo y respaldo).
+process.env.DATABASE_URL ||= "postgresql://x:x@localhost:5432/x"; process.env.JWT_SECRET ||= "x".repeat(40); process.env.CREDENTIALS_ENC_KEY ||= "a".repeat(64); process.env.PUBLIC_BASE_URL ||= "https://api.example.test";
+const root = process.argv[2];
+const S = require(root + "/dist/src/modules/storefront/storefront.service.js");
+const X = require(root + "/dist/src/modules/storefront/storefront-sales.js");
+const MP = require(root + "/dist/src/lib/mercadopago-client.js");
+let ok = 0, bad = 0; const t = (n, g, w) => { if (JSON.stringify(g) === JSON.stringify(w)) ok++; else { bad++; console.log("FALLA", n, "got:", JSON.stringify(g), "want:", JSON.stringify(w)); } };
+
+(async () => {
+  // ---------- datos del comprador
+  t("celular y código limpios", S.yapeInput({ phone: "980 742 446", otp: "12 34 56" }), { phone: "980742446", otp: "123456" });
+  t("con +51 se le quita el código de país", S.yapeInput({ phone: "+51 980742446", otp: "123456" }), { phone: "980742446", otp: "123456" });
+  t("celular que no es de Perú o código corto: no vale", [S.yapeInput({ phone: "480742446", otp: "123456" }), S.yapeInput({ phone: "980742446", otp: "12345" }), S.yapeInput({ phone: "", otp: "" }), S.yapeInput(null)], [null, null, null, null]);
+
+  // ---------- interruptor apagado por defecto
+  t("apagado por defecto", [X.salesSettingsOf({}).yapeMercadoPago, X.salesSettingsOf({ yapeMercadoPago: true }).yapeMercadoPago, X.salesSettingsOf({ yapeMercadoPago: "si" }).yapeMercadoPago], [false, true, false]);
+
+  // ---------- qué métodos ve el comprador
+  const manual = [{ method: "Yape", number: "999", holder: "A" }, { method: "Plin", number: "888", holder: "A" }];
+  t("apagado: todo como siempre", S.publicPaymentMethods({ mercadoPago: true, manual, yapeMp: false }), { mercadoPago: true, manual, yapeMp: false, manualRespaldo: [] });
+  const on = S.publicPaymentMethods({ mercadoPago: true, manual, yapeMp: true });
+  t("encendido: el Yape al número sale de la lista y queda de respaldo; Plin sigue", [on.yapeMp, on.manual.map((m) => m.method), on.manualRespaldo.map((m) => m.method)], [true, ["Plin"], ["Yape"]]);
+
+  // ---------- mensajes de rechazo
+  t("código vencido o incorrecto", /código de aprobación/.test(MP.yapeRejectionText("cc_rejected_bad_filled_security_code")), true);
+  t("sin saldo", /saldo/.test(MP.yapeRejectionText("cc_rejected_insufficient_amount")), true);
+  t("compras por internet apagadas", /compras por internet/.test(MP.yapeRejectionText("cc_rejected_card_type_not_allowed")), true);
+  t("motivo desconocido: mensaje general", [MP.yapeRejectionText("otro"), MP.yapeRejectionText(null)].every((m) => /no aprobó el pago/.test(m)), true);
+
+  // ---------- llamadas a Mercado Pago
+  const calls = []; let reply = () => ({ ok: true, status: 200, text: async () => JSON.stringify({ id: "tok-1" }) });
+  const realFetch = global.fetch; global.fetch = async (url, init) => { calls.push({ url, init }); return reply(); };
+  t("token: con la clave pública, celular, código y requestId", [await MP.mpCreateYapeToken("PK-1", { phone: "980742446", otp: "123456", requestId: "req-1" }), calls[0].url, JSON.parse(calls[0].init.body), calls[0].init.headers.Authorization], ["tok-1", "https://api.mercadopago.com/platforms/pci/yape/v1/payment?public_key=PK-1", { phoneNumber: "980742446", otp: "123456", requestId: "req-1" }, undefined]);
+  reply = () => ({ ok: true, status: 201, text: async () => JSON.stringify({ id: 77, status: "approved", status_detail: "accredited", transaction_amount: 29.9 }) });
+  const pay = await MP.mpCreateYapePayment("AT-1", { token: "tok-1", amount: 29.9, description: "Pack DJ", email: "a@b.pe", externalReference: "{\"storeOrderId\":\"o1\"}", notificationUrl: "https://n", idempotencyKey: "o1:123456" });
+  const body = JSON.parse(calls[1].init.body);
+  t("cobro: yape, una cuota, monto, correo y llave de idempotencia", [pay.status, calls[1].url, body.payment_method_id, body.installments, body.transaction_amount, body.payer.email, body.token, body.external_reference, calls[1].init.headers["X-Idempotency-Key"], calls[1].init.headers.Authorization], ["approved", "https://api.mercadopago.com/v1/payments", "yape", 1, 29.9, "a@b.pe", "tok-1", "{\"storeOrderId\":\"o1\"}", "o1:123456", "Bearer AT-1"]);
+  const kind = async (r) => { reply = r; try { await MP.mpCreateYapeToken("PK", { phone: "9", otp: "1", requestId: "r" }); return "ok"; } catch (e) { return e instanceof MP.MpYapeError ? e.kind : "otro"; } };
+  t("400 de Mercado Pago: datos del comprador", await kind(() => ({ ok: false, status: 400, text: async () => JSON.stringify({ message: "invalid otp" }) })), "input");
+  t("500 o 429: no disponible (respaldo)", [await kind(() => ({ ok: false, status: 500, text: async () => "" })), await kind(() => ({ ok: false, status: 429, text: async () => "" }))], ["unavailable", "unavailable"]);
+  t("401 (credenciales del negocio): no disponible, no culpa al comprador", await kind(() => ({ ok: false, status: 401, text: async () => "" })), "unavailable");
+  t("sin red: no disponible", await kind(() => { throw new Error("ECONNRESET"); }), "unavailable");
+  t("respuesta sin token: no disponible", await kind(() => ({ ok: true, status: 200, text: async () => "{}" })), "unavailable");
+  global.fetch = realFetch;
+  t("códigos que lee la tienda", [S.YAPE_REJECTED, S.YAPE_UNAVAILABLE], ["YAPE_REJECTED", "YAPE_UNAVAILABLE"]);
+
+  console.log(`tienda yape: ${ok} ok, ${bad} fallas`); process.exit(bad ? 1 : 0);
+})().catch((e) => { console.error(e); process.exit(1); });

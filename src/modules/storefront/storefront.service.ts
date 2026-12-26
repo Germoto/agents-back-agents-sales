@@ -19,7 +19,7 @@ import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
 import { env } from "../../config/env";
 import { decryptCredential } from "../../lib/credentials-crypto";
-import { mpCreatePreference, mpLinkAmount, type MpPayment } from "../../lib/mercadopago-client";
+import { mpCreatePreference, mpCreateYapePayment, mpCreateYapeToken, mpLinkAmount, MpYapeError, yapeRejectionText, type MpPayment, type MpYapePayment } from "../../lib/mercadopago-client";
 import { mapBotProduct, productRelations } from "../../lib/product";
 import { symbolFor } from "../../lib/currency";
 import { normalizeEmail } from "../../lib/email";
@@ -338,7 +338,7 @@ export async function eligibleProducts(companyId: string, productIds: string[], 
 }
 
 /** Métodos de pago disponibles en la tienda (MP y/o Yape-Plin manual). */
-async function storePaymentOptions(companyId: string, cfg: { manualPaymentsEnabled: boolean }, ent: { legacy: boolean; modules: string[] }) {
+async function storePaymentOptions(companyId: string, cfg: { manualPaymentsEnabled: boolean; salesSettings?: unknown }, ent: { legacy: boolean; modules: string[] }) {
   const pc = await prisma.paymentConfig.findUnique({
     where: { companyId },
     include: { methods: { orderBy: { sortOrder: "asc" } } },
@@ -355,7 +355,21 @@ async function storePaymentOptions(companyId: string, cfg: { manualPaymentsEnabl
     mercadoPago && pc && pc.mpFeeMode === "CUSTOMER"
       ? { percent: Number(pc.mpFeePercent), fixed: Number(pc.mpFeeFixed), igv: pc.mpFeeIgv }
       : null;
-  return { mercadoPago, manual, mpRecargo, pc };
+  // Yape con aprobación: usa la misma cuenta de Mercado Pago y además su clave pública.
+  const yapeMp = Boolean(mercadoPago && pc?.mpPublicKey && salesSettingsOf(cfg.salesSettings).yapeMercadoPago);
+  return { mercadoPago, manual, mpRecargo, pc, yapeMp };
+}
+
+const isYapeMethod = (m: { method: string }) => /yape/i.test(m.method);
+
+/**
+ * Métodos de pago que ve el comprador. Con «Yape con aprobación» encendido, el Yape al
+ * número sale de la lista y queda solo como respaldo (`manualRespaldo`), por si Mercado
+ * Pago no responde. Plin y los demás siguen igual. Puro.
+ */
+export function publicPaymentMethods(pay: { mercadoPago: boolean; manual: { method: string; number: string; holder: string }[]; yapeMp: boolean }) {
+  if (!pay.yapeMp) return { mercadoPago: pay.mercadoPago, manual: pay.manual, yapeMp: false, manualRespaldo: [] as typeof pay.manual };
+  return { mercadoPago: pay.mercadoPago, manual: pay.manual.filter((m) => !isYapeMethod(m)), yapeMp: true, manualRespaldo: pay.manual.filter(isYapeMethod) };
 }
 
 export async function getPublicStore(slug: string) {
@@ -485,7 +499,8 @@ export async function getPublicStore(slug: string) {
     // Prefijo del país de la tienda para el campo de WhatsApp (null = el comprador elige).
     prefijoTelefono: defaultDialPrefix(company.currency),
     envio: isPhysical ? { tipos: entregas, maxPorProducto: physical.maxQtyPerItem, prefijoTelefono: defaultDialPrefix(company.currency) } : null,
-    pagos: { mercadoPago: pay.mercadoPago, manual: pay.manual, mpRecargo: pay.mpRecargo },
+    // Yape con aprobación solo existe en el checkout digital: la tienda física conserva su Yape al número.
+    pagos: { ...publicPaymentMethods({ ...pay, yapeMp: pay.yapeMp && !isPhysical }), mpRecargo: pay.mpRecargo },
     portada: { slides, autoplay: cfg.carouselAutoplay, intervalSec: cfg.carouselIntervalSec },
     anuncio: anuncio.enabled && anuncio.text ? { text: anuncio.text, endsAt: anuncioEndsAt && new Date(anuncioEndsAt).getTime() > Date.now() ? anuncioEndsAt : null } : null,
     combos: combos.enabled && (combos.tiers.length || allBundleOn || combosArmados.length)
@@ -694,7 +709,7 @@ function syntheticPhone(email: string): string {
   return `web:${crypto.createHash("sha256").update(email).digest("hex").slice(0, 12)}`;
 }
 
-export type StoreCheckoutMethod = "MERCADOPAGO" | "MANUAL";
+export type StoreCheckoutMethod = "MERCADOPAGO" | "MANUAL" | "YAPE_MP";
 
 /** Ítem guardado en el pedido. Tienda física: suma lo elegido en la ficha (texto y pares grupo/opción). */
 export type StoreOrderItem = { productId: string; name: string; unitPrice: number; qty: number; variant?: string | null; options?: VariantChoice[] };
@@ -719,6 +734,8 @@ export type StoreCheckoutInput = {
   email?: string | null;
   phone?: string | null;
   method?: StoreCheckoutMethod;
+  /** Yape con aprobación: celular de Yape y código de aprobación de la app. */
+  yape?: { phone: string; otp: string } | null;
   coupon?: string | null;
   emailMarketing?: boolean;
   bumpProductId?: string | null;
@@ -1377,7 +1394,7 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
   if (store.kind === "PHYSICAL") return createPhysicalCheckout(store, input, client);
   const { company, cfg, ent } = store;
   const companyId = company.id;
-  const method: StoreCheckoutMethod = input.method === "MANUAL" ? "MANUAL" : "MERCADOPAGO";
+  const method: StoreCheckoutMethod = input.method === "MANUAL" ? "MANUAL" : input.method === "YAPE_MP" ? "YAPE_MP" : "MERCADOPAGO";
 
   const name = input.name.trim();
   // Un número local toma el prefijo del país de la tienda (980742446 → 51980742446).
@@ -1403,6 +1420,11 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
   const pc = pay.pc;
   if (method === "MERCADOPAGO" && (!pay.mercadoPago || !pc?.mpAccessToken)) {
     throw new AppError("Esta tienda aún no tiene pagos con Mercado Pago habilitados", 409);
+  }
+  const yape = method === "YAPE_MP" ? yapeInput(input.yape) : null;
+  if (method === "YAPE_MP") {
+    if (!pay.yapeMp || !pc?.mpAccessToken || !pc.mpPublicKey) throw new AppError("Esta tienda no tiene Yape con aprobación habilitado", 409);
+    if (!yape) throw new AppError("Escribe tu celular de Yape y el código de aprobación de 6 dígitos.", 400);
   }
   if (method === "MANUAL" && !pay.manual.length) {
     throw new AppError("Esta tienda no acepta pago con Yape/Plin por el momento", 409);
@@ -1451,9 +1473,11 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
       phone: digits ? phone : null,
       amount: new Prisma.Decimal(linkAmount.toFixed(2)),
       currency: company.currency,
-      paymentMethod: method,
+      // Yape con aprobación se cobra por Mercado Pago: el pedido es de ese medio.
+      paymentMethod: method === "YAPE_MP" ? "MERCADOPAGO" : method,
       accessToken,
       metadata: {
+        ...(method === "YAPE_MP" ? { yapeMp: true } : {}),
         listPrice: subtotal,
         feeMode: pc?.mpFeeMode ?? null,
         ...(coupon ? { coupon: { couponId: coupon.couponId, code: coupon.code, discount: coupon.discount } } : {}),
@@ -1495,6 +1519,31 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
       metodos: pay.manual,
       items,
       descuento: coupon ? { code: coupon.code, amount: coupon.discount } : pricing.link ? { code: "Oferta del link", amount: pricing.link.discount } : null,
+    };
+  }
+
+  if (method === "YAPE_MP" && yape) {
+    // Cobra dentro del formulario. Aprobado: el pedido se entrega aquí mismo. Rechazado o
+    // caído: el pedido queda pendiente y el comprador reintenta sobre ese mismo pedido.
+    await chargeOrderWithYape(order, yape, {
+      accessToken: decryptCredential(pc!.mpAccessToken!),
+      publicKey: pc!.mpPublicKey!,
+      amount: linkAmount,
+      email: email ?? `comprador-${order.id.slice(0, 8)}@${env.STORE_DOMAIN || "flowapp.pe"}`,
+      description: productName,
+      canFallBack: pay.manual.length > 0,
+    });
+    return {
+      orderId: order.id,
+      token: accessToken,
+      method,
+      initPoint: null,
+      amount: linkAmount,
+      amountText,
+      feeIncluded: linkAmount > priceNum,
+      metodos: [] as { method: string; number: string; holder: string }[],
+      items,
+      descuento: coupon ? { code: coupon.code, amount: coupon.discount } : null,
     };
   }
 
@@ -1540,6 +1589,55 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
     items,
     descuento: coupon ? { code: coupon.code, amount: coupon.discount } : null,
   };
+}
+
+/** Celular (9 dígitos, sin código de país) y código de aprobación (6 dígitos) de Yape, ya limpios. Puro. */
+export function yapeInput(raw: { phone?: string | null; otp?: string | null } | null | undefined): { phone: string; otp: string } | null {
+  let phone = String(raw?.phone ?? "").replace(/\D/g, "");
+  if (phone.length === 11 && phone.startsWith("51")) phone = phone.slice(2);
+  const otp = String(raw?.otp ?? "").replace(/\D/g, "");
+  return /^9\d{8}$/.test(phone) && /^\d{6}$/.test(otp) ? { phone, otp } : null;
+}
+
+/** Códigos que lee la tienda para decidir: reintentar con otro código, o pasar al pago al número. */
+export const YAPE_REJECTED = "YAPE_REJECTED";
+export const YAPE_UNAVAILABLE = "YAPE_UNAVAILABLE";
+
+/**
+ * Cobra un pedido con Yape (celular + código de aprobación) por Mercado Pago y, si se
+ * aprueba, lo entrega. Si Yape lo rechaza lanza YAPE_REJECTED con el motivo para el
+ * comprador; si Mercado Pago no responde lanza YAPE_UNAVAILABLE (la tienda ofrece el pago
+ * al número como respaldo). En ambos casos devuelve el pedido para reintentar sobre él.
+ */
+async function chargeOrderWithYape(
+  order: StoreOrderRow,
+  yape: { phone: string; otp: string },
+  opts: { accessToken: string; publicKey: string; amount: number; email: string; description: string; canFallBack: boolean },
+): Promise<void> {
+  const retry = { orderId: order.id, token: order.accessToken };
+  let payment: MpYapePayment;
+  try {
+    const token = await mpCreateYapeToken(opts.publicKey, { phone: yape.phone, otp: yape.otp, requestId: crypto.randomUUID() });
+    payment = await mpCreateYapePayment(opts.accessToken, {
+      token,
+      amount: opts.amount,
+      description: opts.description,
+      email: opts.email,
+      externalReference: JSON.stringify({ storeOrderId: order.id }),
+      notificationUrl: `${env.PUBLIC_BASE_URL}/api/webhooks/mercadopago/${order.companyId}`,
+      // Un intento = una llave: un doble clic no cobra dos veces; otro código es otro intento.
+      idempotencyKey: `${order.id}:${yape.otp}`,
+    });
+  } catch (err) {
+    const kind = err instanceof MpYapeError ? err.kind : "unavailable";
+    console.warn(`[storefront] Yape con aprobación ${kind === "input" ? "rechazó los datos" : "no disponible"} order=${order.id}:`, err instanceof Error ? err.message : err);
+    if (kind === "input") throw new AppError("Revisa tu celular de Yape y el código de aprobación. Genera un código nuevo en tu app e inténtalo otra vez.", 400, { code: YAPE_REJECTED, details: retry });
+    throw new AppError(opts.canFallBack ? "Yape no está respondiendo en este momento. Puedes pagar al número y confirmarlo aquí." : "Yape no está respondiendo en este momento. Inténtalo en unos minutos o paga con tarjeta.", 503, { code: YAPE_UNAVAILABLE, details: { ...retry, respaldo: opts.canFallBack } });
+  }
+  if (payment.status !== "approved") {
+    throw new AppError(yapeRejectionText(payment.status_detail), 402, { code: YAPE_REJECTED, details: retry });
+  }
+  await fulfillStoreOrderFromMp(order.companyId, order.id, payment);
 }
 
 // ---------------------------------------------------------------------------
@@ -3440,7 +3538,9 @@ export async function listStoreOrders(companyId: string, page = 1, limit = 25, s
 async function findCheckoutDraft(companyId: string, id: string | null | undefined, token: string | null | undefined) {
   if (!id || !token) return null;
   const row = await prisma.storeOrder.findFirst({ where: { id, companyId, accessToken: token, status: "PENDIENTE" } });
-  if (!row || !((row.metadata ?? {}) as { draft?: boolean }).draft) return null;
+  // Se completa un borrador, o se reintenta un pedido cuyo Yape con aprobación no pasó.
+  const md = (row?.metadata ?? {}) as { draft?: boolean; yapeMp?: boolean };
+  if (!row || !(md.draft || md.yapeMp)) return null;
   return row;
 }
 

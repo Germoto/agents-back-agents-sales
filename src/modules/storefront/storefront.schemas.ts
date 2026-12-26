@@ -38,7 +38,9 @@ export const storeCheckoutSchema = z.object({
   entrega: storeDeliverySchema.optional().nullable(),
   cobro: z.enum(["adelantado", "contra_entrega"]).optional().nullable(),
   // MERCADOPAGO (default) o MANUAL (Yape/Plin con comprobante).
-  method: z.enum(["MERCADOPAGO", "MANUAL"]).optional(),
+  method: z.enum(["MERCADOPAGO", "MANUAL", "YAPE_MP"]).optional(),
+  // Yape con aprobación (method YAPE_MP): celular de Yape y código de aprobación de la app.
+  yape: z.object({ phone: z.string().trim().min(6).max(20), otp: z.string().trim().min(4).max(8) }).optional().nullable(),
   // Atribución Meta (píxel): cookies _fbp/_fbc y URL de la página (opcionales).
   fbp: z.string().trim().max(120).optional().nullable(),
   fbc: z.string().trim().max(300).optional().nullable(),

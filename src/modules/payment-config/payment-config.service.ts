@@ -33,6 +33,7 @@ function maskToken(token: string): string {
 function mapMpConfig(config: {
   mpEnabled: boolean;
   mpAccessToken: string | null;
+  mpPublicKey?: string | null;
   mpFeeMode: string;
   mpFeePercent: unknown;
   mpFeeFixed: unknown;
@@ -65,6 +66,8 @@ function mapMpConfig(config: {
     enabled: config.mpEnabled,
     connected: Boolean(plain),
     maskedToken: plain ? maskToken(plain) : undefined,
+    // Clave pública (no es secreta): la usa «Yape con aprobación» de la tienda web.
+    publicKey: config.mpPublicKey ?? "",
     feeMode: config.mpFeeMode,
     feePercent: Number(config.mpFeePercent),
     feeFixed: Number(config.mpFeeFixed),
@@ -200,6 +203,7 @@ export async function updateMercadoPagoConfig(
     chatMode?: "ALWAYS" | "ON_REQUEST";
     chatLinkMessage?: string | null;
     chatLinkExpiryDays?: number | null;
+    publicKey?: string | null;
   },
 ) {
   // Conectar o activar MP exige el módulo del paquete; desconectar siempre se permite.
@@ -215,6 +219,7 @@ export async function updateMercadoPagoConfig(
     mpFeeIgv: data.feeIgv,
     ...(data.chatEnabled !== undefined ? { mpChatEnabled: data.chatEnabled } : {}),
     ...(data.storeEnabled !== undefined ? { mpStoreEnabled: data.storeEnabled } : {}),
+    ...(data.publicKey !== undefined ? { mpPublicKey: data.publicKey?.trim() || null } : {}),
     ...(data.chatMode !== undefined ? { mpChatMode: data.chatMode } : {}),
     ...(data.chatLinkMessage !== undefined ? { mpChatLinkMessage: data.chatLinkMessage?.trim() || null } : {}),
     ...(data.chatLinkExpiryDays !== undefined ? { mpChatLinkExpiryDays: data.chatLinkExpiryDays } : {}),
