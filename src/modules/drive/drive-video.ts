@@ -16,6 +16,7 @@ import path from "path";
 import { env } from "../../config/env";
 import { prisma } from "../../lib/prisma";
 import { driveViewLink, type DriveEntry } from "../../lib/google-drive";
+import { driveAccessToken } from "../../lib/google-service-account";
 import * as delivery from "../agent/delivery";
 import * as outbound from "../agent/outbound";
 
@@ -107,15 +108,31 @@ export function driveVideoLocation(companyId: string, fileId: string, size: numb
   };
 }
 
-function driveMediaUrl(fileId: string): string {
-  const key = env.GOOGLE_DRIVE_API_KEY?.trim() ?? "";
-  return `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&key=${encodeURIComponent(key)}`;
+/** De dónde lee ffmpeg: con token de la cuenta de servicio si hay; si no, con la API key. */
+interface DriveSource {
+  url: string;
+  token: string | null;
 }
 
-/** Quita la clave de Drive de un texto antes de registrarlo. */
+async function driveSource(fileId: string): Promise<DriveSource> {
+  const base = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+  const token = await driveAccessToken();
+  if (token) return { url: base, token };
+  const key = env.GOOGLE_DRIVE_API_KEY?.trim() ?? "";
+  return { url: `${base}&key=${encodeURIComponent(key)}`, token: null };
+}
+
+/** Argumentos de entrada de ffmpeg/ffprobe para una fuente de Drive. */
+export function driveInputArgs(src: DriveSource, flag: boolean = true): string[] {
+  const headers = src.token ? ["-headers", `Authorization: Bearer ${src.token}\r\n`] : [];
+  return flag ? [...headers, "-i", src.url] : [...headers, src.url];
+}
+
+/** Quita la clave y el token de Drive de un texto antes de registrarlo. */
 function redact(text: string): string {
   const key = env.GOOGLE_DRIVE_API_KEY?.trim();
-  return key ? text.split(key).join("***") : text;
+  const out = key ? text.split(key).join("***") : text;
+  return out.replace(/Bearer\s+[\w.\-~+/=]+/g, "Bearer ***");
 }
 
 function run(bin: string, args: string[], opts: { timeoutMs: number; onStdout?: (chunk: Buffer) => void }): Promise<{ code: number | null; stdout: string; stderr: string }> {
@@ -142,19 +159,19 @@ function run(bin: string, args: string[], opts: { timeoutMs: number; onStdout?: 
   });
 }
 
-async function probeDuration(url: string): Promise<number> {
-  const r = await run(FFPROBE, ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", url], { timeoutMs: 60_000 });
+async function probeDuration(src: DriveSource): Promise<number> {
+  const r = await run(FFPROBE, ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", ...driveInputArgs(src, false)], { timeoutMs: 60_000 });
   const n = Number(String(r.stdout).trim().split("\n")[0]);
   if (r.code !== 0 || !Number.isFinite(n) || n <= 0) throw new Error(`no se pudo leer el video: ${redact(r.stderr).slice(0, 160) || "sin duración"}`);
   return n;
 }
 
 /** Volumen por segundo del audio (mono, 8 kHz), leído en streaming para no cargar el archivo en memoria. */
-async function audioEnergy(url: string): Promise<number[]> {
+async function audioEnergy(src: DriveSource): Promise<number[]> {
   const rms: number[] = [];
   let carry: Buffer = Buffer.alloc(0);
   const BYTES_PER_SEC = 8000 * 2;
-  const r = await run(FFMPEG, ["-hide_banner", "-loglevel", "error", "-i", url, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"], {
+  const r = await run(FFMPEG, ["-hide_banner", "-loglevel", "error", ...driveInputArgs(src), "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"], {
     timeoutMs: 180_000,
     onStdout: (chunk) => {
       carry = carry.length ? Buffer.concat([carry, chunk]) : chunk;
@@ -174,12 +191,12 @@ async function audioEnergy(url: string): Promise<number[]> {
   return rms;
 }
 
-async function encode(url: string, out: string, plan: DriveVideoPlan, startSec: number): Promise<void> {
+async function encode(src: DriveSource, out: string, plan: DriveVideoPlan, startSec: number): Promise<void> {
   const common = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast"];
   const args =
     plan.mode === "full"
-      ? ["-i", url, "-vf", "scale=-2:480", ...common, "-b:v", `${plan.videoKbps}k`, "-maxrate", `${plan.videoKbps}k`, "-bufsize", `${plan.videoKbps * 2}k`, "-c:a", "aac", "-b:a", `${FULL_AUDIO_KBPS}k`]
-      : ["-ss", String(startSec), "-i", url, "-t", String(plan.seconds), "-vf", "scale=-2:720", ...common, "-crf", "27", "-maxrate", "1800k", "-bufsize", "3600k", "-c:a", "aac", "-b:a", "128k"];
+      ? [...driveInputArgs(src), "-vf", "scale=-2:480", ...common, "-b:v", `${plan.videoKbps}k`, "-maxrate", `${plan.videoKbps}k`, "-bufsize", `${plan.videoKbps * 2}k`, "-c:a", "aac", "-b:a", `${FULL_AUDIO_KBPS}k`]
+      : ["-ss", String(startSec), ...driveInputArgs(src), "-t", String(plan.seconds), "-vf", "scale=-2:720", ...common, "-crf", "27", "-maxrate", "1800k", "-bufsize", "3600k", "-c:a", "aac", "-b:a", "128k"];
   const r = await run(FFMPEG, ["-hide_banner", "-loglevel", "error", "-y", ...args, "-movflags", "+faststart", "-f", "mp4", out], { timeoutMs: 300_000 });
   if (r.code !== 0) throw new Error(`ffmpeg falló: ${redact(r.stderr).slice(0, 200) || `código ${r.code}`}`);
 }
@@ -194,8 +211,8 @@ export interface PreparedDriveVideo {
 
 /** Prepara el archivo en disco. Lanza si no se puede (Drive niega la descarga, video dañado…). */
 async function buildDriveVideo(entry: DriveEntry, abs: string, clipSeconds: number): Promise<{ mode: "full" | "clip"; seconds?: number }> {
-  const url = driveMediaUrl(entry.id);
-  const duration = await probeDuration(url);
+  const src = await driveSource(entry.id);
+  const duration = await probeDuration(src);
   let plan = planDriveVideo(duration, clipSeconds);
   await fs.mkdir(path.dirname(abs), { recursive: true });
   const tmp = `${abs}.${process.pid}.tmp`;
@@ -203,10 +220,10 @@ async function buildDriveVideo(entry: DriveEntry, abs: string, clipSeconds: numb
     for (let attempt = 0; attempt < 2; attempt++) {
       let start = 0;
       if (plan.mode === "clip" && duration > plan.seconds + 5) {
-        const rms = await audioEnergy(url).catch(() => [] as number[]);
+        const rms = await audioEnergy(src).catch(() => [] as number[]);
         start = loudestWindowStart(rms, plan.seconds, duration);
       }
-      await encode(url, tmp, plan, start);
+      await encode(src, tmp, plan, start);
       const size = (await fs.stat(tmp)).size;
       if (size > 0 && size <= DRIVE_VIDEO_MAX_BYTES) {
         await fs.rename(tmp, abs);

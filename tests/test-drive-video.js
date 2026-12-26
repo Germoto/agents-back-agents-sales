@@ -114,5 +114,43 @@ const file = (id, sizeMb, over) => ({ id, name: id + ".mp4", mimeType: "video/mp
   res = await T.driveVideoInstead(c, product({ driveVideoAttach: true }), file("z", 101));
   t("simulador: no prepara nada y lo anota", [res, calls.length, c.outbox.length, /Se enviaría «z\.mp4» como video comprimido/.test(c.systemNotes[0])], [{ estado: "enviado" }, 0, 0, true]);
 
+  // ---------- descarga identificada con la cuenta de servicio
+  const SA = require(root + "/dist/src/lib/google-service-account.js");
+  const { generateKeyPairSync } = require("crypto");
+  const jwtLib = require("jsonwebtoken");
+  const pair = generateKeyPairSync("rsa", { modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64");
+  const account = b64({ type: "service_account", client_email: "lector@proyecto.iam.gserviceaccount.com", private_key: pair.privateKey, token_uri: "https://oauth2.googleapis.com/token" });
+  t("sin variable: no hay cuenta", SA.parseServiceAccount(""), null);
+  t("texto que no es base64 de un JSON: no hay cuenta", SA.parseServiceAccount("no-es-json"), null);
+  t("JSON de otro tipo de credencial: no hay cuenta", SA.parseServiceAccount(b64({ type: "authorized_user", client_email: "a@b.c", private_key: "x" })), null);
+  t("cuenta válida", SA.parseServiceAccount(account).client_email, "lector@proyecto.iam.gserviceaccount.com");
+  let clock = 1_800_000_000_000, source = "", exchanges = [], reply = () => ({ access_token: "tok-1", expires_in: 3600 });
+  SA.serviceAccountDeps.now = () => clock; SA.serviceAccountDeps.source = () => source;
+  SA.serviceAccountDeps.exchange = async (uri, assertion) => { exchanges.push({ uri, assertion }); return reply(); };
+  SA.resetServiceAccountCache();
+  t("sin cuenta: token nulo y no llama a Google", [await SA.driveAccessToken(), exchanges.length], [null, 0]);
+  source = account;
+  t("con cuenta: token", await SA.driveAccessToken(), "tok-1");
+  const claims = jwtLib.verify(exchanges[0].assertion, pair.publicKey, { algorithms: ["RS256"], clockTimestamp: clock / 1000 });
+  t("la firma lleva la cuenta, solo lectura de Drive y una hora", [claims.iss, claims.scope, claims.aud, claims.exp - claims.iat], ["lector@proyecto.iam.gserviceaccount.com", "https://www.googleapis.com/auth/drive.readonly", "https://oauth2.googleapis.com/token", 3600]);
+  await SA.driveAccessToken(); clock += 50 * 60_000; await SA.driveAccessToken();
+  t("el token se reutiliza mientras está vigente", exchanges.length, 1);
+  clock += 6 * 60_000; reply = () => ({ access_token: "tok-2", expires_in: 3600 });
+  t("cerca de vencer: se renueva", [await SA.driveAccessToken(), exchanges.length], ["tok-2", 2]);
+  const both = await Promise.all([(SA.resetServiceAccountCache(), SA.driveAccessToken()), SA.driveAccessToken()]);
+  t("dos pedidos a la vez: una sola llamada a Google", [both, exchanges.length], [["tok-2", "tok-2"], 3]);
+  SA.resetServiceAccountCache(); reply = () => { throw new Error("HTTP 400"); };
+  const warn = console.warn; let warned = ""; console.warn = (...a) => { warned += a.join(" "); };
+  t("Google lo niega: token nulo, sin lanzar", await SA.driveAccessToken(), null);
+  t("tras un fallo no insiste enseguida", [await SA.driveAccessToken(), exchanges.length], [null, 4]);
+  console.warn = warn;
+  t("el aviso no trae la clave privada", /PRIVATE KEY/.test(warned), false);
+  clock += 61_000; reply = () => ({ access_token: "tok-3", expires_in: 3600 });
+  t("pasada la pausa vuelve a intentar", await SA.driveAccessToken(), "tok-3");
+  t("ffmpeg con token: cabecera y URL sin clave", V.driveInputArgs({ url: "https://x/files/a?alt=media", token: "tok" }), ["-headers", "Authorization: Bearer tok\r\n", "-i", "https://x/files/a?alt=media"]);
+  t("ffmpeg sin token: igual que antes", V.driveInputArgs({ url: "https://x/files/a?alt=media&key=k", token: null }), ["-i", "https://x/files/a?alt=media&key=k"]);
+  t("ffprobe: la URL va sin -i", V.driveInputArgs({ url: "u", token: "tok" }, false), ["-headers", "Authorization: Bearer tok\r\n", "u"]);
+
   console.log(`drive video: ${ok} ok, ${bad} fallas`); process.exit(bad ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(1); });

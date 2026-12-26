@@ -34,6 +34,10 @@ const envSchema = z.object({
   // carpetas PÚBLICAS de Drive que viven en la entrega de los productos. Vacía = tools
   // buscar_en_drive / enviar_archivo_drive ocultas. No requiere OAuth ni verificación.
   GOOGLE_DRIVE_API_KEY: z.string().optional().default(""),
+  // Cuenta de servicio de Google (el .json completo en base64) para descargar de Drive de
+  // forma identificada: la descarga anónima con la API key tiene un tope por IP. Vacía =
+  // se descarga con la API key, como siempre. No hace falta compartirle ninguna carpeta.
+  GOOGLE_SERVICE_ACCOUNT_B64: z.string().optional().default(""),
   // Índice en memoria de Drive: tope de entradas por producto y horas entre reconstrucciones.
   DRIVE_INDEX_MAX_FILES: z.coerce.number().int().positive().default(30000),
   DRIVE_INDEX_REFRESH_HOURS: z.coerce.number().positive().default(12),
