@@ -203,12 +203,12 @@ function digitsOnly(value: unknown): string {
 }
 
 /** Extrae el código de seguridad de un payerName tipo "Thalia Pei (cód: 934)". */
-function extractCod(name: unknown): string | null {
+export function extractCod(name: unknown): string | null {
   const m = String(name ?? "").match(/c[oó]d\.?\s*:?\s*(\d{2,6})/i);
   return m ? m[1] : null;
 }
 
-function nameSimilarity(input: string, target: string): "exact" | "similar" | "no" {
+export function nameSimilarity(input: string, target: string): "exact" | "similar" | "no" {
   const a = normalizeName(input);
   const b = normalizeName(target);
   if (!a || !b) return "no";

@@ -47,6 +47,10 @@ export type FooterSettings = {
   showInfo: boolean;
 };
 export type SalesSettings = {
+  /** Correo «Falta confirmar tu pago» a los 5 minutos de un checkout Yape/Plin sin confirmar. */
+  confirmReminder: boolean;
+  /** Aprueba y entrega solo un pago suelto que calza con un único pedido web. */
+  autoMatchLoosePayments: boolean;
   ctaColor: string | null;
   catalogTitle: string;
   comboSection: ComboSection;
@@ -204,6 +208,10 @@ export function salesSettingsOf(v: unknown): SalesSettings {
     landingBar: o.landingBar === "bottom" || o.landingBar === "both" ? o.landingBar : "top",
     footer: footerOf(o.footer),
     ctaEffect: CTA_EFFECTS.includes(o.ctaEffect as CtaEffect) ? (o.ctaEffect as CtaEffect) : "pulse",
+    // Apagados por defecto: correo «Falta confirmar tu pago» a los 5 minutos, y aprobar solo
+    // un pago suelto (Yape/Plin sin chat) cuando calza con un único pedido web.
+    confirmReminder: o.confirmReminder === true,
+    autoMatchLoosePayments: o.autoMatchLoosePayments === true,
   };
 }
 

@@ -22,6 +22,12 @@ export async function getReceiptProofController(req: Request, res: Response) {
   return res.json(proof);
 }
 
+/** «Aprobar con este pedido»: un pago suelto se une a su pedido de la tienda web y se entrega por ahí. */
+export async function approveReceiptStoreOrderController(req: Request, res: Response) {
+  const { approveReceiptForStoreOrder } = await import("../storefront/store-loose-payments.service");
+  return res.json(await approveReceiptForStoreOrder(req.user!.companyId, String(req.params.id), String(req.body.storeOrderId), { mode: "MANUAL", via: "MANUAL" }));
+}
+
 export async function approveReceiptController(req: Request, res: Response) {
   const receipt = await approveReceipt(
     req.user!.companyId,

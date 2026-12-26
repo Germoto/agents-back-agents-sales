@@ -11,7 +11,7 @@ import { prisma } from "../../lib/prisma";
 import { applySpintax } from "../agent/reminder-templates";
 import { getConversationRuntime, loadOrCreateConversation, saveState, type ConversationState } from "../agent/conversation.service";
 import { scheduleReminder } from "../scheduler/scheduler.service";
-import { storeUrl } from "./storefront-url";
+import { storeOrderUrl, storeUrl } from "./storefront-url";
 import { issuePersonalLink, realPhoneDigits } from "./store-links.service";
 import { symbolFor } from "../../lib/currency";
 
@@ -173,7 +173,7 @@ export async function prepareWebCartMessage(msg: {
   if (!meta.storeOrderId) return { cancel: "sin pedido asociado" };
   const order = await prisma.storeOrder.findFirst({
     where: { id: meta.storeOrderId, companyId: msg.companyId },
-    select: { id: true, status: true, productId: true, productIds: true, productName: true, amount: true, currency: true, metadata: true, receiptMediaUrl: true, items: true, customer: { select: { name: true, origenDeLead: true } } },
+    select: { id: true, status: true, productId: true, productIds: true, productName: true, amount: true, currency: true, metadata: true, receiptMediaUrl: true, items: true, paymentMethod: true, accessToken: true, customer: { select: { name: true, origenDeLead: true } } },
   });
   if (!order) return { cancel: "el pedido ya no existe" };
   if (order.status !== "PENDIENTE" || order.receiptMediaUrl) return { cancel: "el pedido ya no está pendiente" };
@@ -188,7 +188,11 @@ export async function prepareWebCartMessage(msg: {
 
   // Link personal con el MISMO precio que tenía (un solo producto); con varios, el carrito armado.
   let linkUrl: string | null = null;
-  if (productIds.length === 1) {
+  // Ya llenó el checkout y eligió Yape/Plin: el link va directo a confirmar su pago,
+  // sin llenar el formulario otra vez.
+  if (company?.slug && order.paymentMethod === "MANUAL" && !(md as { draft?: unknown }).draft) {
+    linkUrl = storeOrderUrl(company.slug, order.id, order.accessToken);
+  } else if (productIds.length === 1) {
     const issued = await issuePersonalLink(msg.companyId, {
       customerId: msg.customerId,
       productId: productIds[0],

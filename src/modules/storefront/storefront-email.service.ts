@@ -26,10 +26,14 @@ import { plainTextToHtml } from "../agent/delivery.emails";
 import { symbolFor } from "../../lib/currency";
 import { storeUrl } from "./storefront-url";
 import { storeKindOf, type StoreKind } from "./storefront-physical";
+import { salesSettingsOf } from "./storefront-sales";
 
 // ---------------------------------------------------------------------------
 // Configuración (StorefrontConfig.emailReminders) y defaults
 // ---------------------------------------------------------------------------
+
+/** A los cuántos minutos sale el correo «Falta confirmar tu pago». */
+export const CONFIRM_REMINDER_MINUTES = 5;
 
 /** couponByProduct: cupón distinto según el producto principal del pedido (vacío = couponCode). */
 export type EmailStep = { delayMinutes: number; subject: string; body: string; couponCode?: string | null; couponByProduct?: Record<string, string> | null };
@@ -336,7 +340,12 @@ export async function scheduleAbandonedCheckout(order: OrderLike): Promise<void>
     const email = order.email;
     if (!email) return;
     const ctx = await storeContext(order.companyId);
-    if (!ctx || !ctx.reminders.abandonedCheckout.enabled || !mailerEnabled()) return;
+    if (!ctx || !mailerEnabled()) return;
+    // Yape/Plin: aviso corto a los 5 minutos con el link directo para confirmar el pago
+    // (interruptor propio, apagado por defecto; no depende de la secuencia de abandono).
+    const wantConfirm = order.paymentMethod === "MANUAL" && salesSettingsOf(ctx.cfg.salesSettings).confirmReminder;
+    const sequence = ctx.reminders.abandonedCheckout.enabled;
+    if (!sequence && !wantConfirm) return;
     if (await customerOptedOut(order.customerId)) return;
     // Un nuevo checkout reemplaza los recordatorios pendientes de otros pedidos del mismo correo.
     await prisma.storeEmail.updateMany({
@@ -354,7 +363,24 @@ export async function scheduleAbandonedCheckout(order: OrderLike): Promise<void>
         : `${ctx.base}/p/${product?.slug ?? ""}#comprar`;
     const now = Date.now();
     const rows: Prisma.StoreEmailCreateManyInput[] = [];
-    for (const [i, step] of ctx.reminders.abandonedCheckout.steps.entries()) {
+    if (wantConfirm) {
+      const ctaUrl = withUtm(link, "abandoned_checkout");
+      const nombre = firstName(order.name) || "Hola";
+      rows.push({
+        companyId: order.companyId,
+        customerId: order.customerId,
+        orderId: order.id,
+        kind: "ABANDONED_CHECKOUT",
+        email,
+        subject: `Falta confirmar tu pago de ${order.productName}`,
+        body: `${nombre}, tu pedido de ${order.productName} (${price}) está guardado.\n\nSi ya pagaste, confírmalo en un minuto: solo dinos el nombre del titular o el código de seguridad. No necesitas llenar el formulario otra vez.\n\nSi aún no pagaste, en el mismo enlace están los datos para hacerlo.`,
+        ctaLabel: "Confirmar mi pago",
+        ctaUrl,
+        sendAt: new Date(now + CONFIRM_REMINDER_MINUTES * 60_000),
+        metadata: { step: 0, confirm: true },
+      });
+    }
+    for (const [i, step] of (sequence ? ctx.reminders.abandonedCheckout.steps : []).entries()) {
       const coupon = await couponIsUsable(order.companyId, step.couponByProduct?.[order.productId] ?? step.couponCode);
       const ctaUrl = withUtm(link, "abandoned_checkout", coupon ? { cupon: coupon } : undefined);
       const vars: EmailVars = { nombre: firstName(order.name) || "Hola", producto: order.productName, precio: price, link: ctaUrl, cupon: coupon ?? "", tienda: ctx.storeName };

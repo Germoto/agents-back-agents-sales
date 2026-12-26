@@ -136,6 +136,9 @@ export const whatsappRecoverySchema = z.object({
 // POST /order/:id/receipt (multipart: file + payerName)
 export const storeReceiptBodySchema = z.object({
   payerName: z.string().trim().max(120).optional().nullable(),
+  // Con qué pagó (YAPE | PLIN) y el código de seguridad de 3 dígitos de Yape. La captura es opcional.
+  method: z.string().trim().max(12).optional().nullable(),
+  securityCode: z.string().trim().max(8).optional().nullable(),
 });
 
 // Panel: aprobar / rechazar pedidos Yape/Plin

@@ -17,6 +17,9 @@ export const approveReceiptSchema = z.object({
   orderId: z.string().uuid().nullable().optional(),
 });
 
+// «Aprobar con este pedido»: el pago suelto corresponde a un pedido de la tienda web.
+export const approveStoreOrderSchema = z.object({ storeOrderId: z.string().uuid() });
+
 export const deliverReceiptSchema = z.object({
   // Producto entregado (obligatorio): se vincula al comprobante.
   productId: z.string().uuid(),

@@ -167,6 +167,17 @@ export async function processWebhook(
       payerName: result.receipt.payerName,
     });
 
+    // Tienda web: un pago suelto puede ser de quien llenó el checkout y pagó por fuera.
+    // Va aparte y sin bloquear; si no calza con ningún pedido web no cambia nada.
+    if (result.receipt.status === "PENDIENTE") {
+      void import("../storefront/store-loose-payments.service")
+        .then((m) => m.matchLooseReceipt(companyId, result.receipt.id))
+        .then((r) => {
+          if (r !== "nada") socketService.emitToCompany(companyId, SOCKET_EVENTS.RECEIPT_UPDATED, { id: result.receipt.id, status: r === "auto" ? "APROBADO" : "PENDIENTE" });
+        })
+        .catch(() => undefined);
+    }
+
     // Modo ausente: un pago que entra (aunque llegue tarde) puede ser el de un cliente que
     // quedó en espera. Va aparte y sin bloquear: el aviso ya quedó registrado como siempre.
     void import("../agent/away-payments")

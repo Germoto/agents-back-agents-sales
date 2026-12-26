@@ -74,10 +74,10 @@ export async function getPublicOrderController(req: Request, res: Response) {
 export async function storeReceiptController(req: Request, res: Response) {
   const order = (req as StoreOrderRequest).storeOrder;
   if (!order) throw new AppError("Pedido no encontrado", 404);
-  if (!req.file) throw new AppError("Sube la captura del comprobante", 400);
-  const payerName = typeof req.body?.payerName === "string" ? req.body.payerName : null;
-  const mediaUrl = storeReceiptPublicUrl(order.companyId, req.file.filename);
-  return res.json(await submitStoreReceipt(order.id, { mediaUrl, payerName }));
+  const str = (v: unknown) => (typeof v === "string" ? v : null);
+  // La captura es opcional: alcanza con el titular o el código de seguridad.
+  const mediaUrl = req.file ? storeReceiptPublicUrl(order.companyId, req.file.filename) : null;
+  return res.json(await submitStoreReceipt(order.id, { mediaUrl, payerName: str(req.body?.payerName), method: str(req.body?.method), securityCode: str(req.body?.securityCode) }));
 }
 
 export async function storeEventsController(req: Request, res: Response) {

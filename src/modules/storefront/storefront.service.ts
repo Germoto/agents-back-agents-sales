@@ -1601,7 +1601,7 @@ export async function getPublicOrder(id: string, token: string) {
 type StoreOrderRow = Prisma.StoreOrderGetPayload<Record<string, never>>;
 
 /** Datos para pagar con Yape/Plin desde la página del pedido (monto, cuentas y si ya subió la captura). */
-async function manualPaymentBlock(order: Pick<StoreOrderRow, "companyId" | "currency" | "amount" | "receiptMediaUrl">) {
+async function manualPaymentBlock(order: Pick<StoreOrderRow, "companyId" | "currency" | "amount" | "receiptMediaUrl" | "metadata">) {
   const [cfg, ent] = await Promise.all([
     prisma.storefrontConfig.findUnique({ where: { companyId: order.companyId }, select: { manualPaymentsEnabled: true } }),
     getEntitlements(order.companyId),
@@ -1610,7 +1610,9 @@ async function manualPaymentBlock(order: Pick<StoreOrderRow, "companyId" | "curr
   return {
     amountText: `${symbolFor(order.currency)} ${Number(order.amount).toFixed(2)}`,
     metodos: pay.manual,
-    comprobanteSubido: Boolean(order.receiptMediaUrl),
+    // Confirmado por el comprador: con captura o solo con el titular / código de seguridad.
+    comprobanteSubido: Boolean(order.receiptMediaUrl) || Boolean(((order.metadata ?? {}) as { receiptUploadedAt?: unknown }).receiptUploadedAt),
+    conCaptura: Boolean(order.receiptMediaUrl),
   };
 }
 
@@ -2257,50 +2259,87 @@ export async function tryMatchStoreOrder(orderId: string): Promise<boolean> {
   const codeMatched = reasons.includes("operation_code_exact");
   const nameMatched = reasons.includes("payer_name_exact") || reasons.includes("payer_name_similar");
   if (!top || !(codeMatched || nameMatched)) return false;
+  return settleStoreOrderWithReceipt(order, top.id, {
+    mode: "AUTO",
+    score: top.matchScore,
+    strategy: reasons.join("+") || "storefront_auto",
+    matchedInput: payerName || codes[0] || "",
+    note: "Pago Yape/Plin validado automáticamente desde la tienda web",
+  });
+}
 
+/**
+ * Aprueba ESTE comprobante para ESTE pedido web y lo cumple (entrega + compra a Meta por
+ * la tienda, con los datos de su visita). Lo usan el cruce automático y el «Aprobar con
+ * este pedido» de Comprobantes. Devuelve false si otro proceso ya tomó el comprobante.
+ */
+export async function settleStoreOrderWithReceipt(
+  order: StoreOrderRow,
+  receiptId: string,
+  opts: { mode: "AUTO" | "MANUAL"; score?: number; strategy: string; matchedInput?: string; note: string; approvedVia?: "AUTO" | "MANUAL" | "MCP" },
+): Promise<boolean> {
+  const companyId = order.companyId;
+  const payerName = (order.payerName ?? "").trim();
   try {
-    await claimPayment(companyId, top.id, { claimedBy: "storefront", claimTtlSeconds: 120 });
+    await claimPayment(companyId, receiptId, { claimedBy: "storefront", claimTtlSeconds: 120 });
     // Sin customerPhone: el comprador web tiene teléfono sintético `web:` y el
     // normalizador crearía otro cliente. El vínculo se fija abajo.
-    await updatePaymentStatus(companyId, top.id, {
+    await updatePaymentStatus(companyId, receiptId, {
       status: "APROBADO",
-      validationMode: "AUTO",
-      matchScore: Math.min(100, Math.max(0, Math.round(top.matchScore))),
-      matchStrategy: reasons.join("+") || "storefront_auto",
-      matchedPayerNameInput: payerName || codes[0] || "",
+      validationMode: opts.mode,
+      matchScore: Math.min(100, Math.max(0, Math.round(opts.score ?? 0))),
+      matchStrategy: opts.strategy,
+      matchedPayerNameInput: opts.matchedInput ?? payerName,
       productIds: orderProductIds(order),
-      note: "Pago Yape/Plin validado automáticamente desde la tienda web",
+      note: opts.note,
       metadata: { channel: "storefront", storeOrderId: order.id, email: order.email },
       // La compra de la tienda se reporta como evento de sitio web (fulfillStoreOrder),
       // nunca además como venta del chat.
       reportToMeta: false,
     });
-    await prisma.paymentReceipt.update({
-      where: { id: top.id },
-      data: { customerId: order.customerId, ...(order.receiptMediaUrl ? { mediaUrl: order.receiptMediaUrl } : {}) },
+    const receipt = await prisma.paymentReceipt.update({
+      where: { id: receiptId },
+      data: { customerId: order.customerId, ...(order.receiptMediaUrl ? { mediaUrl: order.receiptMediaUrl } : {}), ...(opts.approvedVia ? { approvedVia: opts.approvedVia } : {}) },
+      select: { payerName: true },
     });
+    await fulfillStoreOrder(order, receiptId, {
+      paid: Number(order.amount),
+      payerName: payerName || receipt.payerName || order.name,
+      providerLabel: "Yape/Plin (tienda web)",
+    });
+    return true;
   } catch (err) {
     // Otro proceso (el agente del chat, el dueño) lo tomó o aprobó: no es nuestro.
-    console.warn(`[storefront] no se pudo aprobar receipt=${top.id} order=${order.id}:`, err instanceof Error ? err.message : err);
+    console.warn(`[storefront] no se pudo aprobar receipt=${receiptId} order=${order.id}:`, err instanceof Error ? err.message : err);
     return false;
   }
-
-  await fulfillStoreOrder(order, top.id, {
-    paid: Number(order.amount),
-    payerName: payerName || order.name,
-    providerLabel: "Yape/Plin (tienda web)",
-  });
-  return true;
 }
 
 /**
- * Comprobante subido por el comprador: lo lee con visión (si el tenant tiene IA),
- * intenta el matching y, si no aprueba, deja el pedido EN_REVISION (el worker
- * reintenta y luego avisa al dueño).
+ * Qué le falta al comprador para confirmar su pago manual, o null si alcanza. La captura
+ * es opcional: Plin pide el nombre del titular (su aviso no trae código) y Yape acepta
+ * el titular o el código de seguridad de 3 dígitos. Puro.
+ */
+export function confirmPaymentProblem(input: { method?: string | null; payerName?: string | null; securityCode?: string | null; hasFile: boolean }): string | null {
+  if (input.hasFile) return null;
+  const name = (input.payerName ?? "").trim();
+  const code = String(input.securityCode ?? "").replace(/\D/g, "");
+  if (String(input.method ?? "").toUpperCase() === "PLIN") {
+    return name.length >= 3 ? null : "Escribe el nombre del titular de la cuenta con la que pagaste por Plin.";
+  }
+  if (name.length >= 3 || code.length === 3) return null;
+  return "Escribe el nombre del titular o el código de seguridad de 3 dígitos de tu Yape.";
+}
+
+/**
+ * El comprador confirma su pago manual: con el titular, el código de seguridad y/o la
+ * captura (opcional; si viene, se lee con visión cuando el tenant tiene IA). Intenta el
+ * matching y, si no aprueba, deja el pedido EN_REVISION (el worker reintenta y luego
+ * avisa al dueño).
  */
 export async function submitStoreReceipt(
   orderId: string,
-  input: { mediaUrl: string; payerName?: string | null },
+  input: { mediaUrl?: string | null; payerName?: string | null; method?: string | null; securityCode?: string | null },
 ) {
   const order = await prisma.storeOrder.findUnique({ where: { id: orderId } });
   if (!order) throw new AppError("Pedido no encontrado", 404);
@@ -2313,12 +2352,16 @@ export async function submitStoreReceipt(
   if (order.status === "FALLIDO") throw new AppError("Este pedido ya fue cerrado. Escríbenos por WhatsApp.", 409);
   const companyId = order.companyId;
 
-  // 1) Visión (best-effort; requiere la key de IA del tenant).
+  const problem = confirmPaymentProblem({ method: input.method, payerName: input.payerName, securityCode: input.securityCode, hasFile: Boolean(input.mediaUrl) });
+  if (problem) throw new AppError(problem, 400);
+  const typedCode = String(input.securityCode ?? "").replace(/\D/g, "").slice(0, 3);
+
+  // 1) Visión, solo si subió la captura (best-effort; requiere la key de IA del tenant).
   let meta: StoreReceiptMeta = { amountText: null, operationNumber: null, securityCode: null, isReceipt: null, description: null };
   try {
-    const config = (await buildBotConfig(companyId)) as { openai?: AiSettings };
-    const ai = config.openai;
-    if (ai?.apiKey) {
+    const config = input.mediaUrl ? ((await buildBotConfig(companyId)) as { openai?: AiSettings }) : null;
+    const ai = config?.openai;
+    if (ai?.apiKey && input.mediaUrl) {
       const r = await readReceiptImage(ai, input.mediaUrl, { companyId, purpose: "comprobante" });
       if (r) meta = { amountText: r.amountText, operationNumber: r.operationNumber, securityCode: r.securityCode, isReceipt: r.isReceipt, description: r.description };
     }
@@ -2329,19 +2372,22 @@ export async function submitStoreReceipt(
     throw new AppError("La imagen no parece un comprobante de pago. Sube la captura de la constancia de Yape/Plin.", 400);
   }
 
+  // El código que escribió el comprador manda sobre el que lea la visión.
+  if (typedCode.length === 3) meta = { ...meta, securityCode: typedCode };
+  const payMethod = ["YAPE", "PLIN"].includes(String(input.method ?? "").toUpperCase()) ? String(input.method).toUpperCase() : null;
   const payerName = (input.payerName ?? "").trim().slice(0, 120) || order.payerName || null;
   await prisma.storeOrder.update({
     where: { id: order.id },
     data: {
-      receiptMediaUrl: input.mediaUrl,
+      ...(input.mediaUrl ? { receiptMediaUrl: input.mediaUrl } : {}),
       payerName,
       recheckAttempts: 0,
       status: "PENDIENTE",
-      metadata: { ...((order.metadata as object) ?? {}), receipt: meta, receiptUploadedAt: new Date().toISOString() },
+      metadata: { ...((order.metadata as object) ?? {}), receipt: meta, receiptUploadedAt: new Date().toISOString(), ...(payMethod ? { payMethod } : {}) },
     },
   });
 
-  void cancelOrderEmails(order.id, "El comprador subió su comprobante");
+  void cancelOrderEmails(order.id, "El comprador confirmó su pago");
 
   // 2) Matching inmediato.
   const approved = await tryMatchStoreOrder(order.id);
@@ -2361,8 +2407,8 @@ export async function submitStoreReceipt(
   return {
     status: "EN_REVISION" as StoreOrderStatus,
     mensaje: physical
-      ? "Recibimos tu comprobante. Lo validamos en unos minutos y te confirmamos tu pedido por WhatsApp."
-      : "Recibimos tu comprobante. Lo validamos en unos minutos y te enviamos el acceso a tu correo.",
+      ? "Recibimos tu confirmación. Validamos tu pago en unos minutos y te confirmamos tu pedido por WhatsApp."
+      : "Recibimos tu confirmación. Validamos tu pago en unos minutos y te enviamos tu acceso.",
   };
 }
 
