@@ -832,6 +832,10 @@ model DigitalDelivery {
   // HTTP_ACTION: la acción solo aporta un extra. Si falla (o tarda), el mensaje de entrega
   // sale igual sin los párrafos que usan sus variables. false = comportamiento de siempre.
   httpActionOptional         Boolean                @default(false)
+  /// Videos pesados de Drive: enviarlos como video (comprimido o recortado) en vez del link.
+  driveVideoAttach    Boolean @default(false)
+  /// Segundos del recorte cuando el video es demasiado largo para ir completo (15 a 60).
+  driveClipSeconds    Int     @default(45)
   // Mensajes adicionales opcionales tras la entrega: array de {message,mediaUrl,mediaType}.
   followupMessages           Json                   @default("[]")
   // Legacy (single) — conservados por compat; el array de arriba es la fuente de verdad.

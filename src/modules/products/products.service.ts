@@ -1,3 +1,4 @@
+import { cleanClipSeconds } from "../drive/drive-video";
 import { randomUUID } from "crypto";
 import { Prisma } from "@prisma/client";
 import fs from "fs/promises";
@@ -68,6 +69,8 @@ type ProductPayload = {
     assignmentMode?: "STATIC" | "POOL_AUTO" | "MANUAL" | "HTTP_ACTION";
     httpActionId?: string | null;
     httpActionOptional?: boolean;
+    driveVideoAttach?: boolean;
+    driveClipSeconds?: number;
     emailEnabled?: boolean;
     emailSubject?: string | null;
     emailBody?: string | null;
@@ -344,6 +347,9 @@ async function writeProductGraph(tx: Prisma.TransactionClient, productId: string
       assignmentMode: payload.digitalDelivery.assignmentMode ?? "STATIC",
       httpActionId: payload.digitalDelivery.assignmentMode === "HTTP_ACTION" ? (payload.digitalDelivery.httpActionId ?? null) : null,
       httpActionOptional: payload.digitalDelivery.assignmentMode === "HTTP_ACTION" && payload.digitalDelivery.httpActionOptional === true,
+      // Videos pesados de Drive como video en el chat (apagado si no se envía).
+      driveVideoAttach: payload.digitalDelivery.driveVideoAttach === true,
+      driveClipSeconds: cleanClipSeconds(payload.digitalDelivery.driveClipSeconds),
       followupMessages: cleanFollowupList(payload.digitalDelivery.followupMessages),
       // Legacy single: el front ya no los envía → quedan en "".
       followupMessage: payload.digitalDelivery.followupMessage ?? "",

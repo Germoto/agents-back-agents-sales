@@ -126,6 +126,9 @@ export const productBodySchema = z.object({
     httpActionId: z.string().uuid().nullable().optional(),
     // HTTP_ACTION: la acción solo suma un extra; si falla, el mensaje de entrega sale igual.
     httpActionOptional: z.boolean().optional().default(false),
+    // Videos pesados de Drive: enviarlos como video en vez del link, y segundos del recorte.
+    driveVideoAttach: z.boolean().optional().default(false),
+    driveClipSeconds: z.number().int().min(15).max(60).optional().default(45),
     // Mensajes adicionales opcionales tras la entrega (cada uno media + texto) y cross-sell.
     followupMessages: followupListSchema,
     // Legacy single (compat; el front ya no los envía).

@@ -9,6 +9,7 @@ import { resumeRunningCampaigns } from "./modules/campaigns/campaign-driver";
 import { startMetaEventsWorker } from "./modules/meta-capi/meta-sales.service";
 import { startStorefrontWorker } from "./modules/storefront/storefront.worker";
 import { startUnvalidatedReceiptsWorker } from "./modules/receipts/receipt-unvalidated.worker";
+import { startDriveVideoWorker } from "./modules/drive/drive-video.worker";
 import { ensureSalesAgentBootTouchups } from "./modules/admin-console/sales-agent.service";
 import { startDriveIndexWorker } from "./modules/drive/drive-index.worker";
 import { startCourierSyncWorker } from "./modules/shipping/courier-sync.worker";
@@ -35,6 +36,8 @@ httpServer.listen(env.PORT, () => {
   startStorefrontWorker();
   // Aviso «comprobante.sin_validar» (no hace nada sin webhooks suscritos a ese evento).
   startUnvalidatedReceiptsWorker();
+  // Limpieza diaria de los videos de Drive preparados para el chat.
+  startDriveVideoWorker();
   // Índice en memoria de las carpetas de Drive de la entrega (solo con GOOGLE_DRIVE_API_KEY).
   startDriveIndexWorker();
   // Catálogo de agencias de courier (Shalom): copia local que se refresca sola.

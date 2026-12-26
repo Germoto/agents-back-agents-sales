@@ -65,6 +65,7 @@ export function matchLevelArg(v: unknown): MatchLevel {
 import { drivePurchased, blockedFolderIds, allowedFolderIds } from "../drive/drive-guard";
 import { needsMediaProbe, probeDriveMedia } from "../../lib/drive-media-probe";
 import { fallbackLinkText } from "./delivery";
+import { cleanClipSeconds, isHeavyDriveVideo, requestDriveVideo } from "../drive/drive-video";
 import { decryptCredential } from "../../lib/credentials-crypto";
 import {
   composePaymentMethodsMessage,
@@ -2776,6 +2777,31 @@ function pushDriveLinkInstead(ctx: TurnContext, entry: DriveEntry): void {
 const DRIVE_REPEAT_NOTE =
   "Este archivo YA se le adjuntó antes a este cliente: no se repite el adjunto. El sistema le acaba de mandar el link del archivo en un mensaje aparte: NO lo pegues de nuevo; cierra breve.";
 
+const DRIVE_VIDEO_PENDING_NOTE =
+  "El video pesa mucho y el sistema lo está preparando: saldrá SOLO como video en unos segundos, sin que hagas nada más. Dile al cliente en una línea que espere un momento. NO pegues el link del archivo ni lo vuelvas a pedir.";
+
+/**
+ * Video de Drive que hoy saldría como link solo por su peso, en un producto con «Enviar los
+ * videos pesados como video» encendido: se adjunta el video preparado (o queda preparándose
+ * y sale solo). Devuelve null cuando no aplica o no se pudo: sigue el camino de siempre.
+ */
+export async function driveVideoInstead(ctx: TurnContext, product: BotProduct, entry: DriveEntry, texto: unknown): Promise<{ estado: "enviado" | "preparando" } | null> {
+  const dd = product.digitalDelivery as { driveVideoAttach?: boolean; driveClipSeconds?: number } | null | undefined;
+  if (!dd?.driveVideoAttach || !isHeavyDriveVideo(entry)) return null;
+  const caption = typeof texto === "string" && texto.trim() ? texto.trim().slice(0, 600) : undefined;
+  if (ctx.simulate) {
+    (ctx.systemNotes ??= []).push(`🎬 Se enviaría «${entry.name}» como video comprimido (en la simulación no se prepara).`);
+    return { estado: "enviado" };
+  }
+  if (!ctx.conversationId) return null;
+  const r = await requestDriveVideo({ companyId: ctx.companyId, customerId: ctx.customerId, conversationId: ctx.conversationId, entry, clipSeconds: cleanClipSeconds(dd.driveClipSeconds), caption });
+  if (r.status === "pending") return { estado: "preparando" };
+  if (r.status === "failed") return null;
+  markDriveAttached(ctx, entry.id);
+  ctx.outbox.push({ kind: "media", mediaUrl: r.video.url, mediaKind: "video", caption, fileName: entry.name, fallbackLink: driveViewLink(entry) });
+  return { estado: "enviado" };
+}
+
 const DRIVE_SENT_NOTE =
   "El archivo se está enviando como adjunto: NO afirmes que ya le llegó ni pegues el link en tu texto final; cierra breve. Si no se le abre, el sistema le manda el link solo.";
 
@@ -4025,9 +4051,13 @@ export async function executeTool(
         let enviado = false;
         let motivoNoAdjunto: string | undefined;
         let linkEnviado = false;
+        let videoEnPreparacion = false;
         if (args.adjuntar === true) {
           const check = await driveAttachDecision(ctx, pick.file);
-          if ("repetido" in check) {
+          const heavy = "motivo" in check ? await driveVideoInstead(ctx, product, pick.file, args.texto) : null;
+          if (heavy?.estado === "enviado") enviado = true;
+          else if (heavy?.estado === "preparando") videoEnPreparacion = true;
+          else if ("repetido" in check) {
             pushDriveLinkInstead(ctx, pick.file);
             linkEnviado = true;
           } else if ("motivo" in check) motivoNoAdjunto = check.motivo;
@@ -4053,9 +4083,12 @@ export async function executeTool(
           ...(carpeta ? { carpeta, nota_carpeta: pick.via === "carpeta" ? "el tema coincidió con esta carpeta; el archivo es uno de dentro" : undefined } : {}),
           enviado,
           ...(linkEnviado ? { linkEnviado } : {}),
+          ...(videoEnPreparacion ? { videoEnPreparacion } : {}),
           ...(motivoNoAdjunto ? { motivoNoAdjunto } : {}),
           nota: enviado
             ? DRIVE_SENT_NOTE
+            : videoEnPreparacion
+              ? DRIVE_VIDEO_PENDING_NOTE
             : linkEnviado
               ? DRIVE_REPEAT_NOTE
               : motivoNoAdjunto
@@ -4097,7 +4130,12 @@ export async function executeTool(
           pushDriveLinkInstead(ctx, entry);
           return JSON.stringify({ ok: true, enviado: false, linkEnviado: true, archivo: describeEntry(entry, true), nota: DRIVE_REPEAT_NOTE });
         }
-        if ("motivo" in check) return JSON.stringify({ ok: false, error: check.motivo, archivo: describeEntry(entry, true), nota: "mándalo por link" });
+        if ("motivo" in check) {
+          const heavy = await driveVideoInstead(ctx, product, entry, args.texto);
+          if (heavy?.estado === "enviado") return JSON.stringify({ ok: true, enviado: true, archivo: describeEntry(entry, false), nota: `${DRIVE_SENT_NOTE} No lo describas de nuevo.` });
+          if (heavy?.estado === "preparando") return JSON.stringify({ ok: true, enviado: false, videoEnPreparacion: true, archivo: describeEntry(entry, false), nota: DRIVE_VIDEO_PENDING_NOTE });
+          return JSON.stringify({ ok: false, error: check.motivo, archivo: describeEntry(entry, true), nota: "mándalo por link" });
+        }
         markDriveAttached(ctx, entry.id);
         ctx.outbox.push({
           kind: "media",

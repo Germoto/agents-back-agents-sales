@@ -287,6 +287,9 @@ export function mapBotProduct(
             // HTTP_ACTION: acción que se ejecuta al confirmar el pago y si es solo un extra.
             httpActionId: product.digitalDelivery?.httpActionId ?? null,
             httpActionOptional: Boolean(product.digitalDelivery?.httpActionOptional),
+            // Videos pesados de Drive como video en el chat (apagado por defecto).
+            driveVideoAttach: Boolean(product.digitalDelivery?.driveVideoAttach),
+            driveClipSeconds: product.digitalDelivery?.driveClipSeconds ?? 45,
             // Entrega por correo a pedido del cliente (mensaje fijo o «Generar por API»).
             emailEnabled:
               ["STATIC", "HTTP_ACTION"].includes(product.digitalDelivery?.assignmentMode ?? "STATIC") &&
