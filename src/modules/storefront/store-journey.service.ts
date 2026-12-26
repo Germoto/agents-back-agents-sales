@@ -14,7 +14,7 @@ import { decryptCredential } from "../../lib/credentials-crypto";
 import { adInfoFor, resolveAdDescriptions } from "../ad-catalog/ad-catalog.service";
 
 /** Eventos que manda el navegador (los de compra y captura los escribe el backend). */
-export const BROWSER_EVENT_TYPES = ["VIEW", "PRODUCT_VIEW", "ADD_TO_CART", "CHECKOUT", "WA_CLICK", "RESOURCE_VIEW", "EMAIL_CLICK", "VIDEO_PLAY", "SAMPLE_PLAY", "BUY_CLICK", "PAY_METHOD"] as const;
+export const BROWSER_EVENT_TYPES = ["VIEW", "PRODUCT_VIEW", "ADD_TO_CART", "CHECKOUT", "WA_CLICK", "RESOURCE_VIEW", "EMAIL_CLICK", "VIDEO_PLAY", "SAMPLE_PLAY", "BUY_CLICK", "PAY_METHOD", "PAY_ERROR"] as const;
 
 /** Nombre del evento en Meta. Los que no están aquí no se envían. */
 export const META_EVENT_NAME: Record<string, string> = {
@@ -40,6 +40,7 @@ const LABELS: Record<string, string> = {
   RESOURCE_VIEW: "Abrió una muestra",
   WA_CLICK: "Tocó «Escríbenos por WhatsApp»",
   EMAIL_CLICK: "Llegó desde un correo",
+  PAY_ERROR: "Tuvo un problema al pagar",
   RECEIPT_SENT: "Confirmó su pago",
   PURCHASE: "Compró",
   DOWNLOAD: "Descargó su archivo",
@@ -71,6 +72,7 @@ export function journeyLabel(e: { type: string; meta?: unknown }, productName: s
   if (e.type === "PRODUCT_VIEW" || e.type === "ADD_TO_CART" || e.type === "PURCHASE") return productName ? `${base} ${e.type === "PRODUCT_VIEW" ? "" : "· "}${productName}`.replace("  ", " ") : base;
   if (e.type === "PAY_METHOD") return m.method ? `${base} ${m.method === "MANUAL" ? "Yape/Plin" : m.method === "MERCADOPAGO" ? "tarjeta" : m.method}` : "Eligió el método de pago";
   if (e.type === "SAMPLE_PLAY" || e.type === "RESOURCE_VIEW") return m.title ? `${base}: ${m.title}` : m.index ? `${base} (${m.index})` : base;
+  if (e.type === "PAY_ERROR") return `${base}${m.method ? ` con ${m.method === "CARD_MP" ? "tarjeta" : m.method === "YAPE_MP" ? "Yape" : m.method === "MANUAL" ? "Yape/Plin" : m.method}` : ""}${m.title ? `: ${m.title}` : ""}`;
   if (e.type === "CHECKOUT" && productName) return `${base} · ${productName}`;
   return base;
 }

@@ -50,8 +50,9 @@ export const storeCheckoutSchema = z.object({
     })
     .optional()
     .nullable(),
-  // Identificador del dispositivo (script de seguridad de Mercado Pago).
-  deviceId: z.string().trim().max(120).optional().nullable(),
+  // Identificador del dispositivo (script de seguridad de Mercado Pago). Es un dato de apoyo:
+  // nunca bloquea la compra, venga como venga; el servicio lo limpia o lo descarta.
+  deviceId: z.unknown().optional(),
   // Yape con aprobación (method YAPE_MP): celular de Yape y código de aprobación de la app.
   yape: z.object({ phone: z.string().trim().min(6).max(20), otp: z.string().trim().min(4).max(8) }).optional().nullable(),
   // Eligió «Plin u otra billetera» (pago al número, con Yape con aprobación encendido).

@@ -759,7 +759,7 @@ export type StoreCheckoutInput = {
   /** Tarjeta en el formulario: token de Mercado Pago (nunca los datos de la tarjeta), medio, emisor y cuotas. */
   card?: unknown;
   /** Identificador del dispositivo del comprador (script de seguridad de Mercado Pago). */
-  deviceId?: string | null;
+  deviceId?: unknown;
   coupon?: string | null;
   emailMarketing?: boolean;
   bumpProductId?: string | null;
@@ -1557,7 +1557,7 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
     };
   }
 
-  const deviceId = typeof input.deviceId === "string" && /^[A-Za-z0-9:_-]{8,120}$/.test(input.deviceId.trim()) ? input.deviceId.trim() : null;
+  const deviceId = cleanDeviceId(input.deviceId);
   const chargeOpts: ChargeOpts = {
     accessToken: pc?.mpAccessToken ? decryptCredential(pc.mpAccessToken) : "",
     amount: linkAmount,
@@ -1780,6 +1780,16 @@ async function chargeOrderWithYape(order: StoreOrderRow, yape: { phone: string; 
     throw new AppError(yapeRejectionText(payment.status_detail), 402, { code: YAPE_REJECTED, details: retry });
   }
   await fulfillStoreOrderFromMp(order.companyId, order.id, payment);
+}
+
+/**
+ * Identificador del dispositivo que genera el script de seguridad de Mercado Pago
+ * («armor.» + cientos de caracteres). Si no tiene esa forma se descarta: el cobro sale
+ * igual, sin él. Puro.
+ */
+export function cleanDeviceId(raw: unknown): string | null {
+  const v = typeof raw === "string" ? raw.trim() : "";
+  return /^[\x21-\x7E]{8,1000}$/.test(v) ? v : null;
 }
 
 export type CardInput = { token: string; paymentMethodId: string; issuerId?: string | null; installments: number; identification?: { type: string; number: string } | null };

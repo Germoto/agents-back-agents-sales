@@ -21,6 +21,7 @@ const def = (k, v) => Object.defineProperty(db, k, { configurable: true, value: 
   t("evento sin equivalente en Meta: se guarda sin enviar", rows([{ type: "WA_CLICK", eventId: "e1" }], known), [["WA_CLICK", "e1", null, "v1", "cu1"]]);
   t("el navegador no puede escribir compras ni pagos confirmados", rows([{ type: "PURCHASE", eventId: "e1" }, { type: "RECEIPT_SENT" }, { type: "INVENTADO" }], known), []);
   t("pasos nuevos del recorrido", rows([{ type: "VIDEO_PLAY" }, { type: "SAMPLE_PLAY" }, { type: "BUY_CLICK" }, { type: "PAY_METHOD" }], { visitorId: "v1", customerId: null, toMeta: false }).map((r) => r[0]), ["VIDEO_PLAY", "SAMPLE_PLAY", "BUY_CLICK", "PAY_METHOD"]);
+  t("un problema al pagar queda en el recorrido, con el método y qué pasó", [rows([{ type: "PAY_ERROR" }], known).map((r) => r[0]), J.journeyLabel({ type: "PAY_ERROR", meta: { method: "CARD_MP", title: "Revisa el CVV" } }, null), J.journeyLabel({ type: "PAY_ERROR", meta: {} }, null)], [["PAY_ERROR"], "Tuvo un problema al pagar con tarjeta: Revisa el CVV", "Tuvo un problema al pagar"]);
   t("tope de 20 por lote", J.journeyRows("c1", "s1", new Array(30).fill({ type: "VIEW" }), known).length, 20);
 
   // ---------- textos de la línea de tiempo

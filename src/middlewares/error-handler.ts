@@ -2,7 +2,7 @@ import { NextFunction, Request, Response } from "express";
 import { ZodError } from "zod";
 import { AppError } from "../lib/app-error";
 
-export function errorHandler(error: unknown, _req: Request, res: Response, _next: NextFunction) {
+export function errorHandler(error: unknown, req: Request, res: Response, _next: NextFunction) {
   if (error instanceof AppError) {
     return res.status(error.statusCode).json({
       success: false,
@@ -18,6 +18,8 @@ export function errorHandler(error: unknown, _req: Request, res: Response, _next
       field: i.path.join(".") || "(root)",
       message: i.message,
     }));
+    // Qué campo no pasó (sin su valor): sin esto un 422 no deja rastro para diagnosticar.
+    console.warn(`[validación] ${req.method} ${req.originalUrl.split("?")[0]}: ${errors.map((e) => `${e.field} (${e.message})`).join("; ").slice(0, 400)}`);
     return res.status(422).json({
       success: false,
       message: "Validación fallida",
