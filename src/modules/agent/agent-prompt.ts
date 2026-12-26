@@ -559,13 +559,32 @@ function storeLinksLine(extra?: PromptExtras): string | null {
 function webCartLine(state: ConversationState): string | null {
   const w = webCartOf(state);
   if (!w) return null;
+  // Con qué quedó el pedido: productos (el agregado a precio especial incluido), método y estado.
+  const items = w.items?.length ? w.items.map((it) => `«${it.name}» ${it.priceText}${it.extra ? " (agregado a precio especial)" : ""}`).join(" + ") : `«${w.productName}»`;
+  const several = (w.items?.length ?? 0) > 1;
+  const reviewing = w.status === "EN_REVISION";
+  const why = w.via === "chat" ? "" : " el negocio le escribió por eso (origen: carrito abandonado web).";
   return (
-    `COMPRA WEB PENDIENTE: este cliente empezó a comprar «${w.productName}» en la tienda web por ${w.priceText} y no terminó de pagar; el negocio le escribió por eso (origen: carrito abandonado web). ` +
-    `NO es un lead nuevo: no le presentes el catálogo, no le envíes la ficha desde cero ni le ofrezcas otro producto. Retoma ESA compra: resuelve la duda que lo frenó y mantén el mismo precio (${w.priceText}). ` +
+    `COMPRA WEB PENDIENTE: este cliente empezó un pedido en la tienda web y no lo cerró:${why} Pedido: ${items}${several ? ` = TOTAL ${w.priceText}` : ` por ${w.priceText}`}.` +
+    (w.method ? ` Método que eligió: ${w.method}.` : "") +
+    (reviewing
+      ? ` Ya confirmó su pago en la web y está en validación: NO le cobres otra vez; si pregunta, dile que su pago se está validando.`
+      : "") +
+    (w.rejection
+      ? ` Mercado Pago NO aprobó su pago (${w.rejection.reason}; ${w.rejection.attempts === 1 ? "1 intento" : `${w.rejection.attempts} intentos`}). Es un dato interno: no le des el detalle técnico ni lo culpes; no le pidas reintentar ese mismo método. Puede pagar por aquí al número.`
+      : "") +
+    (w.via === "chat"
+      ? ` Si escribe por esa compra, retómala sin presentarle el catálogo ni la ficha desde cero y mantén el mismo precio (${w.priceText}${several ? ", que es el total de todos los productos del pedido" : ""}); si pregunta por otra cosa, atiéndelo con normalidad. `
+      : ` NO es un lead nuevo: no le presentes el catálogo, no le envíes la ficha desde cero ni le ofrezcas otro producto. Retoma ESA compra: resuelve la duda que lo frenó y mantén el mismo precio (${w.priceText}${several ? ", que es el total de todos los productos del pedido" : ""}). `) +
     (w.linkUrl ? `Su link para terminar en un clic es ${w.linkUrl} (cópialo tal cual si hace falta recordárselo). ` : "") +
-    `Si prefiere pagar por aquí, cóbrale ese mismo monto con enviar_metodos_pago y valida el pago como siempre: al pagar por cualquiera de las dos vías el pedido de la web se cierra solo.`
+    (reviewing
+      ? ""
+      : `Si prefiere pagar por aquí, cóbrale ese mismo monto con enviar_metodos_pago y valida el pago como siempre: al pagar por cualquiera de las dos vías el pedido de la web se cierra solo${several ? " y recibe TODOS los productos del pedido" : ""}.`)
   );
 }
+
+/** Solo para pruebas: la línea de contexto del pedido web. */
+export const webCartLineForTest = webCartLine;
 
 function upcomingBookingLine(extra?: PromptExtras): string | null {
   const b = extra?.upcomingBooking;

@@ -83,7 +83,7 @@ import { mpCreatePreference, mpLinkAmount } from "../../lib/mercadopago-client";
 import { getEntitlements } from "../billing/entitlements";
 import { publicStoreUrlIfLive } from "../storefront/storefront-public-url";
 import { noteDelivery, noteEmptyDelivery, repurchaseNeedsHuman } from "./repurchase";
-import { closeWebCart } from "../storefront/store-recovery.service";
+import { closeWebCart, webCartOf } from "../storefront/store-recovery.service";
 import { consumePersonalLinksPaidByChat, hasLinkVar, linkPrice, renderLinkVars, replaceLinkVars } from "../storefront/store-links.service";
 import {
   matchPayments,
@@ -2125,13 +2125,37 @@ async function registerStreamingSubscriptions(opts: {
 }
 
 /**
+ * Productos del pedido web cuando el pago del chat es por el TOTAL de ese pedido (varios
+ * productos: el pack y su agregado). Con otro monto, el chat sigue con su producto en foco.
+ */
+export function webOrderProductIds(state: ConversationState, amount: number | null | undefined): string[] | null {
+  const w = webCartOf(state);
+  if (!w || w.productIds.length < 2 || w.status === "EN_REVISION") return null;
+  return typeof amount === "number" && Math.abs(amount - w.price) < 0.011 ? w.productIds : null;
+}
+
+/** Entrega por correo de un pedido web que el cliente terminó pagando por el chat. Nunca lanza. */
+async function emailWebOrderPaidByChat(companyId: string, customerId: string, storeOrderId: string, receiptId: string): Promise<void> {
+  try {
+    const order = await prisma.storeOrder.findFirst({ where: { id: storeOrderId, companyId }, select: { email: true } });
+    if (!order?.email) return;
+    await sendDigitalDeliveryEmail({ companyId, customerId, receiptId, email: order.email, trigger: "web" });
+  } catch (err) {
+    console.warn("[agent] no salió el correo del pedido web pagado por chat:", err instanceof Error ? err.message : err);
+  }
+}
+
+/**
  * El cliente pagó por el CHAT algo que también tenía en la tienda web: el pedido web
  * pendiente queda «Pagado por chat» (sin duplicar venta ni entrega) y su link personal
  * de ese producto queda usado. Best-effort.
  */
-export async function settleWebPurchaseByChat(companyId: string, customerId: string, state: ConversationState, productIds: string[]): Promise<void> {
+export async function settleWebPurchaseByChat(companyId: string, customerId: string, state: ConversationState, productIds: string[], receiptId?: string | null): Promise<void> {
   try {
-    if (state.webCart) await closeWebCart(companyId, customerId, state, "chat");
+    const web = state.webCart ?? null;
+    if (web) await closeWebCart(companyId, customerId, state, "chat");
+    // El pedido web tenía correo: la entrega también sale por ahí, como en la tienda.
+    if (web?.storeOrderId && receiptId) void emailWebOrderPaidByChat(companyId, customerId, web.storeOrderId, receiptId);
     await consumePersonalLinksPaidByChat(companyId, customerId, productIds);
   } catch (err) {
     console.warn("[agent] no se cerró la compra web al pagar por el chat:", err instanceof Error ? err.message : err);
@@ -2339,8 +2363,12 @@ export async function tryApprovePayment(opts: {
   const { top, reasons } = match;
 
   if (match.hit) {
+    // Pedido web pagado por el chat: la captura por el TOTAL del pedido paga todos sus productos.
+    const webIds = webOrderProductIds(state, expected);
     const productIds = cart.productIds.length
       ? cart.productIds
+      : webIds
+      ? webIds
       : state.selectedProductId
       ? [state.selectedProductId]
       : [];
@@ -2372,7 +2400,7 @@ export async function tryApprovePayment(opts: {
     clearMpLinkState(state);
     // Una compra futura empieza su seguimiento desde el paso 1 y sin pausa.
     markFollowupReset(state);
-    await settleWebPurchaseByChat(companyId, customerId, state, productIds);
+    await settleWebPurchaseByChat(companyId, customerId, state, productIds, top.id);
 
     // Pagó: cancelar los follow-ups de abandono/silencio pendientes (ya no aplican).
     try {

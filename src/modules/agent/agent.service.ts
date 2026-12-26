@@ -68,7 +68,7 @@ import { recordSaleForMeta } from "../meta-capi/meta-sales.service";
 import { blockedFolderIdsFor, stripBlockedFolderLinks } from "../drive/drive-guard";
 import { summarizeCart } from "./cart.service";
 import { reopenSaleForNewReceipt } from "./repurchase";
-import { cancelWebCartReminders, webCartOf } from "../storefront/store-recovery.service";
+import { cancelWebCartReminders, syncWebOrderContext, webCartOf } from "../storefront/store-recovery.service";
 import { resolveCompanyIdByPhone } from "../public-payments/public-payments.service";
 import { getLinkedPhone } from "../whatsapp-config/whatsapp-config.service";
 import {
@@ -933,6 +933,12 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
   // (chats pausados/reactivados antes de este fix), se limpia aquí mismo.
   if (runtime.state.status === "ASESOR_HUMANO" || String(runtime.state.pendingAction ?? "").startsWith("HUMAN")) {
     clearHumanHandoff(runtime.state);
+  }
+
+  // Pedido de la tienda web sin cerrar: el agente lo recibe como contexto (productos, total,
+  // método, estado y rechazo de Mercado Pago). Sin pedido web no cambia nada.
+  if (customerId && (await syncWebOrderContext(companyId, customerId, runtime.state))) {
+    await saveState(conversationId, runtime.state).catch(() => undefined);
   }
 
   let config;
@@ -2010,7 +2016,9 @@ async function scheduleAutoReminders(
   if (awayPaymentWaiting(state)) return;
   // Carrito web en recuperación: a este chat solo le salen los avisos de esa recuperación,
   // no los recordatorios automáticos de un lead normal.
-  if (webCartOf(state)) return;
+  // (El contexto cargado solo porque el cliente escribió no frena sus recordatorios de siempre.)
+  const web = webCartOf(state);
+  if (web && web.via !== "chat") return;
   const cart = await summarizeCart(companyId, customerId);
   const pid = cart.items[0]?.productId ?? state.selectedProductId ?? null;
   const product = pid ? config.products.find((p) => p.id === pid || p.slug === pid) : undefined;

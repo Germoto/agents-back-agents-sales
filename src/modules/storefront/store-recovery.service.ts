@@ -14,6 +14,7 @@ import { scheduleReminder } from "../scheduler/scheduler.service";
 import { storeOrderUrl, storeUrl } from "./storefront-url";
 import { issuePersonalLink, realPhoneDigits } from "./store-links.service";
 import { symbolFor } from "../../lib/currency";
+import { rejectionReasonText } from "../../lib/mercadopago-client";
 
 export type WhatsappRecoveryConfig = {
   enabled: boolean;
@@ -95,7 +96,129 @@ export type WebCartState = {
   priceText: string;
   linkUrl: string | null;
   at: string;
+  /** "chat" = contexto cargado porque el cliente usa su chat (no salió un aviso de recuperación). */
+  via?: "chat";
+  items?: { name: string; priceText: string; extra?: boolean }[];
+  method?: string | null;
+  status?: string | null;
+  rejection?: { reason: string; attempts: number } | null;
 };
+
+type OrderForContext = {
+  id: string;
+  status: string;
+  productId: string;
+  productIds: string[];
+  productName: string;
+  amount: Prisma.Decimal | number | string;
+  currency: string;
+  paymentMethod: string;
+  accessToken: string;
+  items: Prisma.JsonValue | null;
+  metadata: Prisma.JsonValue | null;
+};
+
+/** Método que el comprador eligió en la tienda, en palabras simples. Puro. */
+export function webOrderMethodLabel(order: { paymentMethod: string; metadata: unknown }): string {
+  const md = (order.metadata ?? {}) as { yapeMp?: unknown; cardMp?: unknown; payChoice?: unknown; draft?: unknown };
+  if (md.draft) return "aún no eligió método";
+  if (md.yapeMp) return "Yape con código de aprobación";
+  if (md.cardMp) return "tarjeta";
+  if (order.paymentMethod === "MANUAL") return md.payChoice === "WALLET" ? "Plin u otra billetera, al número" : "Yape o Plin al número";
+  return "tarjeta por Mercado Pago";
+}
+
+/**
+ * Pedido web → contexto para el agente: productos (con el agregado a precio especial),
+ * total, método, estado y, si Mercado Pago lo rechazó, el motivo y los intentos. Puro.
+ */
+export function webOrderContext(order: OrderForContext, linkUrl: string | null, now: Date = new Date()): WebCartState {
+  const md = (order.metadata ?? {}) as { pricing?: { total?: number; bump?: { productId?: string } | null }; payAttempts?: unknown; yapeAttempts?: unknown };
+  const total = Number(md.pricing?.total ?? order.amount);
+  const sym = symbolFor(order.currency);
+  const rows = Array.isArray(order.items) ? (order.items as unknown as { productId: string; name: string; unitPrice: number; qty: number }[]) : [];
+  const attempts = [...(Array.isArray(md.yapeAttempts) ? md.yapeAttempts : []), ...(Array.isArray(md.payAttempts) ? md.payAttempts : [])] as { resultado?: string; detalle?: string | null; mensaje?: string }[];
+  const rejected = attempts.filter((a) => a.resultado === "rechazado" || a.resultado === "riesgo");
+  const last = rejected[rejected.length - 1];
+  return {
+    storeOrderId: order.id,
+    productIds: order.productIds.length ? order.productIds : [order.productId],
+    productName: order.productName,
+    price: total,
+    priceText: `${sym} ${total.toFixed(2)}`,
+    linkUrl,
+    at: now.toISOString(),
+    via: "chat",
+    items: rows.map((it) => ({ name: it.name, priceText: `${sym} ${(it.unitPrice * (it.qty || 1)).toFixed(2)}`, ...(md.pricing?.bump?.productId === it.productId ? { extra: true } : {}) })),
+    method: webOrderMethodLabel(order),
+    status: order.status,
+    rejection: last ? { reason: rejectionReasonText(last.detalle ?? (String(last.mensaje ?? "").split(": ")[1] || null)), attempts: rejected.length } : null,
+  };
+}
+
+/** Cuánto hacia atrás se busca el pedido web de un cliente que usa su chat. */
+export const WEB_ORDER_CONTEXT_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * El cliente está usando su chat de WhatsApp: si tiene un pedido de la tienda web sin
+ * cerrar (pendiente, en revisión o rechazado por Mercado Pago), el agente lo recibe como
+ * contexto, deja en foco su producto principal y cobra el TOTAL del pedido. Si ya no hay
+ * pedido pendiente, el contexto viejo se limpia. Devuelve true si cambió el estado.
+ * Nunca lanza: sin pedido web el chat sigue exactamente igual.
+ */
+export async function syncWebOrderContext(companyId: string, customerId: string, state: ConversationState, now: Date = new Date()): Promise<boolean> {
+  try {
+    const order = await prisma.storeOrder.findFirst({
+      where: { companyId, customerId, status: { in: ["PENDIENTE", "EN_REVISION"] }, createdAt: { gte: new Date(now.getTime() - WEB_ORDER_CONTEXT_MS) },
+        // Solo pedidos con el checkout completo (no cuenta quien solo dejó su celular) y de la tienda digital.
+        NOT: [{ metadata: { path: ["kind"], equals: "PHYSICAL" } }, { metadata: { path: ["draft"], equals: true } }],
+      },
+      orderBy: { createdAt: "desc" },
+      select: { id: true, status: true, productId: true, productIds: true, productName: true, amount: true, currency: true, paymentMethod: true, accessToken: true, items: true, metadata: true },
+    });
+    const prev = state.webCart ?? null;
+    if (!order) {
+      // El pedido ya se pagó o se borró: el contexto que quedó cargado por el chat sobra.
+      if (prev?.via === "chat") {
+        state.webCart = null;
+        if (state.activeOffer?.source === "web") state.activeOffer = null;
+        return true;
+      }
+      return false;
+    }
+    // Un aviso de recuperación ya cargó este mismo pedido: se conserva su link y su marca.
+    const fromRecovery = prev?.storeOrderId === order.id && prev.via !== "chat";
+    const company = await prisma.company.findUnique({ where: { id: companyId }, select: { slug: true } });
+    const md = (order.metadata ?? {}) as { draft?: unknown };
+    const link = company?.slug
+      ? order.paymentMethod === "MANUAL" && !md.draft
+        ? storeOrderUrl(company.slug, order.id, order.accessToken)
+        : prev?.storeOrderId === order.id && prev.linkUrl
+          ? prev.linkUrl
+          : `${storeUrl(company.slug)}/carrito?items=${(order.productIds.length ? order.productIds : [order.productId]).join(",")}`
+      : null;
+    const next = webOrderContext(order, link, now);
+    if (fromRecovery) {
+      delete next.via;
+      next.at = prev!.at;
+    }
+    const same = prev && prev.storeOrderId === next.storeOrderId && prev.price === next.price && prev.status === next.status && (prev.rejection?.attempts ?? 0) === (next.rejection?.attempts ?? 0) && prev.method === next.method;
+    state.webCart = same ? { ...next, at: prev!.at } : next;
+    // Foco en el producto principal y, como precio del chat, el TOTAL del pedido (también con
+    // varios productos). No pisa un precio que el dueño o el agente ya acordaron con el cliente.
+    const purchased = Array.isArray(state.purchasedProductIds) ? state.purchasedProductIds : [];
+    const main = next.productIds[0];
+    if (order.status === "PENDIENTE" && main && !purchased.includes(main) && (!state.activeOffer || state.activeOffer.source === "web")) {
+      state.selectedProductId = main;
+      state.activeOffer = { productId: main, priceText: next.price.toFixed(2), at: now.toISOString(), source: "web" };
+      if (!state.status || ["NUEVO", "PAGADO", "ENTREGADO"].includes(state.status)) state.status = "INTERESADO";
+    }
+    return !same;
+  } catch (err) {
+    console.warn("[storefront] no se cargó el pedido web en el chat:", err instanceof Error ? err.message : err);
+    return false;
+  }
+}
 
 /** ¿El chat sigue retomando una compra de la web? Puro. */
 export function webCartOf(state: { webCart?: unknown } | null | undefined, now: Date = new Date()): WebCartState | null {
@@ -260,7 +383,7 @@ export async function closeWebCart(
   state.webCart = null;
   await cancelWebCartReminders(companyId, customerId, "el cliente ya pagó");
   if (!w?.storeOrderId || w.storeOrderId === paidOrderId) return;
-  const pending = await prisma.storeOrder.findFirst({ where: { id: w.storeOrderId, companyId, status: "PENDIENTE" }, select: { id: true, metadata: true } });
+  const pending = await prisma.storeOrder.findFirst({ where: { id: w.storeOrderId, companyId, status: { in: ["PENDIENTE", "EN_REVISION"] } }, select: { id: true, metadata: true } });
   if (!pending) return;
   if (paidBy === "chat") {
     await prisma.storeOrder

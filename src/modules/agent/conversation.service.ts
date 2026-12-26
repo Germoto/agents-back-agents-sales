@@ -85,7 +85,16 @@ export interface ConversationState {
     at?: string;
   } | null;
   /** Compra que el cliente dejó a medias en la tienda web y se está recuperando por WhatsApp (store-recovery.service.ts). */
-  webCart?: { storeOrderId: string; productIds: string[]; productName: string; price: number; priceText: string; linkUrl: string | null; at: string } | null;
+  webCart?: {
+    storeOrderId: string; productIds: string[]; productName: string; price: number; priceText: string; linkUrl: string | null; at: string;
+    /** "chat" = contexto cargado porque el cliente usa su chat (no salió un aviso de recuperación). */
+    via?: "chat";
+    /** Detalle del pedido web para el agente: productos, método elegido, estado y rechazo de Mercado Pago. */
+    items?: { name: string; priceText: string; extra?: boolean }[];
+    method?: string | null;
+    status?: string | null;
+    rejection?: { reason: string; attempts: number } | null;
+  } | null;
   /** Recompra (repurchase.ts): `at` de la captura que reabrió una venta ya cerrada. */
   saleReopenedAt?: string | null;
   /** Recompra: `at` de la captura que reabrió la venta sin poder saber qué producto pagó. */
