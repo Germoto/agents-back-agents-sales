@@ -45,6 +45,8 @@ export const storeCheckoutSchema = z.object({
   pageUrl: z.string().trim().max(500).optional().nullable(),
   // Sesión anónima de la tienda (analítica).
   sessionId: z.string().trim().max(64).optional().nullable(),
+  // Visitante de la tienda (cookie propia): une la compra con su anuncio de origen.
+  visitorId: z.string().trim().max(64).optional().nullable(),
   // Cupón de descuento (código).
   coupon: z.string().trim().max(30).optional().nullable(),
   // Consentimiento para promociones por correo (casilla del checkout).
@@ -67,6 +69,9 @@ export const storeDraftSchema = z.object({
   coupon: z.string().trim().max(30).optional().nullable(),
   link: z.string().trim().max(40).optional().nullable(),
   sessionId: z.string().trim().max(64).optional().nullable(),
+  visitorId: z.string().trim().max(64).optional().nullable(),
+  fbp: z.string().trim().max(120).optional().nullable(),
+  fbc: z.string().trim().max(300).optional().nullable(),
   pageUrl: z.string().trim().max(500).optional().nullable(),
   draftId: z.string().uuid().optional().nullable(),
   draftToken: z.string().trim().max(60).optional().nullable(),
@@ -219,6 +224,22 @@ export const storeOrdersQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(25),
   status: z.enum(["PENDIENTE", "EN_REVISION", "PAGADO", "ENTREGADO", "FALLIDO", "CONFIRMADO"]).optional(),
+});
+
+// POST /:slug/visit — la tienda avisa quién entró y de dónde llegó (anuncio, clic de Meta, utm)
+const visitText = (max: number) => z.string().trim().max(max).optional().nullable();
+export const storeVisitSchema = z.object({
+  visitorId: z.string().trim().regex(/^[A-Za-z0-9_-]{8,64}$/),
+  fbclid: visitText(500),
+  fbc: visitText(600),
+  fbp: visitText(120),
+  utmSource: visitText(120),
+  utmMedium: visitText(120),
+  utmCampaign: visitText(200),
+  utmContent: visitText(200),
+  utmTerm: visitText(200),
+  referrer: visitText(500),
+  landingUrl: visitText(1000),
 });
 
 // POST /:slug/events (analítica ligera, lote)

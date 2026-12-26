@@ -5,6 +5,7 @@
  * al dueño para que lo apruebe desde el panel. In-process, como el scheduler.
  */
 
+import { purgeOldStoreVisitors } from "./store-visitor.service";
 import cron from "node-cron";
 import { purgeOldStoreEvents, recheckStoreOrdersInReview } from "./storefront.service";
 import { processStoreEmails } from "./storefront-email.service";
@@ -30,6 +31,9 @@ export function startStorefrontWorker() {
         lastPurgeDay = day;
         const n = await purgeOldStoreEvents();
         if (n) console.log(`[storefront] purgados ${n} eventos antiguos`);
+        // Visitantes sin cliente que ya pasaron los 90 días de su cookie.
+        const v = await purgeOldStoreVisitors();
+        if (v) console.log(`[storefront] purgados ${v} visitantes antiguos`);
       }
     } catch (err) {
       console.error("[storefront] worker error:", err instanceof Error ? err.message : err);

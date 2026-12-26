@@ -18,6 +18,7 @@ import { prisma } from "../../lib/prisma";
 import { env } from "../../config/env";
 import { decryptCredential } from "../../lib/credentials-crypto";
 import { parseMoney } from "../../lib/money";
+import { closePendingWebOrders, webAttributionFor } from "../storefront/store-visitor.service";
 
 const sha256 = (v: string) => crypto.createHash("sha256").update(v).digest("hex");
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -153,9 +154,17 @@ export async function recordSaleForMeta(
 
     const saleAt = receipt?.validatedAt ?? new Date();
     const click = await adClickFor(customerId, saleAt);
+    // Sin clic de WhatsApp, la venta hereda el origen de su visita a la tienda web (el
+    // cliente llenó el checkout y terminó pagando por fuera, por chat o con aprobación manual).
+    const web = click?.ctwaClid ? null : await webAttributionFor(companyId, customerId, saleAt).catch(() => null);
     // El anuncio queda en el comprobante aunque el negocio no use Conversions API:
     // lo lee «Rendimiento por anuncio».
-    if (receipt) await stampReceiptAd(receipt.id, click);
+    if (receipt) await stampReceiptAd(receipt.id, web?.adId ? { adSourceId: web.adId, adTitle: web.adTitle, ctwaClid: null, at: web.at } : click);
+    // Su pedido web sin pagar por ese mismo monto ya está pagado: se cierra (sin otra venta ni otra entrega).
+    if (web && receipt) {
+      const paid = parseMoney(receipt.amountPaid) || parseMoney(receipt.amountExpected);
+      await closePendingWebOrders(companyId, customerId, paid).catch(() => undefined);
+    }
 
     const config = await prisma.metaCapiConfig.findUnique({ where: { companyId } });
     if (!config?.enabled || !config.datasetId || !config.accessToken) return;
@@ -233,17 +242,40 @@ export async function recordSaleForMeta(
     const currency = ((order ? null : receipt?.currency) || company?.currency || receipt?.currency || "PEN").toUpperCase();
     const eventTime = eventTimeFor(receipt?.occurredAt ?? receipt?.validatedAt ?? null);
 
-    const customer = await prisma.customer.findUnique({ where: { id: customerId }, select: { phone: true } });
+    const customer = await prisma.customer.findUnique({ where: { id: customerId }, select: { phone: true, email: true } });
     const phoneDigits = (customer?.phone ?? "").replace(/\D/g, "");
     const ctwaClid = click?.ctwaClid ?? null;
 
     let skip: string | null = null;
     if (!(value > 0)) skip = "Omitido: la venta no tiene un monto válido.";
-    else if (!ctwaClid && !(config.reportWithoutClick && config.pageId && phoneDigits)) {
+    else if (!ctwaClid && !web && !(config.reportWithoutClick && config.pageId && phoneDigits)) {
       skip = "Omitido: el cliente no llegó desde un anuncio (sin clic guardado).";
     }
 
-    const payload = {
+    const eventId = order ? `order-${order.id}` : receipt!.id;
+    const email = (customer?.email ?? "").trim().toLowerCase();
+    // Venta heredada de la tienda: sale como compra de sitio web, con los datos de su visita.
+    const webPayload = web
+      ? {
+          event_name: "Purchase",
+          event_time: Math.floor(eventTime.getTime() / 1000),
+          event_id: eventId,
+          action_source: "website",
+          ...(web.client.url ? { event_source_url: web.client.url } : {}),
+          user_data: {
+            ...(email ? { em: [sha256(email)] } : {}),
+            ...(phoneDigits ? { ph: [sha256(phoneDigits)] } : {}),
+            external_id: [sha256(customerId)],
+            ...(web.client.ip ? { client_ip_address: web.client.ip } : {}),
+            ...(web.client.ua ? { client_user_agent: web.client.ua } : {}),
+            ...(web.client.fbp ? { fbp: web.client.fbp } : {}),
+            ...(web.client.fbc ? { fbc: web.client.fbc } : {}),
+          },
+          custom_data: { currency, value },
+        }
+      : null;
+
+    const payload = webPayload ?? {
       event_name: "Purchase",
       event_time: Math.floor(eventTime.getTime() / 1000),
       // Para comprobantes sueltos se conserva el id de siempre (receipt.id).
@@ -270,9 +302,9 @@ export async function recordSaleForMeta(
           receiptId: receipt?.id ?? null,
           orderId: order?.id ?? null,
           customerId,
-          adSourceId: click?.adSourceId ?? null,
-          adTitle: click?.adTitle ?? null,
-          hasClick: !!ctwaClid,
+          adSourceId: (web?.adId ?? click?.adSourceId) ?? null,
+          adTitle: (web?.adId ? web.adTitle : click?.adTitle) ?? null,
+          hasClick: !!ctwaClid || !!web?.client.fbc,
           value: value > 0 ? new Prisma.Decimal(value.toFixed(2)) : null,
           currency,
           eventTime,
@@ -523,6 +555,7 @@ export async function listMetaEvents(companyId: string, limit = 30) {
         sentAt: true,
         createdAt: true,
         customerId: true,
+        payload: true,
       },
     }),
     prisma.metaConversionEvent.groupBy({
@@ -540,8 +573,11 @@ export async function listMetaEvents(companyId: string, limit = 30) {
   for (const c of counts) summary[c.status] = c._count._all;
   return {
     last30Days: summary,
-    events: rows.map(({ customerId, value, ...r }) => ({
+    // El contenido enviado no sale de aquí (lleva identificadores de Meta): solo se dice
+    // si la venta del chat heredó su atribución de una visita a la tienda web.
+    events: rows.map(({ customerId, value, payload, ...r }) => ({
       ...r,
+      viaStoreVisit: r.kind === "CHAT" && (payload as { action_source?: unknown } | null)?.action_source === "website",
       value: value == null ? null : Number(value),
       customer: customerId ? byId.get(customerId) ?? null : null,
     })),

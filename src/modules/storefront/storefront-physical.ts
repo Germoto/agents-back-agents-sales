@@ -264,7 +264,22 @@ export function deliveryBlockedReason(cfg: ShippingConfig, tipo: DeliveryType, c
 
 /** Prefijo telefónico por defecto de la tienda según su moneda. null = el comprador elige su país. */
 export function defaultDialPrefix(currency: string | null | undefined): string | null {
-  return String(currency ?? "PEN").toUpperCase() === "PEN" ? "51" : null;
+  return DIAL_BY_CURRENCY[String(currency ?? "PEN").toUpperCase()] ?? null;
+}
+
+/** Monedas de un solo país. Dólar y euro quedan fuera: el comprador elige su país. */
+const DIAL_BY_CURRENCY: Record<string, string> = {
+  PEN: "51", MXN: "52", COP: "57", ARS: "54", CLP: "56", BOB: "591", VES: "58", PYG: "595",
+  UYU: "598", BRL: "55", GTQ: "502", HNL: "504", NIO: "505", CRC: "506",
+};
+
+/**
+ * Regla del número por país (no por negocio). Perú: celular de 9 dígitos que empieza
+ * con 9. Los demás países solo se validan por largo. Puro.
+ */
+export function validPhoneForCountry(digits: string): boolean {
+  if (digits.startsWith("51")) return /^519\d{8}$/.test(digits);
+  return true;
 }
 
 /**
@@ -276,7 +291,7 @@ export function buyerPhoneDigits(raw: unknown, prefix: string | null): string | 
   let d = String(raw ?? "").replace(/\D/g, "").replace(/^0+/, "");
   if (!d) return null;
   if (d.length <= 9 && prefix) d = `${prefix}${d}`;
-  return d.length >= 10 && d.length <= 15 ? d : null;
+  return d.length >= 10 && d.length <= 15 && validPhoneForCountry(d) ? d : null;
 }
 
 // ---------------------------------------------------------------------------

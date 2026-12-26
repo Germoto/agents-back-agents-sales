@@ -4,7 +4,7 @@ import { Router } from "express";
 import { asyncHandler } from "../../lib/async-handler";
 import { validate } from "../../middlewares/validate";
 import { makeRateLimiter } from "../../middlewares/rate-limit.middleware";
-import { storeAgenciesQuerySchema, storeCheckoutSchema, storeCouponPreviewSchema, storeQuoteSchema, storeEventsSchema, storeSubscribeSchema, storeOrderParamsSchema, storeOrderQuerySchema, storeReceiptBodySchema, storeSlugParamsSchema } from "./storefront.schemas";
+import { storeAgenciesQuerySchema, storeCheckoutSchema, storeCouponPreviewSchema, storeQuoteSchema, storeEventsSchema, storeVisitSchema, storeSubscribeSchema, storeOrderParamsSchema, storeOrderQuerySchema, storeReceiptBodySchema, storeSlugParamsSchema } from "./storefront.schemas";
 import {
   getPublicOrderController,
   getPublicStoreController,
@@ -13,6 +13,7 @@ import {
   storeCouponPreviewController,
   storeQuoteController,
   storeEventsController,
+  storeVisitController,
   storeOgController,
   storeReceiptController,
   storeSubscribeController,
@@ -56,6 +57,8 @@ router.get("/:slug", catalogLimiter, validate({ params: storeSlugParamsSchema })
 // Buscador de agencias del checkout físico (solo las couriers que usa el negocio).
 router.get("/:slug/agencies", agenciesLimiter, validate({ params: storeSlugParamsSchema, query: storeAgenciesQuerySchema }), asyncHandler(storeAgenciesController));
 router.post("/:slug/events", eventsLimiter, validate({ params: storeSlugParamsSchema, body: storeEventsSchema }), asyncHandler(storeEventsController));
+// Visita: de dónde llegó la persona (su anuncio). No devuelve nada útil a quien la llama.
+router.post("/:slug/visit", eventsLimiter, validate({ params: storeSlugParamsSchema, body: storeVisitSchema }), asyncHandler(storeVisitController));
 router.post("/:slug/subscribe", receiptLimiter, validate({ params: storeSlugParamsSchema, body: storeSubscribeSchema }), asyncHandler(storeSubscribeController));
 router.post("/:slug/quote", orderLimiter, validate({ params: storeSlugParamsSchema, body: storeQuoteSchema }), asyncHandler(storeQuoteController));
 router.post("/:slug/coupon", checkoutLimiter, validate({ params: storeSlugParamsSchema, body: storeCouponPreviewSchema }), asyncHandler(storeCouponPreviewController));

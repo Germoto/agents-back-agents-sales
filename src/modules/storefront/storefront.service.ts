@@ -36,12 +36,15 @@ import { closeWebCart, scheduleWebCartRecovery } from "./store-recovery.service"
 import { consumeStoreLink, isMaskedEmail, linkPrice, linkState, maskEmail, realPhoneDigits, resolveCheckoutLink, type LinkDiscount } from "./store-links.service";
 import { handleExternalPaymentApproved } from "../agent/agent.service";
 import { loadWhatsappSender, sendMedia } from "../agent/outbound";
-import { companyHasLines, getLine, lineCanSend } from "../whatsapp-lines/lines.core";
+import { companyHasLines, getLine, lineCanSend, listLines } from "../whatsapp-lines/lines.core";
+import { isConnectedStatus } from "../whatsapp-lines/lines.service";
+import { smsTools } from "../../lib/smstools-client";
 import { buildBotConfig } from "../bot/bot.service";
 import { readReceiptImage } from "../agent/receipt-vision";
 import { claimPayment, matchPayments, updatePaymentStatus } from "../public-payments/public-payments.service";
 import type { AiSettings } from "../../lib/ai-providers";
 import { reportStorePurchase, storePixelId, type StoreWebClient } from "../meta-capi/meta-capi.service";
+import { linkVisitorToCustomer } from "./store-visitor.service";
 import { signDownloadToken } from "../../lib/jwt";
 import {
   cancelOrderEmails,
@@ -478,6 +481,8 @@ export async function getPublicStore(slug: string) {
   const guaranteeText = (text: string) => (isPhysical && text === DEFAULT_GUARANTEE.text ? PHYSICAL_GUARANTEE_TEXT : text);
   return {
     kind,
+    // Prefijo del país de la tienda para el campo de WhatsApp (null = el comprador elige).
+    prefijoTelefono: defaultDialPrefix(company.currency),
     envio: isPhysical ? { tipos: entregas, maxPorProducto: physical.maxQtyPerItem, prefijoTelefono: defaultDialPrefix(company.currency) } : null,
     pagos: { mercadoPago: pay.mercadoPago, manual: pay.manual, mpRecargo: pay.mpRecargo },
     portada: { slides, autoplay: cfg.carouselAutoplay, intervalSec: cfg.carouselIntervalSec },
@@ -723,6 +728,8 @@ export type StoreCheckoutInput = {
   /** Pedido pendiente guardado al escribir el celular (se completa, no se duplica). */
   draftId?: string | null;
   draftToken?: string | null;
+  /** Visitante de la tienda (cookie propia): une la compra con su anuncio de origen. */
+  visitorId?: string | null;
 };
 
 /** Ids de producto de un pedido (carrito o pedido antiguo de un solo producto). */
@@ -1195,6 +1202,8 @@ async function createPhysicalCheckout(store: Awaited<ReturnType<typeof resolveSt
       : mpLinkAmount(payNow, { feeMode: pc.mpFeeMode, feePercent: Number(pc.mpFeePercent), feeFixed: Number(pc.mpFeeFixed), feeIgv: pc.mpFeeIgv });
 
   const customer = await upsertStoreCustomer(companyId, ent.legacy, { phone, name, email, emailMarketing: input.emailMarketing });
+  // Une al visitante con su ficha: el pedido guarda de qué anuncio llegó.
+  client = await linkVisitorToCustomer(companyId, input.visitorId, customer.id, client);
 
   if (cod) {
     // Freno a pedidos falsos: un mismo número no acumula pedidos contra entrega sin cerrar.
@@ -1370,8 +1379,10 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
   const method: StoreCheckoutMethod = input.method === "MANUAL" ? "MANUAL" : "MERCADOPAGO";
 
   const name = input.name.trim();
-  const digits = (input.phone ?? "").replace(/\D/g, "");
-  if (digits && digits.length < 8) throw new AppError("El número de WhatsApp no es válido", 400);
+  // Un número local toma el prefijo del país de la tienda (980742446 → 51980742446).
+  const rawDigits = (input.phone ?? "").replace(/\D/g, "");
+  const digits = rawDigits ? buyerPhoneDigits(input.phone, defaultDialPrefix(company.currency)) ?? "" : "";
+  if (rawDigits && !digits) throw new AppError("El número de WhatsApp no es válido. Escríbelo con el código de país.", 400);
   // Link de compra: atribuye la venta y, si sigue vigente, trae su descuento.
   const linkRef = await resolveCheckoutLink(companyId, input.link);
   // El correo es opcional cuando hay WhatsApp (el acceso llega por ahí). En un link
@@ -1420,6 +1431,8 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
   // Cliente: WhatsApp real si lo dio; si no, teléfono sintético estable por email.
   const phone = digits ? normalizePhone(digits) : syntheticPhone(email as string);
   const customer = await upsertStoreCustomer(companyId, ent.legacy, { phone, name, email, emailMarketing: input.emailMarketing });
+  // Une al visitante con su ficha: el pedido guarda de qué anuncio llegó.
+  client = await linkVisitorToCustomer(companyId, input.visitorId, customer.id, client);
 
   // Pedido pendiente guardado al escribir el celular: se completa ese mismo (no se duplica).
   const draft = await findCheckoutDraft(companyId, input.draftId, input.draftToken);
@@ -1711,6 +1724,10 @@ export async function fulfillStoreOrder(
   }
 
   const delivered = emailOk || waDelivered;
+  // WhatsApp no salió pero el correo sí: queda una nota interna en el chat (no le llega al cliente).
+  if (emailOk && !waDelivered && order.phone && !order.phone.startsWith("web:")) {
+    void noteDeliveryByEmail(companyId, order.phone, order.email).catch(() => undefined);
+  }
   await prisma.storeOrder.update({
     where: { id: order.id },
     data: delivered
@@ -1729,6 +1746,20 @@ export async function fulfillStoreOrder(
   }
   console.log(`[storefront] pedido ${order.id} ${delivered ? "ENTREGADO" : "FALLIDO"} email=${emailOk} wa=${waDelivered}`);
   return { ok: true, receiptId };
+}
+
+/** Nota interna en el chat del comprador: la entrega no salió por WhatsApp y se fue por correo. */
+async function noteDeliveryByEmail(companyId: string, phone: string, email: string | null): Promise<void> {
+  const convo = await loadOrCreateConversation(companyId, phone, null, await storeLineId(companyId));
+  await recordMessage({
+    companyId,
+    customerId: convo.customerId,
+    conversationId: convo.conversationId,
+    role: "SYSTEM",
+    message: `📧 La entrega de la tienda web no salió por WhatsApp; se envió al correo${email ? ` ${email}` : ""}.`,
+    rawPayload: { source: STORE_ORDER_SOURCE },
+    silent: true,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2851,9 +2882,54 @@ export async function getStorefrontConfig(companyId: string) {
  */
 export async function storeLineId(companyId: string): Promise<string | null> {
   if (!(await companyHasLines(companyId))) return null;
-  const cfg = await prisma.storefrontConfig.findUnique({ where: { companyId }, select: { whatsappLineId: true } });
-  const line = await getLine(companyId, cfg?.whatsappLineId);
-  return lineCanSend(line) ? line!.id : null;
+  const [cfg, lines, mainConnected] = await Promise.all([
+    prisma.storefrontConfig.findUnique({ where: { companyId }, select: { whatsappLineId: true } }),
+    listLines(companyId),
+    mainLineConnected(companyId),
+  ]);
+  return pickStoreLine({ preferredId: cfg?.whatsappLineId ?? null, mainConnected, lines });
+}
+
+/**
+ * Por qué número escribe la tienda (null = la línea principal). Siempre una línea
+ * CONECTADA: la elegida en la tienda si está conectada; si no, la principal; y si la
+ * principal está caída, la siguiente línea conectada. Así el cliente que nace en la tienda
+ * no queda en un número que no puede enviar. `mainConnected` null = no se pudo saber
+ * (se trata como conectada, igual que antes). Puro.
+ */
+export function pickStoreLine(input: {
+  preferredId: string | null;
+  mainConnected: boolean | null;
+  lines: Array<{ id: string; isActive: boolean; account: string | null; archivedAt: Date | null; connected: boolean }>;
+}): string | null {
+  const usable = input.lines.filter((l) => l.isActive && !!l.account && !l.archivedAt && l.connected);
+  const preferred = input.preferredId ? usable.find((l) => l.id === input.preferredId) : undefined;
+  if (preferred) return preferred.id;
+  if (input.mainConnected !== false) return null;
+  return usable[0]?.id ?? null;
+}
+
+const MAIN_STATUS_TTL_MS = 60_000;
+const mainStatus = new Map<string, { at: number; connected: boolean | null }>();
+
+/** ¿El número principal está conectado? null si no se pudo saber. Se recuerda un minuto. */
+async function mainLineConnected(companyId: string): Promise<boolean | null> {
+  const hit = mainStatus.get(companyId);
+  if (hit && Date.now() - hit.at < MAIN_STATUS_TTL_MS) return hit.connected;
+  let connected: boolean | null = null;
+  try {
+    const config = await prisma.whatsappConfig.findUnique({ where: { companyId }, select: { provider: true, apiUrl: true, secret: true, account: true, isActive: true } });
+    if (!config || !config.isActive) connected = false;
+    else if (config.provider !== "SMSTOOLS") connected = true;
+    else if (config.apiUrl && config.secret && config.account) {
+      const accounts = await smsTools.getAccounts({ apiUrl: config.apiUrl, secret: config.secret }, 1, 100);
+      connected = isConnectedStatus(accounts.find((a) => a.unique === config.account)?.status);
+    }
+  } catch {
+    connected = null; // el proveedor no respondió: no se concluye nada
+  }
+  mainStatus.set(companyId, { at: Date.now(), connected });
+  return connected;
 }
 
 export async function updateStorefrontConfig(
@@ -3329,6 +3405,7 @@ export type StoreDraftInput = {
   coupon?: string | null;
   link?: string | null;
   sessionId?: string | null;
+  visitorId?: string | null;
   draftId?: string | null;
   draftToken?: string | null;
 };
@@ -3343,8 +3420,8 @@ export async function saveCheckoutDraft(slug: string, input: StoreDraftInput, cl
   if (store.kind === "PHYSICAL") return { draftId: null, token: null };
   const { company, cfg, ent } = store;
   const companyId = company.id;
-  const digits = (input.phone ?? "").replace(/\D/g, "");
-  if (digits.length < 9 || digits.length > 13) throw new AppError("El número de WhatsApp no es válido", 400);
+  const digits = buyerPhoneDigits(input.phone, defaultDialPrefix(company.currency));
+  if (!digits) throw new AppError("El número de WhatsApp no es válido", 400);
   const wantedIds = Array.from(new Set([...(input.productId ? [input.productId] : []), ...(input.productIds ?? [])]));
   const linkRef = await resolveCheckoutLink(companyId, input.link);
   const pricing = await priceCart(company, cfg, { productIds: wantedIds, bumpProductId: input.bumpProductId ?? null, coupon: input.coupon ?? null, link: linkRef?.discount ?? null })
@@ -3354,6 +3431,7 @@ export async function saveCheckoutDraft(slug: string, input: StoreDraftInput, cl
   const productName = items.length > 1 ? `${items[0].name} +${items.length - 1} más` : items[0].name;
   const phone = normalizePhone(digits);
   const customer = await upsertStoreCustomer(companyId, ent.legacy, { phone, name: "", email: null });
+  client = await linkVisitorToCustomer(companyId, input.visitorId, customer.id, client);
   const existing = await findCheckoutDraft(companyId, input.draftId, input.draftToken);
   const accessToken = existing?.accessToken ?? crypto.randomBytes(18).toString("base64url");
   const prevMd = (existing?.metadata ?? {}) as Record<string, unknown>;

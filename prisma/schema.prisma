@@ -212,6 +212,7 @@ model Company {
   storeOrders          StoreOrder[]
   whatsappGroups       WhatsappGroup[]
   storeEvents          StoreEvent[]
+  storeVisitors        StoreVisitor[]
   coupons              Coupon[]
   storeLinks           StoreLink[]
   aiUsage              AiUsage[]
@@ -2265,6 +2266,45 @@ model StoreEvent {
   @@index([companyId, createdAt])
   @@index([companyId, type, createdAt])
   @@index([campaignId])
+}
+
+/// Visitante de la tienda web: de dónde llegó (anuncio, clic de Meta, utm). Se liga al
+/// cliente cuando escribe su WhatsApp o correo en el checkout, y la venta hereda de aquí
+/// su atribución aunque el pago llegue por otro camino. Los identificadores de Meta
+/// (`fbclid`, `fbc`, `fbp`) nunca salen del backend.
+model StoreVisitor {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId   String    @db.Uuid
+  /// Valor de la cookie propia `fa_vid` (90 días).
+  visitorKey  String
+  /// Sin FK: si se borra el cliente, la visita se conserva para los reportes.
+  customerId  String?   @db.Uuid
+  fbclid      String?
+  fbc         String?
+  fbp         String?
+  utmSource   String?
+  utmMedium   String?
+  utmCampaign String?
+  utmContent  String?
+  utmTerm     String?
+  /// Id del anuncio (llega en `utm_content`).
+  adId        String?
+  referrer    String?
+  landingUrl  String?
+  /// "mobile" | "tablet" | "desktop".
+  device      String?
+  ip          String?
+  userAgent   String?
+  /// Último toque si volvió desde otro anuncio: {at, fbc, adId, utm..., landingUrl}.
+  lastTouch   Json?
+  linkedAt    DateTime?
+  firstSeenAt DateTime  @default(now())
+  lastSeenAt  DateTime  @default(now())
+  company     Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, visitorKey])
+  @@index([companyId, customerId, lastSeenAt])
+  @@index([companyId, adId, firstSeenAt])
 }
 
 enum StoreOrderStatus {

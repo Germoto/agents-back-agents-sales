@@ -29,6 +29,7 @@ import { storeReceiptPublicUrl, type StoreOrderRequest } from "./storefront-uplo
 import { listStoreEmails, sendStoreTestEmail, subscribeToStore, unsubscribeByToken } from "./storefront-email.service";
 import { cancelCampaign, createCampaign, deleteCampaign, duplicateCampaign, getCampaign, listCampaigns, listEmailTags, previewAudience, searchEmailContacts, sendCampaignTest, startCampaign, updateCampaign } from "./storefront-campaigns.service";
 import { prisma } from "../../lib/prisma";
+import { recordStoreVisit, type StoreVisitInput } from "./store-visitor.service";
 
 // ---------------- Público ----------------
 
@@ -82,6 +83,18 @@ export async function storeReceiptController(req: Request, res: Response) {
 export async function storeEventsController(req: Request, res: Response) {
   const body = req.body as { sessionId: string; events: { type: string; productId?: string | null; campaignId?: string | null }[] };
   return res.json(await recordStoreEvents(String(req.params.slug), body.sessionId, body.events));
+}
+
+/** Visita a la tienda: guarda de dónde llegó (anuncio, clic de Meta, utm). */
+export async function storeVisitController(req: Request, res: Response) {
+  const slug = String(req.params.slug ?? "").trim().toLowerCase();
+  const company = await prisma.company.findUnique({ where: { slug }, select: { id: true, isActive: true } });
+  if (!company || !company.isActive) throw new AppError("Tienda no encontrada", 404);
+  await recordStoreVisit(company.id, req.body as StoreVisitInput, {
+    ip: req.ip ?? null,
+    ua: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"].slice(0, 300) : null,
+  });
+  return res.status(204).end();
 }
 
 export async function storeQuoteController(req: Request, res: Response) {

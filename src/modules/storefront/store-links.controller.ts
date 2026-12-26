@@ -119,12 +119,12 @@ export async function publicStoreLinkController(req: Request, res: Response) {
 }
 
 export async function storeDraftController(req: Request, res: Response) {
-  const b = req.body as { pageUrl?: string | null; sessionId?: string | null };
+  const b = req.body as { pageUrl?: string | null; sessionId?: string | null; fbp?: string | null; fbc?: string | null };
   const client = {
     ip: req.ip ?? null,
     ua: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"].slice(0, 300) : null,
-    fbp: null,
-    fbc: null,
+    fbp: b.fbp ?? null,
+    fbc: b.fbc ?? null,
     url: b.pageUrl ?? null,
     sessionId: b.sessionId ?? null,
   };
