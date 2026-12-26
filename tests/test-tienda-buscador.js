@@ -71,5 +71,18 @@ let ok = 0, bad = 0; const t = (n, g, w) => { if (JSON.stringify(g) === JSON.str
   t("el navegador no puede inventar búsquedas", J.journeyRows("c1", "s1", [{ type: "SONG_SEARCH" }, { type: "SEARCH_BUY" }, { type: "SEARCH_WA" }], { visitorId: "v1", customerId: null, toMeta: false }).map((r) => r.type), ["SEARCH_BUY", "SEARCH_WA"]);
   t("el agente sabe qué buscó", [P.webSearchLineForTest({ webSearches: ["corazon serrano", "grupo 5"] }), P.webSearchLineForTest({ webSearches: [] }), P.webSearchLineForTest({})], ["BUSCÓ EN LA TIENDA WEB: «corazon serrano», «grupo 5». Es lo que le interesa: tenlo en cuenta si pregunta por contenido o canciones.", null, null]);
 
+  // ---------- guardado: el validador conserva el buscador y la herramienta avisa lo que descarta
+  const Z = require(root + "/dist/src/modules/storefront/storefront.schemas.js");
+  const C = require(root + "/dist/src/modules/copilot/copilot.controller.js");
+  const PID = "28dc8e16-82e1-47d3-9195-fd2fe52a25d1";
+  const pz = Z.updateStorefrontConfigSchema.safeParse({ productOverrides: { [PID]: { songSearch: { enabled: true, title: "Busca" }, inventado: 1 } } });
+  t("el validador conserva songSearch", [pz.success, pz.data.productOverrides[PID].songSearch], [true, { enabled: true, title: "Busca" }]);
+  t("null quita el buscador sin romper", Z.updateStorefrontConfigSchema.safeParse({ productOverrides: { [PID]: { songSearch: null } } }).success, true);
+  const sent = { [PID]: { songSearch: { enabled: true, titulo: "x" }, inventado: 1 } };
+  const av = C.droppedOverrideFields(sent, pz.data.productOverrides, {});
+  t("avisa campo inexistente, ajuste mal escrito y buscador que no quedó encendido", [av.length, /inventado/.test(av[0]), /titulo/.test(av[1]), /NO quedó encendido/.test(av[2])], [3, true, true, true]);
+  t("sin avisos cuando todo se guardó", C.droppedOverrideFields({ [PID]: { songSearch: { enabled: true } } }, { [PID]: { songSearch: { enabled: true } } }, { [PID]: { songSearch: { enabled: true } } }), []);
+  t("sin productOverrides no hay avisos", C.droppedOverrideFields(undefined, undefined, {}), []);
+
   console.log(`tienda buscador: ${ok} ok, ${bad} fallas`); process.exit(bad ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(1); });

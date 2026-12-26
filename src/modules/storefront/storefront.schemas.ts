@@ -235,6 +235,8 @@ export const updateStorefrontConfigSchema = z.object({
             .nullable()
             .optional(),
           landing: z.any().optional(),
+          // Buscador «¿Está tu canción?» (se sanitiza en el servicio; null lo quita).
+          songSearch: z.any().optional(),
         })
         .nullable(),
     )
