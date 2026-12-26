@@ -19,7 +19,12 @@ let ok = 0, bad = 0; const t = (n, g, w) => { if (JSON.stringify(g) === JSON.str
   const manual = [{ method: "Yape", number: "999", holder: "A" }, { method: "Plin", number: "888", holder: "A" }];
   t("apagado: todo como siempre", S.publicPaymentMethods({ mercadoPago: true, manual, yapeMp: false }), { mercadoPago: true, manual, yapeMp: false, manualRespaldo: [] });
   const on = S.publicPaymentMethods({ mercadoPago: true, manual, yapeMp: true });
-  t("encendido: el Yape al número sale de la lista y queda de respaldo; Plin sigue", [on.yapeMp, on.manual.map((m) => m.method), on.manualRespaldo.map((m) => m.method)], [true, ["Plin"], ["Yape"]]);
+  t("métodos separados: el Yape al número sale y queda de respaldo; Plin sigue", [on.yapeMp, on.manual.map((m) => m.method), on.manualRespaldo.map((m) => m.method)], [true, ["Plin"], ["Yape"]]);
+  const combo = S.publicPaymentMethods({ mercadoPago: true, manual: [{ method: "Yape / Plin", number: "999", holder: "A" }], yapeMp: true });
+  t("un solo método «Yape / Plin»: sigue visible para Plin y otras billeteras", [combo.manual.map((m) => m.method), combo.manualRespaldo.length], [["Yape / Plin"], 0]);
+  const mix = S.publicPaymentMethods({ mercadoPago: true, manual: [{ method: "Yape", number: "1", holder: "A" }, { method: "Transferencia BCP", number: "2", holder: "A" }], yapeMp: true });
+  t("otros métodos (transferencia) siguen visibles", [mix.manual.map((m) => m.method), mix.manualRespaldo.map((m) => m.method)], [["Transferencia BCP"], ["Yape"]]);
+  t("quien paga con Yape desde «otra billetera» confirma con su código", [S.confirmPaymentProblem({ method: "YAPE", securityCode: "934", hasFile: false }), S.confirmPaymentProblem({ method: "PLIN", payerName: "Juan Pérez", hasFile: false })], [null, null]);
 
   // ---------- mensajes de rechazo
   t("código vencido o incorrecto", /código de aprobación/.test(MP.yapeRejectionText("cc_rejected_bad_filled_security_code")), true);

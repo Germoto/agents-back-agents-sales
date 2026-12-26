@@ -361,15 +361,19 @@ async function storePaymentOptions(companyId: string, cfg: { manualPaymentsEnabl
 }
 
 const isYapeMethod = (m: { method: string }) => /yape/i.test(m.method);
+/** Solo Yape: un método combinado («Yape / Plin») también recibe Plin y otras billeteras. */
+const isYapeOnly = (m: { method: string }) => isYapeMethod(m) && !/plin/i.test(m.method);
 
 /**
- * Métodos de pago que ve el comprador. Con «Yape con aprobación» encendido, el Yape al
- * número sale de la lista y queda solo como respaldo (`manualRespaldo`), por si Mercado
- * Pago no responde. Plin y los demás siguen igual. Puro.
+ * Métodos de pago que ve el comprador. Con «Yape con aprobación» encendido quedan tres
+ * opciones: Yape (código de aprobación), «Plin u otra billetera» (al número) y tarjeta.
+ * En `manual` va todo número que reciba Plin u otra billetera, incluido un método
+ * combinado «Yape / Plin»; un número que es solo de Yape sale de la lista. Todo lo que
+ * recibe Yape queda además en `manualRespaldo`, por si Mercado Pago no responde. Puro.
  */
 export function publicPaymentMethods(pay: { mercadoPago: boolean; manual: { method: string; number: string; holder: string }[]; yapeMp: boolean }) {
   if (!pay.yapeMp) return { mercadoPago: pay.mercadoPago, manual: pay.manual, yapeMp: false, manualRespaldo: [] as typeof pay.manual };
-  return { mercadoPago: pay.mercadoPago, manual: pay.manual.filter((m) => !isYapeMethod(m)), yapeMp: true, manualRespaldo: pay.manual.filter(isYapeMethod) };
+  return { mercadoPago: pay.mercadoPago, manual: pay.manual.filter((m) => !isYapeOnly(m)), yapeMp: true, manualRespaldo: pay.manual.filter(isYapeOnly) };
 }
 
 export async function getPublicStore(slug: string) {
@@ -736,6 +740,8 @@ export type StoreCheckoutInput = {
   method?: StoreCheckoutMethod;
   /** Yape con aprobación: celular de Yape y código de aprobación de la app. */
   yape?: { phone: string; otp: string } | null;
+  /** Eligió «Plin u otra billetera» (al número) en una tienda con Yape con aprobación. */
+  wallet?: boolean;
   coupon?: string | null;
   emailMarketing?: boolean;
   bumpProductId?: string | null;
@@ -1478,6 +1484,8 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
       accessToken,
       metadata: {
         ...(method === "YAPE_MP" ? { yapeMp: true } : {}),
+        // «Plin u otra billetera»: la página de confirmación abre en ese modo (nombre o código de Yape).
+        ...(method === "MANUAL" && input.wallet ? { payChoice: "WALLET" } : {}),
         listPrice: subtotal,
         feeMode: pc?.mpFeeMode ?? null,
         ...(coupon ? { coupon: { couponId: coupon.couponId, code: coupon.code, discount: coupon.discount } } : {}),
@@ -1744,6 +1752,8 @@ async function manualPaymentBlock(order: Pick<StoreOrderRow, "companyId" | "curr
     // Confirmado por el comprador: con captura o solo con el titular / código de seguridad.
     comprobanteSubido: Boolean(order.receiptMediaUrl) || Boolean(((order.metadata ?? {}) as { receiptUploadedAt?: unknown }).receiptUploadedAt),
     conCaptura: Boolean(order.receiptMediaUrl),
+    // «Plin u otra billetera»: confirma con el nombre de quien pagó (o el código, si usó Yape).
+    billetera: ((order.metadata ?? {}) as { payChoice?: unknown }).payChoice === "WALLET",
   };
 }
 

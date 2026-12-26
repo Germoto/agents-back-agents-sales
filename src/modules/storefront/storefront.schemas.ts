@@ -41,6 +41,8 @@ export const storeCheckoutSchema = z.object({
   method: z.enum(["MERCADOPAGO", "MANUAL", "YAPE_MP"]).optional(),
   // Yape con aprobación (method YAPE_MP): celular de Yape y código de aprobación de la app.
   yape: z.object({ phone: z.string().trim().min(6).max(20), otp: z.string().trim().min(4).max(8) }).optional().nullable(),
+  // Eligió «Plin u otra billetera» (pago al número, con Yape con aprobación encendido).
+  wallet: z.boolean().optional(),
   // Atribución Meta (píxel): cookies _fbp/_fbc y URL de la página (opcionales).
   fbp: z.string().trim().max(120).optional().nullable(),
   fbc: z.string().trim().max(300).optional().nullable(),
