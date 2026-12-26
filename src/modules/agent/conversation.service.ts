@@ -95,6 +95,8 @@ export interface ConversationState {
     status?: string | null;
     rejection?: { reason: string; attempts: number } | null;
   } | null;
+  /** Lo último que el cliente buscó en el buscador de la tienda web (store-song-search.ts). */
+  webSearches?: string[] | null;
   /** Recompra (repurchase.ts): `at` de la captura que reabrió una venta ya cerrada. */
   saleReopenedAt?: string | null;
   /** Recompra: `at` de la captura que reabrió la venta sin poder saber qué producto pagó. */

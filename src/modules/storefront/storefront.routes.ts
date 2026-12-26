@@ -8,6 +8,7 @@ import { approveStoreOrderSchema, campaignAudiencePreviewSchema, campaignIdParam
 import {
   approveStoreOrderController,
   customerJourneyController,
+  songIndexController,
   deleteStoreOrderController,
   cancelCampaignController,
   campaignTestController,
@@ -66,6 +67,9 @@ router.post("/email-campaigns/:id/test", validate({ params: campaignIdParamsSche
 router.post("/email-campaigns/:id/start", validate({ params: campaignIdParamsSchema, body: campaignStartSchema }), asyncHandler(startCampaignController));
 router.post("/email-campaigns/:id/cancel", validate({ params: campaignIdParamsSchema }), asyncHandler(cancelCampaignController));
 router.get("/metrics", validate({ query: storeMetricsQuerySchema }), asyncHandler(storeMetricsController));
+// Buscador de canciones de un producto: estado del índice y «Reindexar ahora».
+router.get("/products/:id/song-index", validate({ params: campaignIdParamsSchema }), asyncHandler(songIndexController));
+router.post("/products/:id/song-index", validate({ params: campaignIdParamsSchema }), asyncHandler(songIndexController));
 // Recorrido de un cliente en la tienda (pestaña «Tienda» de su ficha).
 router.get("/customers/:id/journey", validate({ params: campaignIdParamsSchema }), asyncHandler(customerJourneyController));
 router.get("/orders", validate({ query: storeOrdersQuerySchema }), asyncHandler(listStoreOrdersController));

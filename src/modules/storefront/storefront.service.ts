@@ -45,6 +45,7 @@ import { claimPayment, matchPayments, updatePaymentStatus } from "../public-paym
 import type { AiSettings } from "../../lib/ai-providers";
 import { reportStorePurchase, storePixelId, type StoreWebClient } from "../meta-capi/meta-capi.service";
 import { linkVisitorToCustomer } from "./store-visitor.service";
+import { rebuildSongIndex, cleanSongQuery, sanitizeSongSearch, searchStoreSongs, songIndexStatus, songSearchMetrics, songSearchOf, type SongSearchConfig } from "./store-song-search";
 import { journeyRows, journeyToMeta, recordServerEvent, storeAdFunnel, visitorContext, type JourneyEventInput } from "./store-journey.service";
 import { signDownloadToken } from "../../lib/jwt";
 import {
@@ -159,6 +160,8 @@ export type ProductOverride = {
   hiddenImages?: string[] | null;
   /** Landing de ventas de la ficha (hero, cifras, dolor, muestra, testimonios, order bump, garantía). */
   landing?: LandingOverride | null;
+  /** Buscador «¿Está tu canción?» sobre la carpeta de Drive de la entrega (apagado por defecto). */
+  songSearch?: SongSearchConfig | null;
 };
 export type ProductOverrides = Record<string, ProductOverride>;
 
@@ -562,6 +565,8 @@ export async function getPublicStore(slug: string) {
       whatsappNumber: cfg.whatsappNumber ? cfg.whatsappNumber.replace(/\D/g, "") || null : null,
     },
     productos: mapped.map(({ p, b, ov, images, category, categories, recursos, shortDescription }) => {
+      // Buscador de la ficha: solo textos y posición; las carpetas excluidas no salen de aquí.
+      const ss = !isPhysical && ov?.songSearch?.enabled ? songSearchOf(ov.songSearch) : null;
       const ld = ov?.landing ?? {};
       const priceText = b.priceText ?? b.price;
       // El order bump es solo de la tienda digital.
@@ -621,6 +626,7 @@ export async function getPublicStore(slug: string) {
         category,
         categories,
         recursos,
+        buscador: ss ? { titulo: ss.title, placeholder: ss.placeholder, textoConResultado: ss.foundText, textoSinResultado: ss.notFoundText, boton: ss.buttonLabel, posicion: ss.position } : null,
         benefits: b.benefits,
         includes: b.includes,
         bonuses: b.bonuses,
@@ -1647,6 +1653,29 @@ export async function createStoreCheckout(slug: string, input: StoreCheckoutInpu
     items,
     descuento: coupon ? { code: coupon.code, amount: coupon.discount } : null,
   };
+}
+
+/**
+ * Público: «¿Está tu canción?». Busca en los nombres de los archivos de Drive del producto.
+ * Solo responde si ese producto está en la tienda y tiene el buscador encendido.
+ */
+export async function searchStoreProductSongs(slug: string, productId: string, input: { q?: unknown; sessionId?: unknown; visitorId?: unknown }) {
+  const { company, cfg } = await resolveStore(slug);
+  if (!cfg.productIds.includes(productId)) throw new AppError("Producto no encontrado", 404);
+  const ov = overridesOf(cfg)[productId];
+  if (!ov?.songSearch?.enabled) throw new AppError("Este producto no tiene buscador", 404);
+  const query = cleanSongQuery(input.q);
+  if (!query) throw new AppError("Escribe al menos 3 letras del artista o del tema.", 400);
+  const who = await visitorContext(company.id, typeof input.visitorId === "string" ? input.visitorId : null);
+  const sessionId = (typeof input.sessionId === "string" ? input.sessionId.trim().slice(0, 64) : "") || "anon";
+  return searchStoreSongs({ companyId: company.id, productId, config: songSearchOf(ov.songSearch), query, sessionId, ...who });
+}
+
+/** Panel: estado del índice del buscador de un producto, y «Reindexar ahora». */
+export async function songIndexOfProduct(companyId: string, productId: string, rebuild = false) {
+  const product = await prisma.product.findFirst({ where: { id: productId, companyId }, select: { id: true } });
+  if (!product) throw new AppError("Producto no encontrado", 404);
+  return rebuild ? rebuildSongIndex(companyId, productId) : songIndexStatus(productId);
 }
 
 /** Celular (9 dígitos, sin código de país) y código de aprobación (6 dígitos) de Yape, ya limpios. Puro. */
@@ -3055,6 +3084,8 @@ export async function storeMetrics(companyId: string, opts: StoreMetricsOpts | n
     pendientes: { pedidos: pending.length, monto: Number(pendMonto.toFixed(2)), montoText: money(pendMonto) },
     conversion: visitas > 0 ? Number(((buyers.size / visitas) * 100).toFixed(1)) : null,
     embudo,
+    // Buscador «¿Está tu canción?»: uso, resultados, clics, conversión y lo más buscado.
+    buscador: await songSearchMetrics(companyId, since, until, productId).catch(() => null),
     // Por anuncio (solo visitas con visitante conocido): visitas → carrito → checkout → confirmó → compra.
     porAnuncio: productId ? [] : await storeAdFunnel(companyId, since, until).catch(() => []),
     porProducto: [...byProduct.entries()]
@@ -3438,8 +3469,10 @@ export async function updateStorefrontConfig(
       const hiddenImages = Array.from(new Set((ov.hiddenImages ?? []).filter((u) => typeof u === "string" && productImages.has(u))));
       const imageUrl = ov.imageUrl && !hiddenImages.includes(ov.imageUrl) ? ov.imageUrl : null;
       const landing = sanitizeLanding(ov.landing, { isOwnUpload, productFileUrls: new Set(prod.files.map((f) => f.url)), productId: pid, eligibleIds: new Set(eligibleRows.map((p) => p.id)) });
+      const songSearch = sanitizeSongSearch(ov.songSearch);
       const clean: ProductOverride = {
         ...(landing ? { landing } : {}),
+        ...(songSearch ? { songSearch } : {}),
         ...(imageUrl ? { imageUrl } : {}),
         ...(hiddenImages.length ? { hiddenImages } : {}),
         ...(categories.length ? { categories } : {}),

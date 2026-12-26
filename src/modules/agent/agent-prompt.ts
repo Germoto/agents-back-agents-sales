@@ -583,6 +583,14 @@ function webCartLine(state: ConversationState): string | null {
   );
 }
 
+/** Lo que el cliente buscó en el buscador de la tienda web. Dato de contexto, no una regla. */
+function webSearchLine(state: ConversationState): string | null {
+  const list = (state.webSearches ?? []).filter(Boolean);
+  if (!list.length) return null;
+  return `BUSCÓ EN LA TIENDA WEB: ${list.map((q) => `«${q}»`).join(", ")}. Es lo que le interesa: tenlo en cuenta si pregunta por contenido o canciones.`;
+}
+export const webSearchLineForTest = webSearchLine;
+
 /** Solo para pruebas: la línea de contexto del pedido web. */
 export const webCartLineForTest = webCartLine;
 
@@ -921,6 +929,7 @@ export function buildSystemPrompt(config: BotConfig, state: ConversationState, e
     ...(offeredSlotsLine(state, config) ? [offeredSlotsLine(state, config)!, ""] : []),
     // Tienda web: compra que dejó a medias y por la que se le escribió (recuperación de carrito).
     ...(webCartLine(state) ? [webCartLine(state)!, ""] : []),
+    ...(webSearchLine(state) ? [webSearchLine(state)!, ""] : []),
     // Agenda: cita vigente del cliente (sin esto el modelo "agenda" otra en vez de moverla).
     ...(upcomingBookingLine(extra) ? [upcomingBookingLine(extra)!, ""] : []),
     // Envíos: pedido vigente del cliente (estado, pagos, agencia, guía).

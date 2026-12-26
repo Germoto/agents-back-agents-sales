@@ -69,6 +69,7 @@ import { blockedFolderIdsFor, stripBlockedFolderLinks } from "../drive/drive-gua
 import { summarizeCart } from "./cart.service";
 import { reopenSaleForNewReceipt } from "./repurchase";
 import { cancelWebCartReminders, syncWebOrderContext, webCartOf } from "../storefront/store-recovery.service";
+import { recentSongSearches } from "../storefront/store-song-search";
 import { resolveCompanyIdByPhone } from "../public-payments/public-payments.service";
 import { getLinkedPhone } from "../whatsapp-config/whatsapp-config.service";
 import {
@@ -940,6 +941,8 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
   if (customerId && (await syncWebOrderContext(companyId, customerId, runtime.state))) {
     await saveState(conversationId, runtime.state).catch(() => undefined);
   }
+  // Lo que buscó en el buscador de la tienda (si lo usó): contexto para esta respuesta.
+  if (customerId) runtime.state.webSearches = await recentSongSearches(companyId, customerId).catch(() => []);
 
   let config;
   try {

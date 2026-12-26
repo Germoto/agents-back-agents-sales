@@ -4,6 +4,8 @@ import { AppError } from "../../lib/app-error";
 import {
   approveStoreOrder,
   checkCardPayment,
+  searchStoreProductSongs,
+  songIndexOfProduct,
   createCoupon,
   createStoreCheckout,
   deleteCoupon,
@@ -80,6 +82,19 @@ export async function storeReceiptController(req: Request, res: Response) {
   // La captura es opcional: alcanza con el titular o el código de seguridad.
   const mediaUrl = req.file ? storeReceiptPublicUrl(order.companyId, req.file.filename) : null;
   return res.json(await submitStoreReceipt(order.id, { mediaUrl, payerName: str(req.body?.payerName), method: str(req.body?.method), securityCode: str(req.body?.securityCode) }));
+}
+
+/** «¿Está tu canción?»: búsqueda pública en los nombres de los archivos del producto. */
+export async function storeSongSearchController(req: Request, res: Response) {
+  const id = String(req.params.id ?? "");
+  if (!/^[0-9a-f-]{36}$/i.test(id)) throw new AppError("Producto no encontrado", 404);
+  res.setHeader("Cache-Control", "no-store");
+  return res.json(await searchStoreProductSongs(String(req.params.slug), id, { q: req.query.q, sessionId: req.query.s, visitorId: req.query.v }));
+}
+
+/** Panel: estado del índice del buscador de un producto (GET) o «Reindexar ahora» (POST). */
+export async function songIndexController(req: Request, res: Response) {
+  return res.json(await songIndexOfProduct(req.user!.companyId, String(req.params.id), req.method === "POST"));
 }
 
 /** Tarjeta en el formulario: cómo quedó el pago después de la verificación del banco. */

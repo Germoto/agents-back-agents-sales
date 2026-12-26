@@ -14,6 +14,7 @@ import {
   storeQuoteController,
   storeEventsController,
   storeCardStatusController,
+  storeSongSearchController,
   storeVisitController,
   storeOgController,
   storeReceiptController,
@@ -35,6 +36,8 @@ const eventsLimiter = makeRateLimiter({ windowMs: 5 * 60_000, max: 120, message:
 const agenciesLimiter = makeRateLimiter({ windowMs: 5 * 60_000, max: 90, message: "Demasiadas búsquedas, intenta en un momento." });
 // Pocos por visitante: cada uno puede terminar en un WhatsApp del negocio a ese número.
 const draftLimiter = makeRateLimiter({ windowMs: 15 * 60_000, max: 6, message: "Demasiados intentos, intenta en unos minutos." });
+// Buscador de canciones: pocas consultas por visitante, para que no se pueda copiar el catálogo.
+const songSearchLimiter = makeRateLimiter({ windowMs: 5 * 60_000, max: 30, message: "Demasiadas búsquedas, intenta en unos minutos." });
 const receiptLimiter = makeRateLimiter({ windowMs: 15 * 60_000, max: 5, message: "Demasiados comprobantes enviados, intenta en unos minutos." });
 
 // Caddy on_demand_tls `ask`: ¿este subdominio tiene tienda activa?
@@ -59,6 +62,8 @@ router.post("/order/:id/card-status", orderLimiter, validate({ params: storeOrde
 router.get("/:slug", catalogLimiter, validate({ params: storeSlugParamsSchema }), asyncHandler(getPublicStoreController));
 // Buscador de agencias del checkout físico (solo las couriers que usa el negocio).
 router.get("/:slug/agencies", agenciesLimiter, validate({ params: storeSlugParamsSchema, query: storeAgenciesQuerySchema }), asyncHandler(storeAgenciesController));
+// «¿Está tu canción?»: nombres de archivos del producto, nunca links.
+router.get("/:slug/product/:id/search", songSearchLimiter, asyncHandler(storeSongSearchController));
 router.post("/:slug/events", eventsLimiter, validate({ params: storeSlugParamsSchema, body: storeEventsSchema }), asyncHandler(storeEventsController));
 // Visita: de dónde llegó la persona (su anuncio). No devuelve nada útil a quien la llama.
 router.post("/:slug/visit", eventsLimiter, validate({ params: storeSlugParamsSchema, body: storeVisitSchema }), asyncHandler(storeVisitController));
