@@ -803,6 +803,8 @@ export interface TurnContext {
   /** Resultados que devolvió Drive (buscar_en_drive / obtener_muestra) en ESTE turno: con
    *  resultados, derivar_humano por CONSULTA se rechaza (el agente sí puede responder). */
   driveHitsThisTurn?: number;
+  /** Archivos (no carpetas) que devolvió buscar_en_drive en ESTE turno, en orden. */
+  driveTurnFiles?: { productId: string; id: string; name: string }[];
   /** Búsquedas de agencias hechas en ESTE turno (buscar_agencias tiene tope). */
   agencySearchesThisTurn?: number;
   /** Registro del turno: cada herramienta ejecutada y si devolvió error (`sistema` = la
@@ -4090,6 +4092,7 @@ export async function executeTool(
         }
         const r = await searchProductDrive(driveProductOf(ctx, product), query, { offset, limit: 12 });
         if (r.entries.length) ctx.driveHitsThisTurn = (ctx.driveHitsThisTurn ?? 0) + r.entries.length;
+        for (const e of r.entries) if (!e.isFolder) (ctx.driveTurnFiles ??= []).push({ productId: product.id, id: e.id, name: e.name });
         const indiceNota = r.indice.estado === "construyendo" || r.indice.estado === "sin indice" ? " (índice aún construyéndose: se buscó en vivo, puede faltar contenido profundo)" : r.indice.parcial ? " (índice parcial: carpetas muy grandes)" : "";
         return JSON.stringify({
           ok: true,

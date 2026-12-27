@@ -26,7 +26,7 @@ import { extractEmail } from "../../lib/email";
 import { prisma } from "../../lib/prisma";
 import { voiceRuleApplies, VOICE_DUE_NOTE, voiceRetryNote } from "./voice-guard";
 import { voiceToolAvailable } from "./agent-tools";
-import { deniesHavingIt, cleanDriveQuery, driveDenialRetryNote, DRIVE_SEARCH_TOOLS } from "../drive/drive-link-guard";
+import { deniesHavingIt, cleanDriveQuery, driveDenialRetryNote, DRIVE_SEARCH_TOOLS, stripSendPlaceholders, promisesAttachment, pickPromisedFile } from "../drive/drive-link-guard";
 import { deliveryDriveRefs } from "../../lib/google-drive";
 
 const MAX_ITERATIONS = 6;
@@ -1332,6 +1332,28 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
         messages.push({ role: "assistant", content: final });
         messages.push({ role: "user", content: driveDenialRetryNote(query, result ?? "(revisa los resultados de tu búsqueda de este turno)", systemHits > 0) });
         continue;
+      }
+    }
+    // Guardia de Drive: el modelo promete una muestra (o escribe «[ENVIAR MUESTRA]») y no
+    // adjunta nada, habiendo encontrado archivos en este turno. El sistema envía el que
+    // mejor calza con lo que dijo, por el mismo camino que enviar_archivo_drive. La etiqueta
+    // entre corchetes nunca sale. Sin llamada extra a la IA.
+    if (final) {
+      const stripped = stripSendPlaceholders(final);
+      const hits = ctx.driveTurnFiles ?? [];
+      const attached =
+        ctx.outbox.some((m) => m.kind === "media") ||
+        (ctx.turnLog ?? []).some((t) => ["enviar_archivo_drive", "obtener_muestra", "enviar_multimedia", "enviar_ficha"].includes(t.tool));
+      if ((stripped.removed > 0 || promisesAttachment(final)) && hits.length && !attached && toolNames.has("enviar_archivo_drive")) {
+        const pick = pickPromisedFile(hits, `${final} ${trailingUserText(history)}`);
+        const result = pick ? await executeTool("enviar_archivo_drive", { productId: pick.productId, fileId: pick.id }, ctx).catch(() => null) : null;
+        if (result) logTool(ctx, "enviar_archivo_drive", result, true);
+        (ctx.guardEvents ??= []).push(`muestra prometida sin adjunto: el sistema envió «${(pick?.name ?? "").slice(0, 80)}» de la búsqueda del turno`);
+        console.warn(`[agent] prometió muestra sin adjuntar; el sistema envía un resultado de la búsqueda convo=${ctx.conversationId} file=${pick?.id}`);
+      }
+      if (stripped.removed > 0) {
+        (ctx.guardEvents ??= []).push("etiqueta de envío escrita como texto: se quitó del mensaje");
+        final = stripped.text;
       }
     }
     // Guardia de la nota de voz: la regla del dueño se cumplía y el modelo contestó por

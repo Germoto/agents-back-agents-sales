@@ -84,6 +84,53 @@ export function deniesHavingIt(text: string | null | undefined): boolean {
   return !!text && DENIAL_RE.test(text);
 }
 
+// Etiqueta de envío que el modelo escribe como texto en vez de adjuntar («[ENVIAR MUESTRA]»,
+// pasó en prod el 27-dic-2026). Solo en MAYÚSCULAS y sola en su línea: no es texto para el cliente.
+const PLACEHOLDER_LINE_RE = /^[ \t]*\[(?:ENVIAR|ENV[IÍ]O|ADJUNT[A-ZÁÉÍÓÚ]*|MANDAR|MUESTRA|VIDEO|AUDIO|IMAGEN|FOTO|ARCHIVO)[^\]\n]{0,60}\][ \t]*$/gm;
+
+/** Quita las etiquetas de envío escritas como texto. */
+export function stripSendPlaceholders(text: string | null | undefined): { text: string; removed: number } {
+  if (!text || !text.includes("[")) return { text: text ?? "", removed: 0 };
+  let removed = 0;
+  const out = text
+    .replace(PLACEHOLDER_LINE_RE, () => {
+      removed++;
+      return "";
+    })
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return removed ? { text: out, removed } : { text, removed: 0 };
+}
+
+const PROMISE_RE =
+  /\b(?:te|les?)\s+(?:paso|mando|env[ií]o|dejo|comparto|muestro)\b[^.\n]{0,80}\b(?:muestras?|videos?|demos?|ejemplos?|pistas?|karaokes?|temas?|canci[oó]n(?:es)?|archivos?|audios?|remix(?:es)?)(?![a-záéíóúñ])/i;
+
+/** ¿El texto le promete al cliente un archivo en este mismo mensaje? */
+export function promisesAttachment(text: string | null | undefined): boolean {
+  return !!text && PROMISE_RE.test(text);
+}
+
+/**
+ * De los archivos que devolvió la búsqueda del turno, el que mejor calza con lo que el
+ * agente dijo que iba a mandar (palabras del nombre presentes en el texto). Con empate,
+ * el primero de la búsqueda. null = no hay archivos.
+ */
+export function pickPromisedFile<T extends { id: string; name: string }>(hits: T[], text: string): T | null {
+  if (!hits.length) return null;
+  const said = new Set(normalizeText(text).split(" ").filter((w) => w.length >= 3));
+  let best = hits[0];
+  let bestScore = -1;
+  for (const h of hits) {
+    const words = [...new Set(normalizeText(h.name.replace(/\.[a-z0-9]{2,4}$/i, "")).split(" ").filter((w) => w.length >= 3))];
+    const score = words.filter((w) => said.has(w)).length;
+    if (score > bestScore) {
+      best = h;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
 export const DRIVE_SEARCH_TOOLS = ["buscar_en_drive", "obtener_muestra", "enviar_archivo_drive"];
 
 /** Nota para el reintento: el modelo negó tener algo y la búsqueda del sistema sí trajo resultados. */

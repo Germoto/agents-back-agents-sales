@@ -55,4 +55,27 @@ t("no tiene fecha de vencimiento", G.deniesHavingIt("No tiene fecha de vencimien
 t("respuesta normal", G.deniesHavingIt("claro, aquí tienes una muestra"), false);
 t("vacío", G.deniesHavingIt(""), false);
 t("la nota lleva la búsqueda y el resultado", /bella luz/.test(G.driveDenialRetryNote("bella luz", '{"total":3}', true)) && /"total":3/.test(G.driveDenialRetryNote("bella luz", '{"total":3}', true)), true);
+
+// --- 5. Muestra prometida sin adjunto y etiqueta escrita como texto
+const real5 = 'si, las tiene amigo..\n\nte paso una muestra de andas en mi cabeza 👇\n\n[ENVIAR MUESTRA]\n\nlo quieres ya? te llega el pack completo';
+const sp = G.stripSendPlaceholders(real5);
+t("caso real: quita la etiqueta", sp.removed, 1);
+t("caso real: no queda el corchete", /\[/.test(sp.text), false);
+t("caso real: conserva el resto", /te paso una muestra/.test(sp.text) && /lo quieres ya/.test(sp.text), true);
+t("[ADJUNTAR VIDEO]", G.stripSendPlaceholders("mira\n[ADJUNTAR VIDEO]").removed, 1);
+t("corchete normal en minúsculas se queda", G.stripSendPlaceholders("130 - Mix [edit]").removed, 0);
+t("corchete dentro de una frase se queda", G.stripSendPlaceholders("el tema [VIDEO REMIX] viene en el pack").removed, 0);
+t("sin corchetes", G.stripSendPlaceholders("hola amigo").text, "hola amigo");
+t("promesa: te paso una muestra", G.promisesAttachment(real5), true);
+t("promesa: te mando el video", G.promisesAttachment("te mando el video ahorita"), true);
+t("promesa: te dejo otro karaoke", G.promisesAttachment("te dejo otro karaoke 👇"), true);
+t("no es promesa: te paso el numero", G.promisesAttachment("lo quieres ya? te paso el numero y te llega al toque"), false);
+t("no es promesa: respuesta normal", G.promisesAttachment("si, viene en el pack"), false);
+const hits5 = [
+  { id: "a", name: "100 - Chino y Nacho - Mi Niña Bonita.mp4" },
+  { id: "b", name: "098 - Chino y Nacho ft Daddy Yankee - Andas En Mi Cabeza.mp4" },
+];
+t("elige el que nombró el agente", G.pickPromisedFile(hits5, real5).id, "b");
+t("empate: el primero", G.pickPromisedFile(hits5, "te paso una muestra").id, "a");
+t("sin archivos", G.pickPromisedFile([], real5), null);
 console.log(`${ok} ok, ${bad} fallas`); process.exit(bad ? 1 : 0);
