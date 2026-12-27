@@ -26,6 +26,7 @@ import { extractEmail } from "../../lib/email";
 import { prisma } from "../../lib/prisma";
 import { voiceRuleApplies, VOICE_DUE_NOTE, voiceRetryNote } from "./voice-guard";
 import { voiceToolAvailable } from "./agent-tools";
+import { claimsEmailSent, emailPendingRetryNote } from "./chat-receipt";
 import { deniesHavingIt, cleanDriveQuery, driveDenialRetryNote, DRIVE_SEARCH_TOOLS, stripSendPlaceholders, promisesAttachment, pickPromisedFile } from "../drive/drive-link-guard";
 import { deliveryDriveRefs } from "../../lib/google-drive";
 
@@ -1167,6 +1168,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
   let voiceRetried = false;
   let forceVoiceNext = false;
   let driveDenialRetried = false;
+  let emailClaimRetried = false;
 
   // El historial debe terminar en el cliente (ver TRAILING_ASSISTANT_NOTE). Va al final,
   // después de las notas de sistema, para que sea el último mensaje de la petición.
@@ -1333,6 +1335,21 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
         messages.push({ role: "user", content: driveDenialRetryNote(query, result ?? "(revisa los resultados de tu búsqueda de este turno)", systemHits > 0) });
         continue;
       }
+    }
+    // Guardia del correo: entregar_por_correo respondió «pendiente de pago» (no salió ningún
+    // correo) y el modelo afirma que ya lo envió. Ese texto no sale: responde de nuevo. Si
+    // insiste, va un texto fijo y verdadero.
+    if (final && ctx.emailPendingThisTurn && claimsEmailSent(final)) {
+      if (!emailClaimRetried) {
+        emailClaimRetried = true;
+        (ctx.guardEvents ??= []).push("correo pendiente de pago: el modelo dijo que ya lo envió, se le pidió corregir");
+        console.warn(`[agent] afirmó un correo que no salió (reintento) convo=${ctx.conversationId}: ${final.slice(0, 160)}`);
+        messages.push({ role: "assistant", content: final });
+        messages.push({ role: "user", content: emailPendingRetryNote() });
+        continue;
+      }
+      (ctx.guardEvents ??= []).push("correo pendiente de pago: el modelo insistió, salió el texto del sistema");
+      final = "Listo, anoté tu correo 🙌 Apenas se confirme tu pago te llega el acceso ahí.";
     }
     // Guardia de Drive: el modelo promete una muestra (o escribe «[ENVIAR MUESTRA]») y no
     // adjunta nada, habiendo encontrado archivos en este turno. El sistema envía el que

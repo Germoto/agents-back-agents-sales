@@ -12,6 +12,7 @@
  * El registro queda en receipt.metadata.emailDeliveries (auditoría y límites).
  */
 
+import { findChatApprovedReceiptId } from "./chat-receipt";
 import { renderSingleBrace, type FlatVars } from "../../lib/http-template";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
@@ -62,6 +63,10 @@ export interface SendDigitalDeliveryEmailInput {
   customerId: string;
   /** Comprobante concreto; si se omite, se usa el último APROBADO del cliente. */
   receiptId?: string | null;
+  /** Chat que lo pide: sin `receiptId`, solo cuenta un pago aprobado de ESE chat. */
+  conversationId?: string | null;
+  /** Estado en memoria de ese chat (puede traer un pago recién aprobado aún sin guardar). */
+  chatState?: { approvedReceiptIds?: string[] } | null;
   email: string;
   trigger: "agent" | "panel" | "web";
 }
@@ -81,12 +86,17 @@ function readRecords(metadata: Prisma.JsonValue | null): EmailDeliveryRecord[] {
 }
 
 /** Productos elegibles para entrega por correo dentro de un comprobante (o del último aprobado). */
-export async function findEmailDeliverableReceipt(companyId: string, customerId: string, receiptId?: string | null) {
-  const receipt = receiptId
-    ? await prisma.paymentReceipt.findFirst({ where: { id: receiptId, companyId } })
+export async function findEmailDeliverableReceipt(companyId: string, customerId: string, receiptId?: string | null, chat?: { conversationId: string; state?: { approvedReceiptIds?: string[] } | null } | null) {
+  // Pedido desde un chat: solo vale un pago aprobado de ese chat (las líneas no se cruzan).
+  const chatReceiptId = !receiptId && chat ? await findChatApprovedReceiptId(companyId, customerId, chat.conversationId, chat.state) : null;
+  if (!receiptId && chat && !chatReceiptId) throw new EmailDeliveryError("NO_RECEIPT", "No hay un pago aprobado en este chat.");
+  const id = receiptId ?? chatReceiptId;
+  const receipt = id
+    ? await prisma.paymentReceipt.findFirst({ where: { id, companyId } })
     : await prisma.paymentReceipt.findFirst({
         where: { companyId, customerId, status: "APROBADO" },
-        orderBy: { validatedAt: "desc" },
+        // Los pagos antiguos no tienen fecha de validación: sin «nulls last» quedaban primero.
+        orderBy: [{ validatedAt: { sort: "desc", nulls: "last" } }, { createdAt: "desc" }],
       });
   if (!receipt) throw new EmailDeliveryError("NO_RECEIPT", "No hay un pago aprobado para este cliente.");
   if (receipt.status !== "APROBADO") throw new EmailDeliveryError("NOT_APPROVED", "El pago aún no está aprobado.");
@@ -148,12 +158,14 @@ export async function findEmailDeliverableReceipt(companyId: string, customerId:
 export async function fulfillPendingDeliveryEmail(opts: {
   companyId: string;
   customerId: string;
-  state: { pendingDeliveryEmail?: string | null; lastEmailDeliveryAt?: string | null; lastEmailDeliveredTo?: string | null; [key: string]: unknown };
+  /** Chat del correo pendiente: el acceso que sale es el del pago de ese chat. */
+  conversationId?: string | null;
+  state: { pendingDeliveryEmail?: string | null; lastEmailDeliveryAt?: string | null; lastEmailDeliveredTo?: string | null; approvedReceiptIds?: string[]; [key: string]: unknown };
 }): Promise<{ sent: true; email: string; products: string[] } | { sent: false; email: string | null; code: string | null }> {
   const email = normalizeEmail(opts.state.pendingDeliveryEmail);
   if (!email) return { sent: false, email: null, code: null };
   try {
-    const r = await sendDigitalDeliveryEmail({ companyId: opts.companyId, customerId: opts.customerId, email, trigger: "agent" });
+    const r = await sendDigitalDeliveryEmail({ companyId: opts.companyId, customerId: opts.customerId, email, trigger: "agent", conversationId: opts.conversationId ?? null, chatState: opts.state });
     opts.state.pendingDeliveryEmail = null;
     opts.state.lastEmailDeliveryAt = new Date().toISOString();
     opts.state.lastEmailDeliveredTo = r.email;
@@ -174,7 +186,12 @@ export async function sendDigitalDeliveryEmail(input: SendDigitalDeliveryEmailIn
   if (!email) throw new EmailDeliveryError("INVALID_EMAIL", "El correo no tiene un formato válido.");
   if (!mailerEnabled()) throw new EmailDeliveryError("MAIL_DISABLED", "El envío de correos no está disponible.");
 
-  const { receipt, eligible, skipped, httpVarsByProduct } = await findEmailDeliverableReceipt(input.companyId, input.customerId, input.receiptId);
+  const { receipt, eligible, skipped, httpVarsByProduct } = await findEmailDeliverableReceipt(
+    input.companyId,
+    input.customerId,
+    input.receiptId,
+    input.conversationId ? { conversationId: input.conversationId, state: input.chatState } : null,
+  );
   if (!eligible.length) {
     throw new EmailDeliveryError("NO_ELIGIBLE", "Ninguno de los productos pagados tiene entrega por correo habilitada.", {
       skippedProducts: skipped,

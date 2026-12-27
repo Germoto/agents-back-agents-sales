@@ -101,6 +101,8 @@ export interface ConversationState {
   saleReopenedAt?: string | null;
   /** Recompra: `at` de la captura que reabrió la venta sin poder saber qué producto pagó. */
   repurchaseUnknownAt?: string | null;
+  /** Pagos aprobados en ESTE chat (cada línea es independiente): de aquí salen la entrega y el correo. */
+  approvedReceiptIds?: string[];
   /** Última entrega real hecha en este chat. */
   lastDeliveryAt?: string | null;
   /** Cuándo el sistema pasó este chat a la lista de atención humana (sale-mute.ts). */

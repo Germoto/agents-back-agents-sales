@@ -68,6 +68,7 @@ import { drivePurchased, blockedFolderIds, allowedFolderIds } from "../drive/dri
 import { needsMediaProbe, probeDriveMedia } from "../../lib/drive-media-probe";
 import { fallbackLinkText } from "./delivery";
 import { cleanClipSeconds, isHeavyDriveVideo, requestDriveVideo } from "../drive/drive-video";
+import { findChatApprovedReceiptId, noteChatReceipt } from "./chat-receipt";
 import { decryptCredential } from "../../lib/credentials-crypto";
 import {
   composePaymentMethodsMessage,
@@ -803,6 +804,8 @@ export interface TurnContext {
   /** Resultados que devolvió Drive (buscar_en_drive / obtener_muestra) en ESTE turno: con
    *  resultados, derivar_humano por CONSULTA se rechaza (el agente sí puede responder). */
   driveHitsThisTurn?: number;
+  /** entregar_por_correo respondió «pendiente de pago» en ESTE turno: no se envió ningún correo. */
+  emailPendingThisTurn?: boolean;
   /** Archivos (no carpetas) que devolvió buscar_en_drive en ESTE turno, en orden. */
   driveTurnFiles?: { productId: string; id: string; name: string }[];
   /** Búsquedas de agencias hechas en ESTE turno (buscar_agencias tiene tope). */
@@ -2446,6 +2449,8 @@ export async function tryApprovePayment(opts: {
         productIds,
       } as any);
       await tagReceiptPlans(companyId, top.id, config, planByProductFromCart(cart));
+      // El pago queda anotado en este chat: de aquí salen su entrega y su correo.
+      noteChatReceipt(state, top.id);
     } catch {
       return {
         approved: false,
@@ -4943,15 +4948,19 @@ export async function executeTool(
         }
       } else {
         // Verificar que exista un pago aprobado reciente para este cliente
-        const approved = await prisma.paymentReceipt.findFirst({
-          where: { companyId: ctx.companyId, customerId: ctx.customerId, status: "APROBADO" },
-          orderBy: { validatedAt: "desc" },
-          select: { id: true, productIds: true, productId: true },
-        });
+        // El pago de ESTE chat (cada línea es independiente), no «el último del cliente».
+        const chatReceiptId = await findChatApprovedReceiptId(ctx.companyId, ctx.customerId, ctx.conversationId, ctx.state);
+        const approved = chatReceiptId
+          ? await prisma.paymentReceipt.findFirst({
+              where: { id: chatReceiptId, companyId: ctx.companyId, status: "APROBADO" },
+              select: { id: true, productIds: true, productId: true },
+            })
+          : null;
         if (!approved) {
           return JSON.stringify({ ok: false, error: "No hay un pago aprobado para este cliente. No entregues nada todavía." });
         }
         approvedReceiptId = approved.id;
+        noteChatReceipt(ctx.state, approved.id);
         ids = approved.productIds?.length
           ? approved.productIds
           : approved.productId
@@ -5109,6 +5118,8 @@ export async function executeTool(
           customerId: ctx.customerId,
           email,
           trigger: "agent",
+          conversationId: ctx.conversationId,
+          chatState: ctx.state,
         });
         ctx.state.lastEmailDeliveryAt = new Date().toISOString();
         ctx.state.lastEmailDeliveredTo = r.email;
@@ -5127,8 +5138,8 @@ export async function executeTool(
         if (err instanceof EmailDeliveryError) {
           const notes: Record<string, string> = {
             INVALID_EMAIL: "El correo no es válido. Pídele al cliente que lo escriba de nuevo completo (ej. nombre@gmail.com). NO digas que lo enviaste.",
-            NO_RECEIPT: "No hay un pago APROBADO para este cliente: NO envíes nada por correo. Dile que apenas confirmes su pago se lo envías también al correo.",
-            NOT_APPROVED: "El pago aún no está aprobado: dile que apenas se confirme se lo envías también al correo.",
+            NO_RECEIPT: "PENDIENTE DE PAGO: no hay un pago aprobado en este chat y NO se envió ningún correo. El correo quedó guardado: el sistema manda el acceso ahí solo, apenas se confirme el pago. PROHIBIDO decir que ya se envió o que revise su bandeja. Dile en una línea que anotaste su correo y que le llega ahí al confirmar su pago.",
+            NOT_APPROVED: "PENDIENTE DE PAGO: el pago aún no está aprobado y NO se envió ningún correo. El correo quedó guardado: el sistema manda el acceso ahí solo al confirmarse. PROHIBIDO decir que ya se envió. Dile en una línea que le llega a ese correo al confirmar su pago.",
             NO_ELIGIBLE: "El producto pagado no tiene entrega por correo: explica con naturalidad que el acceso se entrega por WhatsApp (ya lo tiene aquí o lo recibirá aquí).",
             MAIL_DISABLED: "El envío por correo no está disponible: dile que la entrega es por WhatsApp. NO prometas correo.",
             LIMIT: "Se alcanzó el límite de envíos por correo para esta compra: dile que ya se lo enviamos varias veces, que revise spam, y que igual tiene el acceso aquí en WhatsApp.",
@@ -5138,7 +5149,13 @@ export async function executeTool(
           if (err.code === "ALREADY_SENT" || err.code === "NO_ELIGIBLE" || err.code === "INVALID_EMAIL" || err.code === "LIMIT") {
             ctx.state.pendingDeliveryEmail = null;
           }
-          return JSON.stringify({ ok: false, error: err.code, ...err.extra, nota: notes[err.code] });
+          // Sin pago en este chat: el correo queda pendiente y sale solo al aprobarse.
+          const pendingPay = err.code === "NO_RECEIPT" || err.code === "NOT_APPROVED";
+          if (pendingPay) {
+            ctx.state.pendingDeliveryEmail = email;
+            ctx.emailPendingThisTurn = true;
+          }
+          return JSON.stringify({ ok: false, error: err.code, ...(pendingPay ? { pendienteDePago: true, correoGuardado: email } : {}), ...err.extra, nota: notes[err.code] });
         }
         throw err;
       }
