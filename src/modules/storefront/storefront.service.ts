@@ -37,8 +37,6 @@ import { consumeStoreLink, isMaskedEmail, linkPrice, linkState, maskEmail, realP
 import { handleExternalPaymentApproved } from "../agent/agent.service";
 import { loadWhatsappSender, sendMedia } from "../agent/outbound";
 import { companyHasLines, getLine, lineCanSend, listLines } from "../whatsapp-lines/lines.core";
-import { isConnectedStatus } from "../whatsapp-lines/lines.service";
-import { smsTools } from "../../lib/smstools-client";
 import { buildBotConfig } from "../bot/bot.service";
 import { readReceiptImage } from "../agent/receipt-vision";
 import { claimPayment, matchPayments, updatePaymentStatus } from "../public-payments/public-payments.service";
@@ -3342,27 +3340,20 @@ export function pickStoreLine(input: {
   return usable[0]?.id ?? null;
 }
 
-const MAIN_STATUS_TTL_MS = 60_000;
-const mainStatus = new Map<string, { at: number; connected: boolean | null }>();
-
-/** ¿El número principal está conectado? null si no se pudo saber. Se recuerda un minuto. */
+/**
+ * ¿El número principal está conectado? Lo dice la vigilancia de líneas (se actualiza cada
+ * pocos minutos y al instante cuando el gateway rechaza un envío). null si no hay datos.
+ */
 async function mainLineConnected(companyId: string): Promise<boolean | null> {
-  const hit = mainStatus.get(companyId);
-  if (hit && Date.now() - hit.at < MAIN_STATUS_TTL_MS) return hit.connected;
-  let connected: boolean | null = null;
   try {
-    const config = await prisma.whatsappConfig.findUnique({ where: { companyId }, select: { provider: true, apiUrl: true, secret: true, account: true, isActive: true } });
-    if (!config || !config.isActive) connected = false;
-    else if (config.provider !== "SMSTOOLS") connected = true;
-    else if (config.apiUrl && config.secret && config.account) {
-      const accounts = await smsTools.getAccounts({ apiUrl: config.apiUrl, secret: config.secret }, 1, 100);
-      connected = isConnectedStatus(accounts.find((a) => a.unique === config.account)?.status);
-    }
+    const config = await prisma.whatsappConfig.findUnique({ where: { companyId }, select: { provider: true, isActive: true, connected: true, statusCheckedAt: true } });
+    if (!config || !config.isActive) return false;
+    if (config.provider !== "SMSTOOLS") return true;
+    // Aún sin ninguna lectura del proveedor: no se concluye nada.
+    return config.statusCheckedAt ? config.connected : null;
   } catch {
-    connected = null; // el proveedor no respondió: no se concluye nada
+    return null;
   }
-  mainStatus.set(companyId, { at: Date.now(), connected });
-  return connected;
 }
 
 export async function updateStorefrontConfig(

@@ -551,6 +551,17 @@ model WhatsappConfig {
   /// Llamadas entrantes (SMS Tools): true = se rechazan solas; false = suenan en el celular.
   rejectCalls       Boolean              @default(true)
   isActive          Boolean              @default(true)
+  /// Salud de la línea PRINCIPAL (SMS Tools), igual que en WhatsappLine: último estado
+  /// leído del proveedor, caída vigente y si ya se avisó al dueño.
+  connected         Boolean              @default(true)
+  statusCheckedAt   DateTime?
+  downSince         DateTime?
+  downNotifiedAt    DateTime?
+  /// Última vez que volvió de una caída avisada: de ahí cuentan las 24 h de ritmo reducido.
+  reconnectedAt     DateTime?
+  /// Tope de recordatorios por hora de una línea (cualquiera del negocio) en sus primeras
+  /// 24 h tras reconectar.
+  reconnectMaxPerHour Int                @default(10)
   createdAt         DateTime             @default(now())
   updatedAt         DateTime             @updatedAt
   company           Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
@@ -578,6 +589,8 @@ model WhatsappLine {
   /// Caída vigente y si ya se avisó al dueño (un aviso por caída).
   downSince        DateTime?
   downNotifiedAt   DateTime?
+  /// Última vez que volvió de una caída avisada (ritmo reducido por 24 h).
+  reconnectedAt    DateTime?
   /// Tope de mensajes automáticos por hora de esta línea. null = el del negocio.
   maxPerHour       Int?
   /// Ritmo de altas a grupos propio de la línea (mismo formato que WhatsappConfig).

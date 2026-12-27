@@ -7,10 +7,13 @@
  * vincula con el mismo QR de siempre y aquí solo se registra a qué línea corresponde.
  */
 
+import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
+import { env } from "../../config/env";
 import { AppError } from "../../lib/app-error";
 import { smsTools, type SmsToolsAccount, type SmsToolsCredentials } from "../../lib/smstools-client";
-import { digitsOf, invalidateLines, samePhone } from "./lines.core";
+import { digitsOf, invalidateLines, listLines, samePhone } from "./lines.core";
+import { RECONNECT_MAX_PER_HOUR_DEFAULT, RECONNECT_WINDOW_MS, inReconnectWindow, invalidateMainHealth } from "./line-state";
 import { linePurchasesShared } from "../agent/chat-receipt";
 
 /** Tope por hora con el que nace una línea: un número nuevo aguanta menos que uno con meses de uso. */
@@ -69,11 +72,70 @@ export async function listLinesForPanel(companyId: string): Promise<{ quota: num
   return { ...core, sharePurchases: core.lines.length ? await linePurchasesShared(companyId).catch(() => false) : false };
 }
 
-/** Interruptor «Compartir compras entre líneas» (apagado = cada línea es independiente). */
-export async function setLineSettings(companyId: string, data: { sharePurchases: boolean }): Promise<{ sharePurchases: boolean }> {
-  const r = await prisma.agentConfig.updateMany({ where: { companyId }, data: { shareLinePurchases: data.sharePurchases } });
-  if (!r.count) throw new AppError("Configura primero el agente del negocio.", 409);
-  return { sharePurchases: data.sharePurchases };
+/**
+ * Ajustes comunes a las líneas del negocio: «Compartir compras entre líneas» (apagado =
+ * cada línea es independiente) y el tope por hora del primer día tras reconectar. Parcial.
+ */
+export async function setLineSettings(companyId: string, data: { sharePurchases?: boolean; reconnectMaxPerHour?: number }): Promise<{ sharePurchases?: boolean; reconnectMaxPerHour?: number }> {
+  if (data.sharePurchases !== undefined) {
+    const r = await prisma.agentConfig.updateMany({ where: { companyId }, data: { shareLinePurchases: data.sharePurchases } });
+    if (!r.count) throw new AppError("Configura primero el agente del negocio.", 409);
+  }
+  if (data.reconnectMaxPerHour !== undefined) {
+    const r = await prisma.whatsappConfig.updateMany({ where: { companyId }, data: { reconnectMaxPerHour: data.reconnectMaxPerHour } });
+    if (!r.count) throw new AppError("Conecta primero tu WhatsApp.", 409);
+    invalidateMainHealth(companyId);
+  }
+  return data;
+}
+
+export type LineHealthView = {
+  /** La principal solo se vigila con SMS Tools y cuenta vinculada. */
+  main: { watched: boolean; connected: boolean; downSince: Date | null; reconnectedAt: Date | null; slowUntil: Date | null; held: number };
+  /** Líneas adicionales caídas o recién reconectadas. */
+  lines: Array<{ id: string; label: string; connected: boolean; downSince: Date | null; slowUntil: Date | null; held: number }>;
+  /** Tope de recordatorios por hora en las primeras 24 h tras reconectar. */
+  reconnectMaxPerHour: number;
+  /** Horas de atraso tras las que un seguimiento retenido se descarta al reconectar. */
+  discardAfterHours: number;
+};
+
+/** Recordatorios visibles pendientes por línea (clave "" = la principal). */
+async function pendingByLine(companyId: string): Promise<Map<string, number>> {
+  const rows = await prisma.$queryRaw<Array<{ lineId: string | null; n: bigint }>>(Prisma.sql`
+    SELECT c."lineId" AS "lineId", count(*) AS n FROM "ScheduledMessage" s LEFT JOIN "Conversation" c ON c.id = s."conversationId"
+    WHERE s."companyId" = ${companyId}::uuid AND s.status = 'PENDING' AND s.type NOT IN ('FLOW_TIMEOUT', 'PAYMENT_RECHECK')
+    GROUP BY c."lineId"`);
+  return new Map(rows.map((r) => [r.lineId ?? "", Number(r.n)]));
+}
+
+/** Salud de las líneas para el panel y el Copiloto: quién está caída, desde cuándo y cuántos recordatorios esperan. */
+export async function lineHealthForPanel(companyId: string, now = new Date()): Promise<LineHealthView> {
+  const [config, lines] = await Promise.all([
+    prisma.whatsappConfig.findUnique({ where: { companyId }, select: { provider: true, account: true, isActive: true, connected: true, downSince: true, reconnectedAt: true, reconnectMaxPerHour: true } }),
+    listLines(companyId),
+  ]);
+  const watched = !!config && config.provider === "SMSTOOLS" && config.isActive && !!config.account;
+  const mainDown = watched && !config!.connected;
+  const slowUntil = (at: Date | null | undefined) => (inReconnectWindow(at, now) ? new Date(at!.getTime() + RECONNECT_WINDOW_MS) : null);
+  const shown = lines.filter((l) => !l.archivedAt && l.isActive && l.account && (!l.connected || inReconnectWindow(l.reconnectedAt, now)));
+  const pending = mainDown || shown.some((l) => !l.connected) ? await pendingByLine(companyId).catch(() => new Map<string, number>()) : new Map<string, number>();
+  const downSinceOf = shown.length
+    ? new Map((await prisma.whatsappLine.findMany({ where: { id: { in: shown.map((l) => l.id) } }, select: { id: true, downSince: true } })).map((r) => [r.id, r.downSince]))
+    : new Map<string, Date | null>();
+  return {
+    main: {
+      watched,
+      connected: !mainDown,
+      downSince: mainDown ? config!.downSince : null,
+      reconnectedAt: watched ? config!.reconnectedAt : null,
+      slowUntil: watched ? slowUntil(config!.reconnectedAt) : null,
+      held: mainDown ? pending.get("") ?? 0 : 0,
+    },
+    lines: shown.map((l) => ({ id: l.id, label: l.label, connected: l.connected, downSince: downSinceOf.get(l.id) ?? null, slowUntil: slowUntil(l.reconnectedAt), held: l.connected ? 0 : pending.get(l.id) ?? 0 })),
+    reconnectMaxPerHour: config?.reconnectMaxPerHour ?? RECONNECT_MAX_PER_HOUR_DEFAULT,
+    discardAfterHours: env.REMINDER_MAX_LATE_HOURS,
+  };
 }
 
 async function listLinesCore(companyId: string): Promise<{ quota: number; used: number; lines: LineView[] }> {

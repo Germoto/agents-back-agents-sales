@@ -19,11 +19,13 @@ export type LineRow = {
   isActive: boolean;
   connected: boolean;
   maxPerHour: number | null;
+  /** Última vez que volvió de una caída avisada (ritmo reducido por 24 h). */
+  reconnectedAt?: Date | null;
   /** Línea quitada que se conserva por sus chats: no envía ni recibe. */
   archivedAt: Date | null;
 };
 
-const LINE_SELECT = { id: true, companyId: true, label: true, account: true, phone: true, isActive: true, connected: true, maxPerHour: true, archivedAt: true } as const;
+const LINE_SELECT = { id: true, companyId: true, label: true, account: true, phone: true, isActive: true, connected: true, maxPerHour: true, reconnectedAt: true, archivedAt: true } as const;
 
 /** Cuánto vive en memoria la lista de líneas de un negocio. */
 const CACHE_TTL_MS = 60_000;

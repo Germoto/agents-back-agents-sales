@@ -10,7 +10,23 @@ import { Prisma, ScheduledMessageStatus, ScheduledMessageType } from "@prisma/cl
 import { prisma } from "../../lib/prisma";
 import { setCartUnitPrice } from "../agent/cart.service";
 import { loadWhatsappSender, sendText, sendMedia, mediaKindFor } from "../agent/outbound";
-import { companyHasLines, getLine, lineCanSend } from "../whatsapp-lines/lines.core";
+import { companyHasLines, getLine } from "../whatsapp-lines/lines.core";
+import {
+  HOLD_REASON_DOWN,
+  HOLD_REASON_OFF,
+  RECONNECT_MAX_PER_HOUR_DEFAULT,
+  RECONNECT_WINDOW_MS,
+  compareReconnect,
+  hourlyCap,
+  inReconnectWindow,
+  isDisconnectedError,
+  isHoldReason,
+  lineSendState,
+  loadMainHealth,
+  outageExpiry,
+  type ReminderKind,
+} from "../whatsapp-lines/line-state";
+import { markLineDownNow } from "../whatsapp-lines/lines.health";
 import { applyFirma } from "../agent/firma";
 import { recordMessage } from "../agent/conversation.service";
 import { NO_RETRY_SOURCES } from "../agent/delivery-policy";
@@ -279,6 +295,55 @@ function priorityOf(row: DueRow): number {
   if (SEQUENCE_TYPES.includes(row.type) && stepIndexOf(row) === 0) return 0;
   return 1;
 }
+function kindOf(row: { type: ScheduledMessageType; metadata: Prisma.JsonValue | null }): ReminderKind {
+  const meta = metaOf(row);
+  return { type: row.type, postponed: meta.postponed === true, manual: meta.manual === true };
+}
+/**
+ * Datos para dejar un recordatorio EN ESPERA por su línea: sigue pendiente, se vuelve a
+ * mirar en unos minutos y guarda el motivo. La primera vez sella la hora ORIGINAL en
+ * `metadata.dueAt` (si no la traía), porque `sendAt` se va a ir corriendo y el atraso
+ * real se mide contra esa hora.
+ */
+function holdData(row: { sendAt: Date; metadata: Prisma.JsonValue | null }, now: Date, reason: string): Prisma.ScheduledMessageUpdateManyMutationInput {
+  const meta = metaOf(row);
+  const hasDueAt = typeof meta.dueAt === "string" && Number.isFinite(new Date(meta.dueAt).getTime());
+  return {
+    sendAt: new Date(now.getTime() + LINE_HOLD_MS),
+    failureReason: reason,
+    ...(hasDueAt ? {} : { metadata: { ...(meta as Record<string, unknown>), dueAt: row.sendAt.toISOString() } as Prisma.InputJsonValue }),
+  };
+}
+/**
+ * Con el lote lleno, los recordatorios más valiosos de un negocio que acaba de reconectar
+ * pueden quedar fuera (el lote entra por `sendAt`). Se traen aparte los carritos y los
+ * «dejado en visto» más recientes de esos negocios para que compitan por el tope reducido.
+ */
+async function reconnectExtras(now: Date, have: Set<string>): Promise<DueRow[]> {
+  const since = new Date(now.getTime() - RECONNECT_WINDOW_MS);
+  const [mains, lines] = await Promise.all([
+    prisma.whatsappConfig.findMany({ where: { reconnectedAt: { gte: since } }, select: { companyId: true } }),
+    prisma.whatsappLine.findMany({ where: { reconnectedAt: { gte: since } }, select: { companyId: true } }),
+  ]);
+  const companyIds = [...new Set([...mains, ...lines].map((r) => r.companyId))];
+  if (!companyIds.length) return [];
+  const groups: ScheduledMessageType[][] = [[ScheduledMessageType.ABANDONED_CART, ScheduledMessageType.WEB_CART], [ScheduledMessageType.LEFT_ON_READ]];
+  const out: DueRow[] = [];
+  for (const types of groups) {
+    const rows = await prisma.scheduledMessage.findMany({
+      where: { companyId: { in: companyIds }, status: ScheduledMessageStatus.PENDING, sendAt: { lte: now }, type: { in: types } },
+      orderBy: { createdAt: "desc" },
+      take: 100,
+      include: { customer: { select: { phone: true, name: true, optOutAt: true } } },
+    });
+    for (const r of rows) {
+      if (have.has(r.id)) continue;
+      have.add(r.id);
+      out.push(r);
+    }
+  }
+  return out;
+}
 function priceNumber(text: unknown): number | null {
   const n = Number(String(text ?? "").replace(/[^0-9.]/g, ""));
   return Number.isFinite(n) && n > 0 ? n : null;
@@ -293,6 +358,7 @@ export async function processDue(): Promise<void> {
     include: { customer: { select: { phone: true, name: true, optOutAt: true } } },
   });
   if (!due.length) return;
+  if (due.length >= BATCH) due.push(...(await reconnectExtras(now, new Set(due.map((r) => r.id))).catch(() => [])));
   // Orden justo: primero lo urgente y el PRIMER paso de cada lead (un lead nuevo no
   // espera detrás de pasos 4-6 atrasados); dentro de cada grupo, el que más espera.
   due.sort((a, b) => priorityOf(a) - priorityOf(b) || dueAtOf(a) - dueAtOf(b));
@@ -319,6 +385,23 @@ export async function processDue(): Promise<void> {
     }
     return lineOfConvo.get(m.conversationId) ?? null;
   };
+
+  // Líneas en sus primeras 24 h tras reconectar: sus recordatorios salen en orden de
+  // prioridad propio (carritos antes que «dejado en visto», lo más reciente primero),
+  // ocupando los mismos puestos del lote. El resto del lote no cambia.
+  const reconnectGroup = new Map<string, string>();
+  for (const m of due) {
+    const lid = await lineIdOf(m);
+    const back = lid ? (await getLine(m.companyId, lid))?.reconnectedAt : (await loadMainHealth(m.companyId))?.reconnectedAt;
+    if (inReconnectWindow(back, now)) reconnectGroup.set(m.id, lid ? `${m.companyId}:${lid}` : m.companyId);
+  }
+  for (const key of new Set(reconnectGroup.values())) {
+    const slots = due.map((r, i) => (reconnectGroup.get(r.id) === key ? i : -1)).filter((i) => i >= 0);
+    const ordered = slots
+      .map((i) => due[i])
+      .sort((a, b) => compareReconnect({ ...kindOf(a), dueAtMs: dueAtOf(a) }, { ...kindOf(b), dueAtMs: dueAtOf(b) }));
+    slots.forEach((slot, n) => (due[slot] = ordered[n]));
+  }
 
   for (const msg of due) {
     const isInternal =
@@ -402,6 +485,69 @@ export async function processDue(): Promise<void> {
       }
     }
 
+    // Línea del chat: su recordatorio sale por esa línea o espera. Vale para la
+    // principal y para las adicionales.
+    const lineId = await lineIdOf(msg);
+    const line = lineId ? await getLine(msg.companyId, lineId) : null;
+    const mainHealth = await loadMainHealth(msg.companyId);
+    // Clave de ritmo y de remitente: la empresa (como siempre) o la empresa + su línea.
+    const paceKey = lineId ? `${msg.companyId}:${lineId}` : msg.companyId;
+    const reconnectedAt = lineId ? line?.reconnectedAt ?? null : mainHealth?.reconnectedAt ?? null;
+    if (!isInternal) {
+      if (lineId && (!line || line.archivedAt)) {
+        // La línea fue quitada: ya no hay por dónde escribirle a este chat.
+        await prisma.scheduledMessage.updateMany({
+          where: { id: msg.id, status: ScheduledMessageStatus.PENDING },
+          data: { status: ScheduledMessageStatus.CANCELLED, failureReason: "la línea de WhatsApp de este chat fue quitada" },
+        });
+        stats.cancelled += 1;
+        continue;
+      }
+      // Recordatorio de una cita que ya pasó (quedó retenido): no se envía tarde.
+      if (isBooking) {
+        const bookingId = (msg.metadata as { bookingId?: unknown } | null)?.bookingId;
+        const booking =
+          typeof bookingId === "string"
+            ? await prisma.serviceBooking.findUnique({ where: { id: bookingId }, select: { startsAt: true } }).catch(() => null)
+            : null;
+        if (booking?.startsAt && booking.startsAt.getTime() <= now.getTime()) {
+          await prisma.scheduledMessage.updateMany({
+            where: { id: msg.id, status: ScheduledMessageStatus.PENDING },
+            data: { status: ScheduledMessageStatus.CANCELLED, failureReason: "la cita ya pasó" },
+          });
+          stats.cancelled += 1;
+          continue;
+        }
+      }
+      const lineState = lineSendState(lineId, line, mainHealth);
+      if (lineState !== "ok") {
+        // Línea caída o apagada: el recordatorio ESPERA. No sale por otro número, no se
+        // cancela ni se marca fallido; al reconectar vuelve a salir con su propio ritmo.
+        // Va ANTES del colapso para que nada se descarte mientras la línea está caída.
+        await prisma.scheduledMessage.updateMany({
+          where: { id: msg.id, status: ScheduledMessageStatus.PENDING },
+          data: holdData(msg, now, lineState === "down" ? HOLD_REASON_DOWN : HOLD_REASON_OFF),
+        });
+        stats.held += 1;
+        continue;
+      }
+      // La línea volvió. Lo que venció durante la caída se descarta (el atraso se mide
+      // con la hora original); lo demás sigue y se le quita el motivo de espera.
+      const expired = outageExpiry({ ...kindOf(msg), dueAtMs: dueAtOf(msg), reconnectedAt, now, maxLateMs: MAX_LATE_MS, maxLateLastMs: MAX_LATE_LAST_MS });
+      if (expired) {
+        await prisma.scheduledMessage.updateMany({
+          where: { id: msg.id, status: ScheduledMessageStatus.PENDING },
+          data: { status: ScheduledMessageStatus.CANCELLED, failureReason: expired },
+        });
+        stats.expired += 1;
+        continue;
+      }
+      if (isHoldReason(msg.failureReason)) {
+        await prisma.scheduledMessage.updateMany({ where: { id: msg.id, status: ScheduledMessageStatus.PENDING }, data: { failureReason: null } });
+        msg.failureReason = null;
+      }
+    }
+
     // Secuencias (carrito abandonado / dejado en visto): si este paso ya venció o
     // hay varios pasos atrasados del mismo cliente, se envía SOLO el más reciente
     // (con el precio de la oferta escalonada más avanzada) y el resto se cancela.
@@ -430,33 +576,6 @@ export async function processDue(): Promise<void> {
       }
     }
 
-    // Chat de una línea adicional: su recordatorio sale por esa línea o espera.
-    const lineId = await lineIdOf(msg);
-    const line = lineId ? await getLine(msg.companyId, lineId) : null;
-    // Clave de ritmo y de remitente: la empresa (como siempre) o la empresa + su línea.
-    const paceKey = lineId ? `${msg.companyId}:${lineId}` : msg.companyId;
-    if (!isInternal && lineId) {
-      if (!line || line.archivedAt) {
-        // La línea fue quitada: ya no hay por dónde escribirle a este chat.
-        await prisma.scheduledMessage.updateMany({
-          where: { id: msg.id, status: ScheduledMessageStatus.PENDING },
-          data: { status: ScheduledMessageStatus.CANCELLED, failureReason: "la línea de WhatsApp de este chat fue quitada" },
-        });
-        stats.cancelled += 1;
-        continue;
-      }
-      if (!lineCanSend(line) || !line.connected) {
-        // Línea caída o apagada: el recordatorio ESPERA. No sale por otro número y no se
-        // cancela; al reconectar la línea vuelve a salir con su propio ritmo.
-        await prisma.scheduledMessage.updateMany({
-          where: { id: msg.id, status: ScheduledMessageStatus.PENDING },
-          data: { sendAt: new Date(now.getTime() + LINE_HOLD_MS) },
-        });
-        stats.held += 1;
-        continue;
-      }
-    }
-
     // Anti-spam: si este cliente ya recibió un recordatorio visible en esta misma
     // pasada, no encimar el siguiente; reprogramarlo MIN_GAP_MS más tarde (sin
     // reclamarlo). En un tick posterior se reevalúa y vuelve a espaciarse si hace
@@ -481,7 +600,8 @@ export async function processDue(): Promise<void> {
       pace = (await companyHasLines(msg.companyId))
         ? await getLinePace(msg.companyId, lineId, paceKey, now, paceCache)
         : await getCompanyPace(msg.companyId, now, paceCache);
-      const maxPerHour = line?.maxPerHour ?? qc.pacing.maxPerHour;
+      // Recién reconectada: tope reducido por 24 h para no salir de golpe.
+      const maxPerHour = hourlyCap(line?.maxPerHour ?? qc.pacing.maxPerHour, mainHealth?.reconnectMaxPerHour ?? RECONNECT_MAX_PER_HOUR_DEFAULT, reconnectedAt, now);
       if (pace.sentLastHour >= maxPerHour) {
         // Tope alcanzado: a slots SECUENCIALES desde que se libera la hora (antes
         // era +5-15 min al azar y la cola perdía el orden).
@@ -749,6 +869,18 @@ export async function processDue(): Promise<void> {
       sentToCustomer.add(custKey);
       if (pace) markSent(pace, (await getQuietConfig(msg.companyId, quietCache)).pacing);
     } catch (err) {
+      // El gateway dice que la cuenta está desconectada: no es un fallo del recordatorio.
+      // Vuelve a espera y la línea se anota caída ya, para que los siguientes ni lo intenten.
+      if (!isInternal && isDisconnectedError(err instanceof Error ? err.message : null)) {
+        await prisma.scheduledMessage.update({
+          where: { id: msg.id },
+          data: { status: ScheduledMessageStatus.PENDING, sentAt: null, ...holdData(msg, now, HOLD_REASON_DOWN) },
+        });
+        await markLineDownNow(msg.companyId, lineId, now);
+        senderCache.delete(paceKey);
+        stats.held += 1;
+        continue;
+      }
       stats.failed += 1;
       await prisma.scheduledMessage.update({
         where: { id: msg.id },

@@ -9,6 +9,7 @@ import { AppError } from "../../lib/app-error";
 import { clampToBusinessHours, normalizeQuietHours, type QuietHours } from "./quiet-hours";
 import { isStickerGalleryUrl } from "../stickers/sticker-url";
 import { linePurchasesShared } from "../agent/chat-receipt";
+import { isAutoSeries, isHoldReason, sendStateOfChat } from "../whatsapp-lines/line-state";
 
 export async function scheduleReminder(opts: {
   companyId: string;
@@ -26,6 +27,16 @@ export async function scheduleReminder(opts: {
 }): Promise<void> {
   // Permitir recordatorios solo-multimedia (sin texto): basta con body o mediaUrl.
   if (!opts.body.trim() && !opts.mediaUrl) return;
+  // Línea del chat caída: no nacen series automáticas nuevas (se acumularían y saldrían
+  // todas juntas al reconectar). Lo puesto a mano o pedido por el cliente sí se crea y espera.
+  const meta = (opts.metadata && typeof opts.metadata === "object" && !Array.isArray(opts.metadata) ? opts.metadata : {}) as { postponed?: unknown; manual?: unknown };
+  if (isAutoSeries({ type: opts.type, postponed: meta.postponed === true, manual: meta.manual === true })) {
+    const state = await sendStateOfChat(opts.companyId, opts.conversationId).catch(() => "ok" as const);
+    if (state === "down") {
+      console.log(`[scheduler] serie ${opts.type} no creada: línea desconectada (cliente=${opts.customerId})`);
+      return;
+    }
+  }
   let sendAt = opts.sendAt;
   if (opts.timezone) {
     sendAt = clampToBusinessHours(sendAt, opts.timezone, normalizeQuietHours(opts.quietHours));
@@ -332,6 +343,8 @@ export type PendingReminderRow = {
   mediaType: string | null;
   /** Pospuesto a pedido del cliente (tool posponer_seguimiento del agente). */
   postponed: boolean;
+  /** En espera por su línea de WhatsApp («línea desconectada» / «línea apagada»); null = normal. */
+  holdReason: string | null;
   customer: { name: string | null; phone: string };
 };
 
@@ -369,6 +382,7 @@ export async function listPendingReminders(
         customerId: true,
         conversationId: true,
         metadata: true,
+        failureReason: true,
         customer: { select: { name: true, phone: true } },
       },
     }),
@@ -378,7 +392,7 @@ export async function listPendingReminders(
   ]);
   const porTipo: Partial<Record<ScheduledMessageType, number>> = {};
   for (const g of byType) porTipo[g.type] = g._count._all;
-  const items = rows.map(({ metadata, ...r }) => {
+  const items = rows.map(({ metadata, failureReason, ...r }) => {
     const m = metadata && typeof metadata === "object" && !Array.isArray(metadata) ? (metadata as Record<string, unknown>) : {};
     const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
     return {
@@ -390,6 +404,8 @@ export async function listPendingReminders(
       extraCount: Array.isArray(m.extraMessages) ? m.extraMessages.length : 0,
       mediaType: r.mediaUrl && typeof m.mediaType === "string" ? m.mediaType : null,
       postponed: m.postponed === true,
+      /** En espera por su línea de WhatsApp («línea desconectada» o «línea apagada»); null = normal. */
+      holdReason: isHoldReason(failureReason) ? failureReason : null,
     };
   });
   return { items, total, offset, limit, porTipo, atrasados };
@@ -473,6 +489,7 @@ export async function updateScheduledReminder(
     extraCount: Array.isArray(m.extraMessages) ? m.extraMessages.length : 0,
     mediaType: updated.mediaUrl && typeof m.mediaType === "string" ? m.mediaType : null,
     postponed: m.postponed === true,
+    holdReason: null,
   };
 }
 

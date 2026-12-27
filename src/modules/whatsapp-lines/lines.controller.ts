@@ -1,12 +1,19 @@
 import { Request, Response } from "express";
-import { createLine, linkLine, listLinesForPanel, removeLine, setLineSettings, updateLine } from "./lines.service";
+import { createLine, lineHealthForPanel, linkLine, listLinesForPanel, removeLine, setLineSettings, updateLine } from "./lines.service";
 
 export async function listLinesController(req: Request, res: Response) {
   return res.json(await listLinesForPanel(req.user!.companyId));
 }
 
 export async function lineSettingsController(req: Request, res: Response) {
-  return res.json(await setLineSettings(req.user!.companyId, { sharePurchases: req.body.sharePurchases === true }));
+  const data: { sharePurchases?: boolean; reconnectMaxPerHour?: number } = {};
+  if (typeof req.body.sharePurchases === "boolean") data.sharePurchases = req.body.sharePurchases;
+  if (typeof req.body.reconnectMaxPerHour === "number") data.reconnectMaxPerHour = req.body.reconnectMaxPerHour;
+  return res.json(await setLineSettings(req.user!.companyId, data));
+}
+
+export async function lineHealthController(req: Request, res: Response) {
+  return res.json(await lineHealthForPanel(req.user!.companyId));
 }
 
 export async function createLineController(req: Request, res: Response) {

@@ -5,7 +5,13 @@ const label = z.string().trim().min(1, "Ponle un nombre a la línea").max(40);
 export const createLineSchema = z.object({ label });
 
 /** Ajustes comunes a todas las líneas del negocio. */
-export const lineSettingsSchema = z.object({ sharePurchases: z.boolean() });
+export const lineSettingsSchema = z
+  .object({
+    sharePurchases: z.boolean().optional(),
+    /** Tope de recordatorios por hora de una línea en sus primeras 24 h tras reconectar. */
+    reconnectMaxPerHour: z.number().int().min(1).max(120).optional(),
+  })
+  .refine((v) => Object.keys(v).length > 0, "No hay nada que cambiar");
 
 export const linkLineSchema = z.object({
   /** `unique` de la cuenta recién vinculada por QR en SMS Tools. */
