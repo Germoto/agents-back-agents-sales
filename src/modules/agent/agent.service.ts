@@ -62,7 +62,7 @@ import {
   getCustomerFlowVars,
   type FlowTurnResult,
 } from "../flows/flow-engine";
-import { createReviewReceipt, parseAmountNumber, tryApprovePayment, approveExternalPayment, muteCustomerToHuman, autoSaleNotice, shouldDropFinalTextAfterPayment, shouldDropFinalTextAfterVoice, shippingOf, creditOrderPayment, voiceToolAvailable, type TurnContext } from "./agent-tools";
+import { createReviewReceipt, paymentPickFor, parseAmountNumber, tryApprovePayment, approveExternalPayment, muteCustomerToHuman, autoSaleNotice, shouldDropFinalTextAfterPayment, shouldDropFinalTextAfterVoice, shippingOf, creditOrderPayment, voiceToolAvailable, type TurnContext } from "./agent-tools";
 import { orderDueFor } from "../orders/order-money";
 import { recordSaleForMeta } from "../meta-capi/meta-sales.service";
 import { blockedFolderIdsFor, stripBlockedFolderLinks } from "../drive/drive-guard";
@@ -1906,6 +1906,8 @@ async function saveReceiptForHumanChat(
     selectedProductId: convo.state.selectedProductId ?? null,
   });
   if (!plan) return;
+  // Pago de la oferta posventa: el comprobante queda con ese producto, no con el ya entregado.
+  const productIds = paymentPickFor(config, convo.state, cart?.items.map((it) => it.productId) ?? [], plan.amount ?? null).productIds;
 
   const amount = String(plan.amount ?? 0);
   const duplicate = await prisma.paymentReceipt.findFirst({
@@ -1922,7 +1924,7 @@ async function saveReceiptForHumanChat(
     conversationId: convo.conversationId,
     customerPhone: fromPhone,
     currency: config.business.currency,
-    productIds: plan.productIds,
+    productIds,
     amount: plan.amount,
     receipt,
     key: plan.key,

@@ -53,10 +53,22 @@ const HAND_DELIVERY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 /** Margen antes de la llegada del comprobante en el que una entrega a mano aún es de esta venta. */
 const HAND_DELIVERY_MARGIN_MS = 10 * 60 * 1000;
 
-/** Desde cuándo se busca la entrega a mano de un comprobante. Puro. */
-export function handDeliverySince(receiptCreatedAt: Date, now: Date = new Date()): Date {
+/** Lo que tarda en terminar de salir una entrega automática ya registrada. */
+const PREVIOUS_DELIVERY_TAIL_MS = 90 * 1000;
+
+/**
+ * Desde cuándo se busca la entrega a mano de un comprobante. Puro. Con una entrega
+ * anterior registrada en el chat (`lastDeliveryAt`), lo enviado hasta esa entrega es de
+ * la venta anterior y no cuenta para este pago (pasó en prod: el pack entregado 3
+ * minutos antes hacía que el pago siguiente saliera como «ya entregado»).
+ */
+export function handDeliverySince(receiptCreatedAt: Date, now: Date = new Date(), lastDeliveryAt?: string | Date | null): Date {
   const windowStart = now.getTime() - HAND_DELIVERY_WINDOW_MS;
-  return new Date(Math.max(windowStart, receiptCreatedAt.getTime() - HAND_DELIVERY_MARGIN_MS));
+  const arrived = receiptCreatedAt.getTime();
+  let since = Math.max(windowStart, arrived - HAND_DELIVERY_MARGIN_MS);
+  const prev = lastDeliveryAt ? new Date(lastDeliveryAt).getTime() : NaN;
+  if (Number.isFinite(prev) && prev < arrived) since = Math.max(since, Math.min(prev + PREVIOUS_DELIVERY_TAIL_MS, arrived));
+  return new Date(since);
 }
 
 const skip = (reason: string): ApprovedReceiptDelivery => ({ delivered: false, sent: 0, reason, manualNeeded: [], outOfStock: [] });
@@ -124,7 +136,7 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
         role: { in: ["ASSISTANT", "ADMIN"] },
         // Solo cuenta lo enviado desde que llegó ESTE comprobante (con un margen): la
         // entrega de una compra anterior con el mismo link no es la de esta venta.
-        createdAt: { gte: handDeliverySince(receipt.createdAt) },
+        createdAt: { gte: handDeliverySince(receipt.createdAt, new Date(), state.lastDeliveryAt ?? null) },
         OR: links.map((l) => ({ message: { contains: l } })),
       },
       select: { message: true },
@@ -152,11 +164,11 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
         customerId: receipt.customerId,
         conversationId: conversation.id,
         role: "SYSTEM",
-        message: "✅ Comprobante aprobado. La entrega ya se había enviado por este chat: no se volvió a enviar.",
+        message: `✅ Comprobante aprobado. La entrega de «${product.name}» ya se había enviado por este chat: no se volvió a enviar.`,
         rawPayload: { source: "approve-delivery" },
       }).catch(() => undefined);
       console.log(`[receipts] aprobado sin reenviar la entrega (ya enviada a mano) receipt=${receipt.id} conv=${conversation.id}`);
-      return skip("la entrega ya se había enviado por el chat");
+      return skip(`la entrega de «${product.name}» ya se había enviado por el chat`);
     }
   }
 

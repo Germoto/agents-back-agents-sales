@@ -1612,7 +1612,7 @@ async function resumePaymentAwaiting(flow: LoadedFlow, node: FlowNode, io: FlowI
     return;
   }
 
-  const { tryApprovePayment, createReviewReceipt } = await import("../agent/agent-tools");
+  const { tryApprovePayment, createReviewReceipt, paymentPickFor } = await import("../agent/agent-tools");
   const { buildBotConfig } = await import("../bot/bot.service");
   const config = await buildBotConfig(io.companyId);
   const expected =
@@ -1632,7 +1632,8 @@ async function resumePaymentAwaiting(flow: LoadedFlow, node: FlowNode, io: FlowI
     }
     const reviewAt = new Date().toISOString();
     const read = receiptAt ? Number(String(lastReceipt?.amountText ?? "").replace(/[^0-9.]/g, "")) : NaN;
-    const productId = typeof io.state.selectedProductId === "string" ? io.state.selectedProductId : null;
+    // Pago de la oferta posventa: el comprobante queda con ese producto.
+    const productId = paymentPickFor(config, io.state as ConversationState, [], Number.isFinite(read) && read > 0 ? read : null).productIds[0] ?? null;
     await createReviewReceipt({
       companyId: io.companyId,
       customerId: io.customerId,

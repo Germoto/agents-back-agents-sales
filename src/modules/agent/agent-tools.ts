@@ -6,6 +6,7 @@
  */
 
 import { repeatsVoiceNote } from "./voice-guard";
+import { pickPaymentProducts, type PaymentProductPick } from "./payment-product";
 import { applyPronunciations } from "../voice/voice-speech";
 import { VoiceError, cleanSpokenText, generateVoiceNote, voiceModelHasTags, voiceNotesToday, voiceTextProblem } from "../voice/voice-tts";
 import { loadVoiceApiKey } from "../agent-config/agent-config.service";
@@ -1302,6 +1303,45 @@ async function orderDueOf(ctx: TurnContext, opts: { forPayment?: boolean } = {})
 }
 
 /**
+ * Producto(s) que paga el cliente con este pago: carrito, producto en foco o la oferta
+ * posventa pendiente cuando el monto o el estado del chat lo indican (payment-product.ts).
+ */
+export function paymentPickFor(config: BotConfig, state: ConversationState, cartProductIds: string[], readAmount?: number | null): PaymentProductPick {
+  const priceOf = (id?: string | null): number | null => {
+    if (!id) return null;
+    const n = activeOfferFor(state, id)?.num ?? parseAmountNumber(findProductPrice(config, id));
+    return typeof n === "number" && Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const offered = state.offeredCrossSellProductId ?? null;
+  // La oferta debe ser un producto que el negocio aún tiene.
+  const offer = offered ? config.products.find((p) => p.id === offered || p.slug === offered)?.id ?? null : null;
+  return pickPaymentProducts({
+    cartProductIds,
+    selectedProductId: state.selectedProductId ?? null,
+    offeredProductId: offer,
+    purchasedProductIds: state.purchasedProductIds ?? [],
+    readAmount: readAmount ?? null,
+    selectedPrice: priceOf(state.selectedProductId),
+    offerPrice: priceOf(offer),
+  });
+}
+
+/**
+ * Con el chat ya cerrado (pagado o entregado), ¿llegó una captura NUEVA cuyo monto es
+ * el de la oferta posventa? Entonces es otra compra y no «el pago ya está confirmado».
+ */
+export function offerPaymentAfterDelivery(config: BotConfig, state: ConversationState, now: number = Date.now()): PaymentProductPick | null {
+  const r = state.lastReceipt;
+  if (!r?.at) return null;
+  const at = new Date(r.at).getTime();
+  if (!Number.isFinite(at) || now - at > 30 * 60_000) return null;
+  const delivered = state.lastDeliveryAt ? new Date(state.lastDeliveryAt).getTime() : NaN;
+  if (Number.isFinite(delivered) && at <= delivered) return null;
+  const pick = paymentPickFor(config, state, [], parseAmountNumber(r.amountText) ?? null);
+  return pick.viaOffer && pick.amountMatched ? pick : null;
+}
+
+/**
  * Comprobante EN_REVISION de un pago que el dueño revisa a mano: es lo que aprueba
  * o rechaza en Comprobantes. `key` evita duplicarlo (misma captura). Nunca lanza.
  */
@@ -1356,7 +1396,8 @@ export async function createReviewReceipt(opts: {
  */
 export async function reportPaymentForReview(ctx: TurnContext): Promise<{ reported: boolean; note: string }> {
   const status = ctx.state.status ?? "";
-  if (status === "PAGADO" || status === "ENTREGADO") {
+  // Chat ya cerrado: solo se reporta si es el pago de la oferta posventa (otra compra).
+  if ((status === "PAGADO" || status === "ENTREGADO") && !offerPaymentAfterDelivery(ctx.config, ctx.state)) {
     return { reported: false, note: "El pago de este cliente ya está confirmado: no hay nada que reportar." };
   }
   const now = Date.now();
@@ -1385,6 +1426,10 @@ export async function reportPaymentForReview(ctx: TurnContext): Promise<{ report
   const ambiguous = payAmbiguity.get(ctx) ?? null;
   const cart = await summarizeCart(ctx.companyId, ctx.customerId).catch(() => null);
   let expected: number | undefined = cart && cart.total > 0 ? cart.total : undefined;
+  const read = receiptAt ? parseAmountNumber(receipt?.amountText) : undefined;
+  // Pago de la oferta posventa: el producto en foco pasa a ser el que se le ofreció.
+  const pick = paymentPickFor(ctx.config, ctx.state, cart?.items.map((it) => it.productId) ?? [], read ?? null);
+  if (pick.viaOffer) ctx.state.selectedProductId = pick.productIds[0];
   if (expected === undefined && ctx.state.selectedProductId) {
     const p = findProductById(ctx, ctx.state.selectedProductId);
     const offer = activeOfferFor(ctx.state, ctx.state.selectedProductId);
@@ -1392,12 +1437,7 @@ export async function reportPaymentForReview(ctx: TurnContext): Promise<{ report
     if (Number.isFinite(n) && n > 0) expected = n;
   }
   if (due) expected = due.now;
-  const read = receiptAt ? parseAmountNumber(receipt?.amountText) : undefined;
-  const productIds = cart?.items.length
-    ? [...new Set(cart.items.map((it) => it.productId))]
-    : ctx.state.selectedProductId
-      ? [ctx.state.selectedProductId]
-      : [];
+  const productIds = pick.productIds;
   const concept = due
     ? `pedido ${due.orderCode}`
     : ambiguous
@@ -1428,7 +1468,7 @@ export async function reportPaymentForReview(ctx: TurnContext): Promise<{ report
       amount: read ?? expected,
       receipt: receiptAt ? receipt : null,
       key: receiptAt ?? reviewAt,
-      meta: { orderCode: due?.orderCode ?? null, expectedAmount: expected ?? null, readAmount: read ?? null, ...(away ? { away: true } : {}) },
+      meta: { orderCode: due?.orderCode ?? null, expectedAmount: expected ?? null, readAmount: read ?? null, ...(pick.viaOffer ? { postSaleOffer: true } : {}), ...(away ? { away: true } : {}) },
     });
   }
 
@@ -2301,9 +2341,11 @@ export async function tryApprovePayment(opts: {
 
   if (opts.orderDue) return approveOrderPayment(opts, opts.orderDue, payerName, codes);
 
-  // Idempotencia: ya pagado/entregado → no re-aprobar ni re-entregar.
+  // Idempotencia: ya pagado/entregado → no re-aprobar ni re-entregar. Salvo que la
+  // captura nueva sea por el monto de la oferta posventa: esa es otra compra.
   const status = state.status ?? "";
-  if (status === "PAGADO" || status === "ENTREGADO") {
+  const closed = status === "PAGADO" || status === "ENTREGADO";
+  if (closed && !offerPaymentAfterDelivery(config, state)) {
     return {
       approved: true,
       kind: "already",
@@ -2312,8 +2354,11 @@ export async function tryApprovePayment(opts: {
   }
 
   const cart = await summarizeCart(companyId, customerId);
+  // Pago de la oferta posventa: se valida contra su precio y se entrega ese producto.
+  const offerPick = paymentPickFor(config, state, cart.productIds, parseAmountNumber(state.lastReceipt?.amountText) ?? null);
+  if (offerPick.viaOffer) state.selectedProductId = offerPick.productIds[0];
   let expected =
-    opts.expected ??
+    (offerPick.viaOffer ? undefined : opts.expected) ??
     (cart.total > 0
       ? cart.total
       : activeOfferFor(state, state.selectedProductId)?.num ??

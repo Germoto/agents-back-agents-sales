@@ -1,3 +1,4 @@
+import { receiptProductHint } from "../agent/payment-product";
 import { emitBusinessEvent } from "../outgoing-webhooks/outgoing-webhooks.service";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
@@ -41,7 +42,7 @@ export async function listReceipts(companyId: string, filters?: ReceiptFilters) 
       (where.createdAt as Prisma.DateTimeFilter).lte = end;
     }
   }
-  return prisma.paymentReceipt.findMany({
+  const receipts = await prisma.paymentReceipt.findMany({
     where,
     include: {
       customer: true,
@@ -56,6 +57,53 @@ export async function listReceipts(companyId: string, filters?: ReceiptFilters) 
     },
     orderBy: { createdAt: "desc" },
   });
+  const hints = await productHintsFor(companyId, receipts).catch(() => new Map<string, ReceiptProductHint>());
+  return receipts.map((r) => ({ ...r, productHint: hints.get(r.id) ?? null }));
+}
+
+export type ReceiptProductHint = { productId: string; name: string; price: string };
+
+/**
+ * Comprobantes del chat por aprobar cuyo monto es el de la oferta posventa de ese chat
+ * y no el del producto guardado: el panel y el Copiloto lo muestran antes de aprobar.
+ */
+async function productHintsFor(
+  companyId: string,
+  receipts: Array<{ id: string; status: string; source: string | null; customerId: string | null; productId: string | null; amountPaid: unknown; amountExpected: unknown }>,
+): Promise<Map<string, ReceiptProductHint>> {
+  const out = new Map<string, ReceiptProductHint>();
+  const pending = receipts.filter((r) => (r.status === "PENDIENTE" || r.status === "EN_REVISION") && r.source === "chat" && r.customerId);
+  if (!pending.length) return out;
+  const customerIds = [...new Set(pending.map((r) => r.customerId as string))];
+  const [chats, products] = await Promise.all([
+    prisma.conversation.findMany({ where: { companyId, customerId: { in: customerIds } }, orderBy: { updatedAt: "desc" }, select: { customerId: true, state: true } }),
+    prisma.product.findMany({ where: { companyId }, select: { id: true, name: true, price: true, offerPrice: true } }),
+  ]);
+  const num = (v: unknown): number | null => {
+    const n = Number(String(v ?? "").replace(/[^0-9.]/g, ""));
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const byId = new Map(products.map((p) => [p.id, p]));
+  const pricesOf = (id: string): number[] => {
+    const p = byId.get(id);
+    return p ? [num(p.price), num(p.offerPrice)].filter((n): n is number => n !== null) : [];
+  };
+  // El chat más reciente de cada cliente (la lista ya viene ordenada).
+  const stateOf = new Map<string, { offeredCrossSellProductId?: string | null; purchasedProductIds?: string[] }>();
+  for (const c of chats) if (!stateOf.has(c.customerId)) stateOf.set(c.customerId, (c.state ?? {}) as { offeredCrossSellProductId?: string | null; purchasedProductIds?: string[] });
+  for (const r of pending) {
+    const st = stateOf.get(r.customerId as string);
+    const id = receiptProductHint({
+      amount: num(r.amountPaid) ?? num(r.amountExpected),
+      currentProductId: r.productId,
+      offeredProductId: st?.offeredCrossSellProductId ?? null,
+      purchasedProductIds: st?.purchasedProductIds ?? [],
+      pricesOf,
+    });
+    const p = id ? byId.get(id) : null;
+    if (p) out.set(r.id, { productId: p.id, name: p.name, price: p.price });
+  }
+  return out;
 }
 
 const IMAGE_EXT = /\.(jpe?g|png|webp|gif|bmp|avif)(\?|$)/i;
@@ -265,7 +313,8 @@ export async function approveReceipt(
       return tx.paymentReceipt.update({
         where: { id: receipt.id },
         data: {
-          ...(productId ? { productId } : {}),
+          // Producto distinto al guardado: la lista de productos del pago cambia con él.
+          ...(productId ? { productId, ...(productId !== receipt.productId ? { productIds: [productId] } : {}) } : {}),
           ...(normalizedPhone !== undefined ? { payerPhone: normalizedPhone } : {}),
           ...(resolvedCustomerId ? { customerId: resolvedCustomerId } : {}),
         },
@@ -534,6 +583,8 @@ export async function associateReceiptProduct(
     where: { id: receiptId },
     data: {
       productId: productId ?? null,
+      // Producto distinto al guardado: la lista de productos del pago cambia con él.
+      ...((productId ?? null) !== receipt.productId ? { productIds: productId ? [productId] : [] } : {}),
       ...(normalizedPhone !== undefined ? { payerPhone: normalizedPhone } : {}),
       ...(resolvedCustomerId ? { customerId: resolvedCustomerId } : {}),
     },
