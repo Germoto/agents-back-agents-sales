@@ -405,6 +405,9 @@ model AgentConfig {
   // Avisar al dueño por WhatsApp cuando un cliente escribe en un chat que está
   // en atención humana (con freno anti-spam). Activado por defecto.
   humanChatAlerts      Boolean  @default(true)
+  /// Varias líneas: true = una compra hecha en una línea cuenta en todas (como antes).
+  /// false = cada línea es independiente: en otra línea el cliente es un lead nuevo.
+  shareLinePurchases   Boolean  @default(false)
   // Rubro Comercial: cómo presenta el agente el catálogo y maneja el match por
   // palabra clave, y si controla stock. Configurables por el dueño.
   catalogMode          String   @default("preguntar") // preguntar | resumen_humano | primeros_n
@@ -1743,6 +1746,9 @@ model PaymentReceipt {
   digitalSale           DigitalSale?   @relation(fields: [digitalSaleId], references: [id], onDelete: SetNull)
   webhookEvents         WebhookEvent[]
 
+  /// Chat (y por tanto línea de WhatsApp) al que pertenece el pago. Sin FK. Vacío en los
+  /// pagos anteriores al registro: se resuelven al leer (chat-receipt.ts).
+  conversationId        String?        @db.Uuid
   /// Cómo se aprobó: AUTO | MANUAL (panel) | MCP (Copiloto o MCP). Vacío en lo anterior al registro.
   approvedVia           String?
   /// Cuándo se avisó por el evento «comprobante.sin_validar» (una sola vez por comprobante).
@@ -1754,6 +1760,7 @@ model PaymentReceipt {
   @@index([companyId, occurredAt])
   // Board/embudo del CRM: suma de aprobados filtrando por customerId IN (...)
   @@index([companyId, status, customerId])
+  @@index([companyId, conversationId])
 }
 
 model WebhookEndpoint {

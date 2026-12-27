@@ -8,6 +8,7 @@ import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
 import { clampToBusinessHours, normalizeQuietHours, type QuietHours } from "./quiet-hours";
 import { isStickerGalleryUrl } from "../stickers/sticker-url";
+import { linePurchasesShared } from "../agent/chat-receipt";
 
 export async function scheduleReminder(opts: {
   companyId: string;
@@ -105,17 +106,21 @@ export async function cancelPendingReminders(
   companyId: string,
   customerId: string,
   types?: ScheduledMessageType[],
-  opts: { includeManual?: boolean; reason?: string } = {},
+  opts: { includeManual?: boolean; reason?: string; /** Compra hecha en este chat: con líneas independientes solo se cancelan los suyos. */ chatId?: string | null } = {},
 ): Promise<number> {
-  const rows = await prisma.scheduledMessage.findMany({
+  const found = await prisma.scheduledMessage.findMany({
     where: {
       companyId,
       customerId,
       status: ScheduledMessageStatus.PENDING,
       ...(types && types.length ? { type: { in: types } } : {}),
     },
-    select: { id: true, metadata: true },
+    select: { id: true, metadata: true, conversationId: true },
   });
+  // Los de otro chat (otra línea) se conservan salvo que el negocio comparta las compras.
+  const foreign = opts.chatId ? found.filter((r) => r.conversationId && r.conversationId !== opts.chatId) : [];
+  const keepForeign = foreign.length > 0 && !(await linePurchasesShared(companyId).catch(() => true));
+  const rows = keepForeign ? found.filter((r) => !foreign.includes(r)) : found;
   const isManual = (m: unknown) =>
     !!m && typeof m === "object" && !Array.isArray(m) && (m as Record<string, unknown>).manual === true;
   const ids = rows.filter((r) => opts.includeManual || !isManual(r.metadata)).map((r) => r.id);

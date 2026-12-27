@@ -20,6 +20,7 @@ import { clearMpLinkState } from "../agent/payment-methods";
 import { noteDelivery } from "../agent/repurchase";
 import { confirmOwnerReviewedPayment } from "../orders/order-notify.service";
 import { companyHasLines, chatChannelsOf } from "../whatsapp-lines/lines.core";
+import { stampReceiptChat, loadChatPurchases, productLineStatus } from "../agent/chat-receipt";
 
 export type ApprovedReceiptDelivery = {
   /** true = se enviaron mensajes de entrega por el chat. */
@@ -92,7 +93,7 @@ export async function deliverApprovedReceipt(companyId: string, receiptId: strin
 async function deliverReceipt(companyId: string, receiptId: string): Promise<ApprovedReceiptDelivery> {
   const receipt = await prisma.paymentReceipt.findFirst({
     where: { id: receiptId, companyId },
-    select: { id: true, status: true, productId: true, customerId: true, digitalSaleId: true, createdAt: true, metadata: true, customer: { select: { phone: true } } },
+    select: { id: true, status: true, productId: true, customerId: true, digitalSaleId: true, createdAt: true, metadata: true, conversationId: true, customer: { select: { phone: true } } },
   });
   if (!receipt) return skip("comprobante no encontrado");
   if (receipt.status !== "APROBADO") return skip(`comprobante ${receipt.status}, no aprobado`);
@@ -101,7 +102,7 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
 
   // Con líneas adicionales el cliente puede tener un chat por número: la entrega sale por
   // el chat donde llegó la captura (si el comprobante lo guardó), no por el más reciente.
-  const sourceChatId = (receipt.metadata as { conversationId?: unknown } | null)?.conversationId;
+  const sourceChatId = receipt.conversationId ?? (receipt.metadata as { conversationId?: unknown } | null)?.conversationId;
   const sourceChat =
     typeof sourceChatId === "string" && (await companyHasLines(companyId))
       ? await prisma.conversation.findFirst({ where: { id: sourceChatId, companyId, customerId: receipt.customerId }, select: { id: true } })
@@ -114,6 +115,8 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
       select: { id: true },
     }));
   if (!conversation) return skip("el cliente no tiene chat");
+  // El pago queda en el chat (la línea) por el que sale su entrega.
+  await stampReceiptChat(companyId, receipt.id, conversation.id);
   const runtime = await getConversationRuntime(conversation.id);
   if (!runtime) return skip("el cliente no tiene chat");
   const state = (runtime.state ?? {}) as ConversationState;
@@ -158,7 +161,7 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
         ScheduledMessageType.ABANDONED_CART,
         ScheduledMessageType.LEFT_ON_READ,
         ScheduledMessageType.OFFER_COUNTDOWN,
-      ], { reason: CANCEL_REASON.purchased }).catch(() => undefined);
+      ], { reason: CANCEL_REASON.purchased, chatId: conversation.id }).catch(() => undefined);
       await recordMessage({
         companyId,
         customerId: receipt.customerId,
@@ -222,7 +225,7 @@ async function deliverReceipt(companyId: string, receiptId: string): Promise<App
     ScheduledMessageType.ABANDONED_CART,
     ScheduledMessageType.LEFT_ON_READ,
     ScheduledMessageType.OFFER_COUNTDOWN,
-  ], { reason: CANCEL_REASON.purchased }).catch(() => undefined);
+  ], { reason: CANCEL_REASON.purchased, chatId: conversation.id }).catch(() => undefined);
   await recordMessage({
     ...ids,
     role: "SYSTEM",
@@ -255,7 +258,14 @@ export type ResendDeliveryResult = {
   offersStore: boolean;
   /** Por qué no se pudo reenviar. */
   reason: string | null;
+  /** No se reenvió: el cliente compró ese producto por OTRA línea de WhatsApp. */
+  otherLine?: boolean;
+  /** Se reenvía sin una compra registrada de ese producto en este chat. */
+  noPurchase?: boolean;
 };
+
+/** Texto fijo del rechazo: lo leen el panel y el Copiloto. */
+export const OTHER_LINE_REASON = "compra en otra línea: este cliente compró ese producto por otra línea de WhatsApp y cada línea es independiente";
 
 const noResend = (reason: string, product: string | null = null): ResendDeliveryResult => ({
   ok: false, messages: 0, sent: 0, failed: 0, product, offersCrossSell: false, offersStore: false, reason,
@@ -289,6 +299,12 @@ export async function resendProductDelivery(
   const actionOptional = (product.digitalDelivery as { httpActionOptional?: boolean }).httpActionOptional === true;
   if (mode === "HTTP_ACTION" && !actionOptional) return noResend("este producto se entrega con una acción externa, que no se vuelve a ejecutar", product.name);
 
+  // Líneas independientes: una compra hecha por otra línea no da derecho a la entrega aquí.
+  const purchases = await loadChatPurchases(companyId, conversation.customerId, conversation.id);
+  const where = productLineStatus(purchases, product.id);
+  if (where === "otherLine") return { ...noResend(OTHER_LINE_REASON, product.name), otherLine: true };
+  const boughtHere = where === "here";
+
   const del = await assignAndBuildDelivery(config, [product.id], {
     companyId,
     customerId: conversation.customerId,
@@ -306,7 +322,7 @@ export async function resendProductDelivery(
     );
   }
   const all = del.storeInvite ? [...del.outbox, del.storeInvite] : del.outbox;
-  const base = { product: product.name, offersCrossSell: Boolean(del.offeredCrossSellId), offersStore: Boolean(del.storeInvite) };
+  const base = { product: product.name, offersCrossSell: Boolean(del.offeredCrossSellId), offersStore: Boolean(del.storeInvite), ...(boughtHere ? {} : { noPurchase: true }) };
   if (opts.preview) return { ok: true, messages: all.length, sent: 0, failed: 0, reason: null, ...base };
 
   // Sale por la línea del chat: un chat siempre responde por su propio número.

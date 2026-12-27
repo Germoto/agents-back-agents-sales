@@ -68,7 +68,7 @@ import { drivePurchased, blockedFolderIds, allowedFolderIds } from "../drive/dri
 import { needsMediaProbe, probeDriveMedia } from "../../lib/drive-media-probe";
 import { fallbackLinkText } from "./delivery";
 import { cleanClipSeconds, isHeavyDriveVideo, requestDriveVideo } from "../drive/drive-video";
-import { findChatApprovedReceiptId, noteChatReceipt } from "./chat-receipt";
+import { findChatApprovedReceiptId, noteChatReceipt, stampReceiptChat } from "./chat-receipt";
 import { decryptCredential } from "../../lib/credentials-crypto";
 import {
   composePaymentMethodsMessage,
@@ -1390,6 +1390,7 @@ export async function createReviewReceipt(opts: {
         currency: opts.currency ?? "PEN",
         status: "EN_REVISION",
         source: "chat",
+        conversationId: opts.conversationId,
         externalId: `${opts.conversationId}:${opts.key}`,
         payerPhone: opts.customerPhone.replace(/\D/g, "") || null,
         operationCode: opts.receipt?.operationNumber ?? opts.receipt?.securityCode ?? null,
@@ -2277,7 +2278,7 @@ export async function approveExternalPayment(opts: {
       ScheduledMessageType.LEFT_ON_READ,
       ScheduledMessageType.OFFER_COUNTDOWN,
       ScheduledMessageType.POST_SALE,
-    ], { reason: CANCEL_REASON.purchased });
+    ], { reason: CANCEL_REASON.purchased, chatId: opts.conversationId });
   } catch {
     /* best-effort */
   }
@@ -2451,6 +2452,7 @@ export async function tryApprovePayment(opts: {
       await tagReceiptPlans(companyId, top.id, config, planByProductFromCart(cart));
       // El pago queda anotado en este chat: de aquí salen su entrega y su correo.
       noteChatReceipt(state, top.id);
+      await stampReceiptChat(companyId, top.id, opts.conversationId);
     } catch {
       return {
         approved: false,
@@ -2475,7 +2477,7 @@ export async function tryApprovePayment(opts: {
         ScheduledMessageType.LEFT_ON_READ,
         ScheduledMessageType.OFFER_COUNTDOWN,
         ScheduledMessageType.POST_SALE,
-      ], { reason: CANCEL_REASON.purchased });
+      ], { reason: CANCEL_REASON.purchased, chatId: opts.conversationId });
     } catch {
       /* best-effort */
     }
@@ -2701,6 +2703,7 @@ async function approveOrderPayment(
         reportToMeta: false,
         productIds,
       } as any);
+      await stampReceiptChat(companyId, top.id, opts.conversationId);
       const credited = await creditOrderPayment({
         companyId,
         customerId,

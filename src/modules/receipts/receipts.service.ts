@@ -16,6 +16,7 @@ import { singleOpenOrderFor, applyOrderPayment } from "../orders/order-money";
 import { candidatesText, paymentCandidatesFor, pickPaymentOrder, reopenIfLateExpired, type PayCandidate } from "../orders/payment-target";
 import { afterOrderPaymentOutsideChat, resumeChatAfterOwnerReview } from "../orders/order-notify.service";
 import { waChannelWhere } from "../../lib/wa-channel";
+import { stampReceiptChat } from "../agent/chat-receipt";
 
 export interface ReceiptFilters {
   status?: string | null;
@@ -58,7 +59,12 @@ export async function listReceipts(companyId: string, filters?: ReceiptFilters) 
     orderBy: { createdAt: "desc" },
   });
   const hints = await productHintsFor(companyId, receipts).catch(() => new Map<string, ReceiptProductHint>());
-  return receipts.map((r) => ({ ...r, productHint: hints.get(r.id) ?? null }));
+  // Chat (línea de WhatsApp) de cada pago, para mostrar por dónde se compró.
+  const chatIds = [...new Set(receipts.map((r) => r.conversationId).filter((x): x is string => !!x))];
+  const chats = chatIds.length
+    ? new Map((await prisma.conversation.findMany({ where: { companyId, id: { in: chatIds } }, select: { id: true, channel: true, lineId: true } }).catch(() => [])).map((c) => [c.id, { channel: c.channel, lineId: c.lineId }]))
+    : new Map<string, { channel: string; lineId: string | null }>();
+  return receipts.map((r) => ({ ...r, productHint: hints.get(r.id) ?? null, chatLine: (r.conversationId ? chats.get(r.conversationId) : null) ?? null }));
 }
 
 export type ReceiptProductHint = { productId: string; name: string; price: string };
@@ -69,14 +75,14 @@ export type ReceiptProductHint = { productId: string; name: string; price: strin
  */
 async function productHintsFor(
   companyId: string,
-  receipts: Array<{ id: string; status: string; source: string | null; customerId: string | null; productId: string | null; amountPaid: unknown; amountExpected: unknown }>,
+  receipts: Array<{ id: string; status: string; source: string | null; customerId: string | null; conversationId?: string | null; productId: string | null; amountPaid: unknown; amountExpected: unknown }>,
 ): Promise<Map<string, ReceiptProductHint>> {
   const out = new Map<string, ReceiptProductHint>();
   const pending = receipts.filter((r) => (r.status === "PENDIENTE" || r.status === "EN_REVISION") && r.source === "chat" && r.customerId);
   if (!pending.length) return out;
   const customerIds = [...new Set(pending.map((r) => r.customerId as string))];
   const [chats, products] = await Promise.all([
-    prisma.conversation.findMany({ where: { companyId, customerId: { in: customerIds } }, orderBy: { updatedAt: "desc" }, select: { customerId: true, state: true } }),
+    prisma.conversation.findMany({ where: { companyId, customerId: { in: customerIds } }, orderBy: { updatedAt: "desc" }, select: { id: true, customerId: true, state: true } }),
     prisma.product.findMany({ where: { companyId }, select: { id: true, name: true, price: true, offerPrice: true } }),
   ]);
   const num = (v: unknown): number | null => {
@@ -91,8 +97,10 @@ async function productHintsFor(
   // El chat más reciente de cada cliente (la lista ya viene ordenada).
   const stateOf = new Map<string, { offeredCrossSellProductId?: string | null; purchasedProductIds?: string[] }>();
   for (const c of chats) if (!stateOf.has(c.customerId)) stateOf.set(c.customerId, (c.state ?? {}) as { offeredCrossSellProductId?: string | null; purchasedProductIds?: string[] });
+  // Con varias líneas manda el chat del propio comprobante, no el más reciente del cliente.
+  const stateOfChat = new Map(chats.map((c) => [c.id, (c.state ?? {}) as { offeredCrossSellProductId?: string | null; purchasedProductIds?: string[] }]));
   for (const r of pending) {
-    const st = stateOf.get(r.customerId as string);
+    const st = (r.conversationId ? stateOfChat.get(r.conversationId) : undefined) ?? stateOf.get(r.customerId as string);
     const id = receiptProductHint({
       amount: num(r.amountPaid) ?? num(r.amountExpected),
       currentProductId: r.productId,
@@ -510,6 +518,8 @@ export async function deliverReceiptManually(
           })
         : null;
     if (conversation) {
+      // El pago queda en el chat (la línea) desde el que se entregó.
+      await stampReceiptChat(companyId, receipt.id, conversation.id);
       const state = ((conversation.state as ConversationState) ?? {}) as ConversationState;
       state.status = "ENTREGADO";
       state.lastDeliveryAt = new Date().toISOString();

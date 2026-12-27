@@ -1,8 +1,12 @@
 import { Request, Response } from "express";
-import { createLine, linkLine, listLinesForPanel, removeLine, updateLine } from "./lines.service";
+import { createLine, linkLine, listLinesForPanel, removeLine, setLineSettings, updateLine } from "./lines.service";
 
 export async function listLinesController(req: Request, res: Response) {
   return res.json(await listLinesForPanel(req.user!.companyId));
+}
+
+export async function lineSettingsController(req: Request, res: Response) {
+  return res.json(await setLineSettings(req.user!.companyId, { sharePurchases: req.body.sharePurchases === true }));
 }
 
 export async function createLineController(req: Request, res: Response) {

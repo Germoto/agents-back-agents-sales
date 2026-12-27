@@ -4,6 +4,9 @@ const label = z.string().trim().min(1, "Ponle un nombre a la línea").max(40);
 
 export const createLineSchema = z.object({ label });
 
+/** Ajustes comunes a todas las líneas del negocio. */
+export const lineSettingsSchema = z.object({ sharePurchases: z.boolean() });
+
 export const linkLineSchema = z.object({
   /** `unique` de la cuenta recién vinculada por QR en SMS Tools. */
   unique: z.string().trim().min(3).max(120).regex(/^\S+$/, "Cuenta no válida"),

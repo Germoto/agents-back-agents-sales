@@ -11,6 +11,7 @@ import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
 import { smsTools, type SmsToolsAccount, type SmsToolsCredentials } from "../../lib/smstools-client";
 import { digitsOf, invalidateLines, samePhone } from "./lines.core";
+import { linePurchasesShared } from "../agent/chat-receipt";
 
 /** Tope por hora con el que nace una línea: un número nuevo aguanta menos que uno con meses de uso. */
 export const NEW_LINE_MAX_PER_HOUR = 30;
@@ -62,7 +63,20 @@ async function requireContext(companyId: string): Promise<{ creds: SmsToolsCrede
 }
 
 /** Cupo, uso y líneas del negocio para el panel. Con cupo 0 devuelve todo vacío sin consultar más. */
-export async function listLinesForPanel(companyId: string): Promise<{ quota: number; used: number; lines: LineView[] }> {
+export async function listLinesForPanel(companyId: string): Promise<{ quota: number; used: number; lines: LineView[]; sharePurchases: boolean }> {
+  const core = await listLinesCore(companyId);
+  // Sin líneas no hay nada que compartir: no se consulta.
+  return { ...core, sharePurchases: core.lines.length ? await linePurchasesShared(companyId).catch(() => false) : false };
+}
+
+/** Interruptor «Compartir compras entre líneas» (apagado = cada línea es independiente). */
+export async function setLineSettings(companyId: string, data: { sharePurchases: boolean }): Promise<{ sharePurchases: boolean }> {
+  const r = await prisma.agentConfig.updateMany({ where: { companyId }, data: { shareLinePurchases: data.sharePurchases } });
+  if (!r.count) throw new AppError("Configura primero el agente del negocio.", 409);
+  return { sharePurchases: data.sharePurchases };
+}
+
+async function listLinesCore(companyId: string): Promise<{ quota: number; used: number; lines: LineView[] }> {
   const company = await prisma.company.findUnique({ where: { id: companyId }, select: { extraWhatsappLines: true, timezone: true } });
   const quota = company?.extraWhatsappLines ?? 0;
   if (quota <= 0) return { quota: 0, used: 0, lines: [] };

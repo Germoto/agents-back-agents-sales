@@ -96,6 +96,8 @@ export async function processMercadoPagoWebhook(
       data: {
         companyId,
         customerId: convo?.customerId ?? null,
+        // Solo si el chat existe: el pago queda en la línea por la que se cobró.
+        conversationId: convo ? ref.conversationId ?? null : null,
         productId: ref.productIds?.[0] ?? null,
         productIds: ref.productIds ?? [],
         amountExpected: String(payment.transaction_amount ?? 0),

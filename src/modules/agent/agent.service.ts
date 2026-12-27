@@ -94,6 +94,7 @@ import { enrichCustomerFromWhatsapp } from "../customers/lead-enrich.service";
 import { consumePendingAdTouch, recordAdTouch } from "../ad-catalog/ad-touch.service";
 import { applyCrmAndTagActions } from "../crm/crm.service";
 import { waChannelWhere, isWhatsappChannel } from "../../lib/wa-channel";
+import { loadChatPurchases, productIdsOf, mutedOnlyByOtherLine, stampReceiptChat } from "./chat-receipt";
 
 interface FollowupConfig {
   abandonedCartHours?: number;
@@ -115,19 +116,18 @@ async function releaseSaleMute(
   try {
     const hours = (config as { agent?: { muteAfterSaleHours?: number | null } }).agent?.muteAfterSaleHours ?? null;
     if (!hours || hours <= 0) return false;
-    const [chats, receipt, advisor] = await Promise.all([
+    const [allChats, purchases, advisor] = await Promise.all([
       prisma.conversation.findMany({ where: { companyId, customerId: convo.customerId }, select: { id: true, state: true } }),
-      prisma.paymentReceipt.findFirst({
-        where: { companyId, customerId: convo.customerId, status: "APROBADO" },
-        orderBy: { createdAt: "desc" },
-        select: { createdAt: true, validatedAt: true },
-      }),
+      loadChatPurchases(companyId, convo.customerId, convo.conversationId),
       prisma.conversationMessage.findFirst({
         where: { conversationId: convo.conversationId, role: "ADMIN" },
         orderBy: { createdAt: "desc" },
         select: { createdAt: true },
       }),
     ]);
+    // Líneas independientes: la compra y su fecha se miran solo en este chat.
+    const chats = purchases.split ? allChats.filter((c) => c.id === convo.conversationId) : allChats;
+    const receipt = purchases.mine.length ? purchases.mine.reduce((b, r) => (r.createdAt > b.createdAt ? r : b)) : null;
     const states = chats.map((c) => ((c.state as ConversationState | null) ?? {}) as ConversationState);
     const own = states[chats.findIndex((c) => c.id === convo.conversationId)] ?? convo.state;
     const decision = saleMuteDecision({
@@ -153,6 +153,50 @@ async function releaseSaleMute(
     return true;
   } catch (err) {
     console.warn("[agent] releaseSaleMute falló (sigue en atención humana):", err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
+/** Un asesor que escribió hace menos de esto sigue a cargo del chat. */
+const ADVISOR_RECENT_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Número de la lista de atención humana por una compra hecha en OTRA línea: en este chat
+ * es un lead nuevo y el bot lo atiende. El número NO sale de la lista (la otra línea
+ * sigue con su asesor). Devuelve true cuando el bot debe atender. Nunca lanza.
+ */
+async function answersOtherLineBuyer(
+  companyId: string,
+  convo: { conversationId: string; customerId: string; botPaused: boolean; state: ConversationState },
+  fromPhone: string,
+): Promise<boolean> {
+  try {
+    const purchases = await loadChatPurchases(companyId, convo.customerId, convo.conversationId, convo.state);
+    if (!purchases.split) return false;
+    const advisor = await prisma.conversationMessage.findFirst({
+      where: { conversationId: convo.conversationId, role: "ADMIN" },
+      orderBy: { createdAt: "desc" },
+      select: { createdAt: true },
+    });
+    const answers = mutedOnlyByOtherLine({
+      totalPurchases: purchases.all.length,
+      chatPurchases: purchases.mine.length,
+      split: purchases.split,
+      saleMutedHere: Boolean(convo.state.saleMutedAt),
+      humanTag: typeof convo.state.pendingAction === "string" && convo.state.pendingAction.startsWith("HUMAN["),
+      advisorRecent: !!advisor && Date.now() - advisor.createdAt.getTime() < ADVISOR_RECENT_MS,
+    });
+    if (!answers) return false;
+    if (convo.botPaused) {
+      await setBotPaused(companyId, convo.conversationId, false);
+      convo.botPaused = false;
+      const fresh = await prisma.conversation.findUnique({ where: { id: convo.conversationId }, select: { state: true } });
+      if (fresh) convo.state = ((fresh.state as ConversationState | null) ?? {}) as ConversationState;
+    }
+    console.log(`[agent] ${fromPhone} está en atención humana por una compra en otra línea: el bot lo atiende en este chat`);
+    return true;
+  } catch (err) {
+    console.warn("[agent] answersOtherLineBuyer falló (sigue en atención humana):", err instanceof Error ? err.message : err);
     return false;
   }
 }
@@ -697,7 +741,9 @@ export async function handleInbound(inbound: InboundMessage): Promise<void> {
   // Con plazo configurado, un comprador cuya última compra ya es antigua sale de la lista
   // y el bot lo atiende (sale-mute.ts). Sin plazo, todo sigue como siempre.
   const mutedHit = muted.length > 0 && isPhoneAllowed(inbound.fromPhone, muted);
-  const released = mutedHit ? await releaseSaleMute(companyId, convo, config, inbound.fromPhone, muted) : false;
+  const released = mutedHit
+    ? (await releaseSaleMute(companyId, convo, config, inbound.fromPhone, muted)) || (await answersOtherLineBuyer(companyId, convo, inbound.fromPhone))
+    : false;
   if (mutedHit && !released) {
     await recordMessage({
       companyId,
@@ -1046,7 +1092,8 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
   // APROBADOS). Independiente de los últimos 16 mensajes de historial; se recalcula
   // cada turno y se inyecta al prompt para que el agente recuerde compras previas y
   // no se confunda con un catálogo de varios productos.
-  ctx.state.purchasedProductIds = await getPurchasedProductIds(companyId, customerId);
+  // Con varias líneas cuentan solo las compras de la línea de este chat (chat-receipt.ts).
+  ctx.state.purchasedProductIds = await getPurchasedProductIds(companyId, customerId, conversationId, ctx.state);
 
   // Clic de anuncio aún no atendido (primer mensaje del lead o cliente que vuelve
   // por otro anuncio): señal para los flujos y producto del anuncio en foco.
@@ -1560,6 +1607,8 @@ export async function handleExternalPaymentApproved(opts: {
       select: { customerId: true, channel: true, customer: { select: { phone: true } } },
     });
     if (!convo) return;
+    // Pago de pasarela o de la tienda: queda en el chat (la línea) por el que se entrega.
+    await stampReceiptChat(opts.companyId, opts.receiptId, opts.conversationId);
     const runtime = await getConversationRuntime(opts.conversationId);
     if (!runtime) return;
     const state = runtime.state ?? {};
@@ -2018,17 +2067,9 @@ async function saveReceiptForHumanChat(
  * entregaron (comprobantes APROBADOS), juntando productIds (carrito) y productId
  * (compra de un solo producto). No depende del historial reciente.
  */
-async function getPurchasedProductIds(companyId: string, customerId: string): Promise<string[]> {
-  const receipts = await prisma.paymentReceipt.findMany({
-    where: { companyId, customerId, status: "APROBADO" },
-    select: { productIds: true, productId: true },
-  });
-  const ids = new Set<string>();
-  for (const r of receipts) {
-    for (const id of r.productIds ?? []) ids.add(id);
-    if (r.productId) ids.add(r.productId);
-  }
-  return [...ids];
+async function getPurchasedProductIds(companyId: string, customerId: string, conversationId: string, liveState?: ConversationState | null): Promise<string[]> {
+  const { mine } = await loadChatPurchases(companyId, customerId, conversationId, liveState);
+  return productIdsOf(mine);
 }
 
 /** Ventana en la que todavía tiene sentido reponer el seguimiento al reactivar el bot. */
