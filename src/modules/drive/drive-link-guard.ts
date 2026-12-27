@@ -1,0 +1,98 @@
+/**
+ * Piezas puras de dos guardias de Drive.
+ *
+ * 1. Link de video pegado en el texto. Con «Enviar los videos pesados como video» encendido,
+ *    el agente a veces pega el link del archivo en vez de adjuntarlo (pasó en prod, Pack
+ *    Digital, 27-dic-2026: tres links de videos de cientos de MB que no abren en el celular).
+ *    El sistema quita el link y manda el video preparado.
+ * 2. «No lo tengo» sin haber buscado. El agente negó un tema que sí existía en la entrega
+ *    sin consultar Drive en ese turno. El sistema busca y le pide responder con lo que hay.
+ *
+ * Sin base de datos ni reglas por negocio.
+ */
+
+import { normalizeText } from "../../lib/google-drive";
+
+const FILE_URL_RE = /https?:\/\/(?:drive|docs)\.google\.com\/(?:file\/d\/|open\?id=|uc\?(?:[\w=&]*?&)?id=)([A-Za-z0-9_-]{10,})[^\s)>\]]*/g;
+
+/** Ids de ARCHIVOS de Drive enlazados en el texto (no carpetas), sin repetir. */
+export function driveFileIdsIn(text: string | null | undefined): string[] {
+  if (!text || !text.includes("google.com")) return [];
+  const ids: string[] = [];
+  for (const m of text.matchAll(FILE_URL_RE)) if (!ids.includes(m[1])) ids.push(m[1]);
+  return ids;
+}
+
+/** Quita del texto los links de esos archivos. Una línea que queda vacía se elimina. */
+export function stripDriveFileLinks(text: string, ids: Set<string>): { text: string; removed: number } {
+  if (!text || !ids.size || !text.includes("google.com")) return { text, removed: 0 };
+  let removed = 0;
+  const lines = text.split("\n").map((line) => {
+    const cleaned = line.replace(FILE_URL_RE, (m, id: string) => {
+      if (!ids.has(id)) return m;
+      removed++;
+      return "";
+    });
+    if (cleaned === line) return line;
+    return /^[\s•·\-*👉👇⬇️:.,;()\[\]]*$/u.test(cleaned) ? null : cleaned.replace(/[ \t]+$/g, "");
+  });
+  const out = lines
+    .filter((l): l is string => l !== null)
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return { text: out, removed };
+}
+
+/**
+ * Archivo que ya se adjuntó a este cliente: se elige OTRO de la misma carpeta que aún no
+ * se le haya mandado (mismo artista o género). null = no hay otro.
+ */
+export function pickSiblingVideo<T extends { id: string; name: string }>(siblings: T[], currentId: string, alreadySent: string[], isCandidate: (e: T) => boolean): T | null {
+  const sent = new Set(alreadySent);
+  const options = siblings.filter((e) => e.id !== currentId && !sent.has(e.id) && isCandidate(e));
+  if (!options.length) return null;
+  // El siguiente en el orden de la carpeta, para no mandar siempre el primero.
+  const at = siblings.findIndex((e) => e.id === currentId);
+  return options.find((e) => siblings.indexOf(e) > at) ?? options[0];
+}
+
+// Palabras que el cliente usa para pedir, no para nombrar lo que busca. Se quitan de la
+// búsqueda para que cuenten el artista y el título. Las palabras de contenido (mix, remix,
+// video...) se conservan: forman parte de nombres de archivos y carpetas.
+const FILLER = new Set(
+  (
+    "a ver al algo algun alguna amigo aqui busca buscame busco con cual dame de del el en ensename enseñame envia enviame " +
+    "es esa ese esta este favor hay hola la las lo los mandame manda me mi mostrame muestrame mira necesito o para pasa pasame " +
+    "podrias por porfa porfavor puedes que quiero quisiera si su te tendras tiene tienen tienes tu un una unas unos y ya"
+  ).split(" "),
+);
+
+/** Consulta sin palabras de relleno. Si todo era relleno, devuelve la consulta normalizada. */
+export function cleanDriveQuery(query: string | null | undefined): string {
+  const tokens = normalizeText(query ?? "").split(" ").filter(Boolean);
+  const kept = tokens.filter((t) => !FILLER.has(t));
+  return (kept.length ? kept : tokens).join(" ");
+}
+
+// «no hay problema», «no hay apuro»… son frases hechas, no una negativa sobre el contenido.
+const DENIAL_RE =
+  /\bno\s+(?:(?:lo|la|los|las|te|me|le)\s+)*(?:tengo|tenemos|encontr[eé]|encuentro|encontramos|hay|contamos\s+con|aparece|veo|viene|vienen|trae|figura)(?![a-záéíóúñ])(?!\s+(?:problemas?|apuro|drama|l[ií]o|forma|manera|necesidad|de\s+qu[eé]|l[ií]mites?|mensualidad(?:es)?|costos?|pagos?|fecha|vencimiento|nada\s+que))/i;
+
+/** ¿El texto le dice al cliente que algo no está o no se encontró? */
+export function deniesHavingIt(text: string | null | undefined): boolean {
+  return !!text && DENIAL_RE.test(text);
+}
+
+export const DRIVE_SEARCH_TOOLS = ["buscar_en_drive", "obtener_muestra", "enviar_archivo_drive"];
+
+/** Nota para el reintento: el modelo negó tener algo y la búsqueda del sistema sí trajo resultados. */
+export function driveDenialRetryNote(query: string, toolResult: string, searchedBySystem: boolean): string {
+  return (
+    `[SISTEMA · no visible para el cliente] Tu respuesta anterior NO se envió: le decías al cliente que no lo tienes` +
+    (searchedBySystem ? ` sin haber buscado en este turno. El sistema buscó «${query}» en la entrega y esto devolvió:` : ` aunque la búsqueda de este turno devolvió resultados:`) +
+    `\n${toolResult.slice(0, 3500)}\n` +
+    `Responde de nuevo mirando esos resultados. Si lo que pidió está ahí (aunque el nombre no sea idéntico), envíaselo con enviar_archivo_drive. ` +
+    `Solo si de verdad no aparece, dilo con naturalidad y ofrece lo más cercano. No pegues links de videos en el texto.`
+  );
+}

@@ -63,10 +63,13 @@ import {
   getCustomerFlowVars,
   type FlowTurnResult,
 } from "../flows/flow-engine";
-import { createReviewReceipt, paymentPickFor, parseAmountNumber, tryApprovePayment, approveExternalPayment, muteCustomerToHuman, autoSaleNotice, shouldDropFinalTextAfterPayment, shouldDropFinalTextAfterVoice, shippingOf, creditOrderPayment, voiceToolAvailable, type TurnContext } from "./agent-tools";
+import { createReviewReceipt, paymentPickFor, parseAmountNumber, tryApprovePayment, approveExternalPayment, muteCustomerToHuman, driveVideoInstead, autoSaleNotice, shouldDropFinalTextAfterPayment, shouldDropFinalTextAfterVoice, shippingOf, creditOrderPayment, voiceToolAvailable, type TurnContext } from "./agent-tools";
 import { orderDueFor } from "../orders/order-money";
 import { recordSaleForMeta } from "../meta-capi/meta-sales.service";
-import { blockedFolderIdsFor, stripBlockedFolderLinks } from "../drive/drive-guard";
+import { blockedFolderIdsFor, stripBlockedFolderLinks, drivePurchased } from "../drive/drive-guard";
+import { driveFileIdsIn, stripDriveFileLinks, pickSiblingVideo } from "../drive/drive-link-guard";
+import { getIndex } from "../drive/drive-index.service";
+import { isHeavyDriveVideo } from "../drive/drive-video";
 import { summarizeCart } from "./cart.service";
 import { reopenSaleForNewReceipt } from "./repurchase";
 import { cancelWebCartReminders, syncWebOrderContext, webCartOf } from "../storefront/store-recovery.service";
@@ -1138,6 +1141,9 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
 
   // Guarda de sistema: links de CARPETAS de la entrega de Drive no salen a un cliente
   // que no compró (aunque el modelo los escriba). Los archivos sueltos no se tocan.
+  // Guarda de sistema: link de un video pesado de Drive pegado en el texto, en un producto
+  // con el envío como video encendido: sale el video preparado y el link se quita.
+  finalText = await applyDriveVideoLinkGuard(ctx, finalText);
   finalText = await applyDriveFolderGuard(ctx, finalText);
 
   // Turno silencioso (sin nada que enviar): cortar el "escribiendo…" a mano
@@ -2382,6 +2388,66 @@ async function handleOwnerCommand(
 
   // No es un comando: el dueño puede usar el bot como cliente.
   return false;
+}
+
+/** Videos que la guardia prepara como máximo en un turno (cada uno descarga y comprime). */
+const DRIVE_LINK_GUARD_MAX = 2;
+
+/**
+ * El agente pegó el link de un video pesado de la entrega en vez de adjuntarlo. Si el
+ * producto tiene «Enviar los videos pesados como video» y el cliente aún no compró, el
+ * sistema manda el video preparado (mismo camino que enviar_archivo_drive) y quita el
+ * link. Si ese video ya se le adjuntó, manda otro de la misma carpeta. Si no se pudo
+ * preparar, el link se queda como estaba. Nunca lanza.
+ */
+async function applyDriveVideoLinkGuard(ctx: TurnContext, finalText: string): Promise<string> {
+  try {
+    const texts = [finalText, ...ctx.outbox.map((m) => m.text ?? m.caption ?? ""), ...(ctx.outboxAfter ?? []).map((m) => m.text ?? m.caption ?? "")];
+    const ids = [...new Set(texts.flatMap((t) => driveFileIdsIn(t)))];
+    if (!ids.length) return finalText;
+    const products = (ctx.config.products ?? []).filter((p) => {
+      const dd = p.digitalDelivery as { driveVideoAttach?: boolean } | null | undefined;
+      return dd?.driveVideoAttach === true && !drivePurchased(ctx.state, p);
+    });
+    if (!products.length) return finalText;
+    const replaced = new Set<string>();
+    let prepared = 0;
+    for (const id of ids) {
+      if (prepared >= DRIVE_LINK_GUARD_MAX) break;
+      for (const product of products) {
+        const idx = getIndex(product.id);
+        const entry = idx?.byId.get(id);
+        if (!idx || !entry || !isHeavyDriveVideo(entry)) continue;
+        const sent = Array.isArray(ctx.state.driveAttachedIds) ? ctx.state.driveAttachedIds : [];
+        // Ya se le adjuntó: va otro video de la misma carpeta, no el mismo.
+        const target = sent.includes(id)
+          ? pickSiblingVideo(entry.parentId ? (idx.children.get(entry.parentId) ?? []) : [], id, sent, (e) => isHeavyDriveVideo(e))
+          : entry;
+        if (!target) break;
+        const r = await driveVideoInstead(ctx, product, target, undefined);
+        if (r) {
+          replaced.add(id);
+          prepared++;
+        }
+        break;
+      }
+    }
+    if (!replaced.size) return finalText;
+    const clean = (t: string | undefined) => (t ? stripDriveFileLinks(t, replaced).text : t);
+    for (const list of [ctx.outbox, ctx.outboxAfter ?? []]) {
+      for (const m of list) {
+        if (m.kind === "text") m.text = clean(m.text);
+        else if (m.caption) m.caption = clean(m.caption);
+      }
+      for (let i = list.length - 1; i >= 0; i--) if (list[i].kind === "text" && !list[i].text) list.splice(i, 1);
+    }
+    (ctx.guardEvents ??= []).push(`link de video de Drive en el texto: el sistema lo quitó y mandó ${replaced.size === 1 ? "el video" : `${replaced.size} videos`} como adjunto`);
+    console.warn(`[drive-guard] ${replaced.size} link(s) de video retirado(s) y enviado(s) como video convo=${ctx.conversationId}`);
+    return clean(finalText) ?? "";
+  } catch (err) {
+    console.warn("[drive-guard] guardia de link de video falló (el texto sale como estaba):", err instanceof Error ? err.message : err);
+    return finalText;
+  }
 }
 
 /**

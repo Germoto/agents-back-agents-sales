@@ -19,6 +19,7 @@ import { errorMessageOf, matchErrorRule, selectResponse, textAt, varsToSave, typ
 import { flattenJson, renderSingleBrace, type FlatVars } from "../../lib/http-template";
 import { extOf, isDocumentExt } from "../../lib/document-types";
 import { Prisma, ScheduledMessageType } from "@prisma/client";
+import { cleanDriveQuery } from "../drive/drive-link-guard";
 import { prisma } from "../../lib/prisma";
 import type { ToolDefinition } from "../../lib/openai";
 import { AGREED_PRICE_TOOL, agreedPriceFromReceipt, priceDealOf, runAgreedPriceTool } from "./agreed-price";
@@ -4062,7 +4063,8 @@ export async function executeTool(
       const product = findProductById(ctx, String(args.productId ?? ""));
       if (!product) return JSON.stringify({ ok: false, error: "producto no encontrado" });
       if (!deliveryDriveRefs(product.digitalDelivery).length) return JSON.stringify({ ok: false, error: "la entrega de este producto no tiene links de Google Drive; responde con la ficha/FAQ" });
-      const query = String(args.busqueda ?? "").trim().slice(0, 120);
+      // Sin palabras de relleno («a ver enséñame… de la…»): cuentan el artista y el título.
+      const query = cleanDriveQuery(String(args.busqueda ?? "").trim().slice(0, 120));
       const folderId = String(args.carpetaId ?? "").trim();
       const offset = Math.max(0, Number(args.offset) || 0);
       if (!query && !folderId) return JSON.stringify({ ok: false, error: "indica busqueda (qué busca el cliente) o carpetaId (carpeta a explorar)" });
@@ -4097,7 +4099,7 @@ export async function executeTool(
           ...(r.inaccessible.length ? { sinAcceso: r.inaccessible.slice(0, 5) } : {}),
           resultados: r.entries.map(view),
           nota: r.entries.length
-            ? `${r.total} coincidencia(s)${r.nextOffset != null ? `; más con offset=${r.nextOffset}` : ""}${indiceNota}. Links exactos: cópialos tal cual.${purchased ? "" : " Las carpetas sin link son de la entrega: disponibles tras la compra (lo decide el sistema)."}`
+            ? `${r.total} coincidencia(s)${r.nextOffset != null ? `; más con offset=${r.nextOffset}. Solo ves las primeras: si el cliente pidió un tema puntual y no está en esta página, busca de nuevo con artista + título antes de decir que no existe` : ""}${indiceNota}. Los videos se mandan con enviar_archivo_drive, no pegando su link; los demás links cópialos tal cual.${purchased ? "" : " Las carpetas sin link son de la entrega: disponibles tras la compra (lo decide el sistema)."}`
             : `Sin coincidencias${indiceNota}. Prueba otra palabra (sinónimo, en inglés, nombre del artista o del género) o explora una carpeta con carpetaId; si no está, dilo con naturalidad. No inventes links ni nombres.`,
         });
       } catch (error) {
@@ -4111,7 +4113,7 @@ export async function executeTool(
       const product = findProductById(ctx, String(args.productId ?? ""));
       if (!product) return JSON.stringify({ ok: false, error: "producto no encontrado" });
       if (!deliveryDriveRefs(product.digitalDelivery).length) return JSON.stringify({ ok: false, error: "la entrega de este producto no tiene links de Google Drive" });
-      const tema = String(args.tema ?? "").trim().slice(0, 120);
+      const tema = cleanDriveQuery(String(args.tema ?? "").trim().slice(0, 120));
       if (!tema) return JSON.stringify({ ok: false, error: "indica el tema" });
       try {
         const minCoincidencia = matchLevelArg(args.minCoincidencia);
@@ -4179,7 +4181,7 @@ export async function executeTool(
               ? DRIVE_REPEAT_NOTE
               : motivoNoAdjunto
               ? "No se adjuntó (ver motivoNoAdjunto): comparte el link del archivo tal cual."
-              : "Comparte el link del archivo tal cual si corresponde (o adjúntalo con enviar_archivo_drive / adjuntar=true).",
+              : "Para que el cliente lo vea, adjúntalo con enviar_archivo_drive (o llama de nuevo con adjuntar=true). Un video no se manda pegando su link: no abre bien en el celular.",
         });
       } catch (error) {
         const msg = error instanceof Error ? error.message : "error";

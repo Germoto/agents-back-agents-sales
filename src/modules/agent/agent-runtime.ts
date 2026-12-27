@@ -26,6 +26,8 @@ import { extractEmail } from "../../lib/email";
 import { prisma } from "../../lib/prisma";
 import { voiceRuleApplies, VOICE_DUE_NOTE, voiceRetryNote } from "./voice-guard";
 import { voiceToolAvailable } from "./agent-tools";
+import { deniesHavingIt, cleanDriveQuery, driveDenialRetryNote, DRIVE_SEARCH_TOOLS } from "../drive/drive-link-guard";
+import { deliveryDriveRefs } from "../../lib/google-drive";
 
 const MAX_ITERATIONS = 6;
 /** Frases típicas de "no me escribas más" (sin acentos obligatorios). */
@@ -38,6 +40,23 @@ const TURN_LOG_MAX_TURNS = 10;
 const TURN_LOG_MAX_TOOLS = 12;
 
 /** Anota en el registro del turno una herramienta ejecutada y si devolvió error. */
+/** Producto cuya entrega de Drive se consulta: el que está en foco o el único que tiene Drive. */
+function driveProductInFocus(ctx: TurnContext): { id: string } | null {
+  const withDrive = (ctx.config.products ?? []).filter((p) => deliveryDriveRefs(p.digitalDelivery as Parameters<typeof deliveryDriveRefs>[0]).length > 0);
+  const focus = withDrive.find((p) => p.id === ctx.state.selectedProductId);
+  return focus ?? (withDrive.length === 1 ? withDrive[0] : null);
+}
+
+/** Total de coincidencias que devolvió buscar_en_drive (0 si falló o no trajo nada). */
+function driveTotalOf(result: string): number {
+  try {
+    const r = JSON.parse(result) as { ok?: boolean; total?: number; totalEnCarpeta?: number };
+    return r.ok === false ? 0 : Number(r.total ?? r.totalEnCarpeta ?? 0) || 0;
+  } catch {
+    return 0;
+  }
+}
+
 function logTool(ctx: TurnContext, name: string, result: string, sistema = false): void {
   let ok = true;
   let error: string | undefined;
@@ -1147,6 +1166,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
   }
   let voiceRetried = false;
   let forceVoiceNext = false;
+  let driveDenialRetried = false;
 
   // El historial debe terminar en el cliente (ver TRAILING_ASSISTANT_NOTE). Va al final,
   // después de las notas de sistema, para que sea el último mensaje de la petición.
@@ -1287,6 +1307,32 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
       (ctx.guardEvents ??= []).push(REPEATED_CLOSING_EVENT);
       console.warn(`[agent] cierre repetido descartado (cliente escribió durante la respuesta) convo=${ctx.conversationId}: ${final.slice(0, 160)}`);
       return "";
+    }
+    // Guardia de Drive: el modelo le dice al cliente que no lo tiene. Si no buscó en este
+    // turno, busca el sistema; si hubo resultados (suyos o del sistema), ese texto no sale
+    // y responde de nuevo con los resultados a la vista. Un intento por turno.
+    if (final && !driveDenialRetried && toolNames.has("buscar_en_drive") && deniesHavingIt(final)) {
+      driveDenialRetried = true;
+      const searched = (ctx.turnLog ?? []).some((t) => DRIVE_SEARCH_TOOLS.includes(t.tool));
+      const query = cleanDriveQuery(trailingUserText(history)).slice(0, 120);
+      const product = driveProductInFocus(ctx);
+      let result: string | null = null;
+      if (!searched && product && query) {
+        result = await executeTool("buscar_en_drive", { productId: product.id, busqueda: query }, ctx).catch(() => null);
+        if (result) logTool(ctx, "buscar_en_drive", result, true);
+      }
+      const systemHits = result ? driveTotalOf(result) : 0;
+      if (systemHits > 0 || (searched && (ctx.driveHitsThisTurn ?? 0) > 0)) {
+        (ctx.guardEvents ??= []).push(
+          systemHits > 0
+            ? `«no lo tengo» sin buscar: el sistema buscó «${query}» (${systemHits} resultado(s)) y pidió responder de nuevo`
+            : "«no lo tengo» con resultados en la búsqueda: el sistema pidió revisar y responder de nuevo",
+        );
+        console.warn(`[agent] negó tener algo con resultados en Drive (reintento) convo=${ctx.conversationId}: ${final.slice(0, 160)}`);
+        messages.push({ role: "assistant", content: final });
+        messages.push({ role: "user", content: driveDenialRetryNote(query, result ?? "(revisa los resultados de tu búsqueda de este turno)", systemHits > 0) });
+        continue;
+      }
     }
     // Guardia de la nota de voz: la regla del dueño se cumplía y el modelo contestó por
     // texto. Ese texto no sale: se le obliga a decirlo en una nota de voz (un intento).
