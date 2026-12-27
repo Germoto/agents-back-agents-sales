@@ -45,6 +45,7 @@ import { readReceiptImage } from "./receipt-vision";
 import { describeSticker } from "./sticker-vision";
 import { fulfillPendingDeliveryEmail } from "./email-delivery";
 import { NO_RETRY_SOURCES } from "./delivery-policy";
+import { sendOwnerNotice } from "../whatsapp-lines/owner-notice";
 import { companyHasLines, findLineForInbound, lineInfoOfChannel, listLines, matchLine, samePhone, type LineRow } from "../whatsapp-lines/lines.core";
 import { runAgentTurn, isInternalNote, stripAnswerLabel, looksLikeQuestion, disownsPreviousMessage, stripDisownSentences, recordTurnLog } from "./agent-runtime";
 import { deliver, flushOutbox, gapMsFor, sleep } from "./delivery";
@@ -608,9 +609,11 @@ export async function handleInbound(inbound: InboundMessage): Promise<void> {
 
   // Comandos del dueño (canal de control = número de notificación de pago). Si el
   // mensaje viene de ese número y es un comando, se procesa y NO se corre el agente.
+  // Con varias líneas también vale el número propio de avisos de la línea a la que escribió.
   const ownerPhone = (config as any).payment?.notification?.whatsappPhone as string | null | undefined;
-  if (ownerPhone && isPhoneAllowed(inbound.fromPhone, [ownerPhone])) {
-    const handled = await handleOwnerCommand(companyId, config, inbound);
+  const ownerPhones = [ownerPhone, line?.notifyPhone].filter((p): p is string => !!p);
+  if (ownerPhones.length && isPhoneAllowed(inbound.fromPhone, ownerPhones)) {
+    const handled = await handleOwnerCommand(companyId, config, inbound, line?.id ?? null);
     if (handled) return;
     // Si no era comando, el dueño puede probar el bot como un cliente más (sigue el flujo).
   }
@@ -1281,18 +1284,11 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
   await scheduleAutoReminders(companyId, customerId, conversationId, ctx.state, config);
 
   // Avisos al admin (pedidos registrados, etc.) — siempre por WhatsApp.
-  if (ctx.adminNotices.length && waSender) {
-    const adminPhone = (config.payment.notification?.whatsappPhone || config.business.adminPhone || "").replace(/\D/g, "");
-    if (adminPhone) {
-      // Con varias líneas, el aviso dice por qué número habló el cliente.
-      const lineNote = await ownerLineNote(companyId, conversationId);
-      for (const notice of Array.from(new Set(ctx.adminNotices))) {
-        try {
-          await sendText(waSender, adminPhone, notice + lineNote);
-        } catch {
-          /* best-effort */
-        }
-      }
+  if (ctx.adminNotices.length) {
+    // Con varias líneas, el aviso sale por la línea del chat y dice por qué número habló el cliente.
+    const lineNote = await ownerLineNote(companyId, conversationId);
+    for (const notice of Array.from(new Set(ctx.adminNotices))) {
+      await sendOwnerNotice(companyId, notice + lineNote, { conversationId, adminPhone: config.business.adminPhone });
     }
   }
 
@@ -1335,7 +1331,7 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
     await setBotPaused(companyId, conversationId, true, {
       reason: humanReasonOf(ctx.state, true),
     });
-    if (waSender) await notifyAdmin(waSender, config, customerPhone, ctx.state.pendingAction, { optOut, cancelled, conversationId });
+    await notifyAdmin(companyId, config, customerPhone, ctx.state.pendingAction, { optOut, cancelled, conversationId });
   }
 }
 
@@ -1951,8 +1947,7 @@ async function handleInboundImage(
   );
 
   // Reenviar el comprobante al admin (solo aviso; NO pausa el bot, NO responde al cliente).
-  const sender = await loadWhatsappSender(companyId);
-  if (sender) {
+  {
     const adminPhone = (config.payment.notification?.whatsappPhone || config.business.adminPhone || "").replace(/\D/g, "");
     if (adminPhone) {
       const name = await getCustomerName(convo.customerId);
@@ -1962,11 +1957,12 @@ async function handleInboundImage(
           (receipt!.operationNumber ? ` · op: ${receipt!.operationNumber}` : "")
         : "No se pudo leer automáticamente; revísalo.";
       const caption = `🧾 Comprobante recibido${name ? ` de ${name}` : ""} (${fromPhone}).\n${datos}`;
-      try {
-        await sendMedia(sender, adminPhone, "image", imageUrl, caption);
-      } catch {
-        /* best-effort */
-      }
+      // Sale por la línea del chat donde llegó el comprobante.
+      await sendOwnerNotice(companyId, "", {
+        conversationId: convo.conversationId,
+        adminPhone: config.business.adminPhone,
+        media: { kind: "image", url: imageUrl, caption },
+      });
     }
   }
 
@@ -2282,15 +2278,14 @@ async function fulfillPendingEmailAndNotify(
 }
 
 export async function notifyAdmin(
-  sender: WhatsappSender,
+  companyId: string,
   config: Awaited<ReturnType<typeof buildBotConfig>>,
   customerPhone: string,
   reason: unknown,
   opts: { optOut?: boolean; cancelled?: number; conversationId?: string | null } = {},
 ): Promise<void> {
-  const adminPhone = config.payment.notification?.whatsappPhone || config.business.adminPhone;
-  if (!adminPhone) return;
-  const to = adminPhone.replace(/\D/g, "");
+  // Sale por la línea del chat (o por otra conectada si esa no puede enviar).
+  const send = (text: string) => sendOwnerNotice(companyId, text, { conversationId: opts.conversationId, adminPhone: config.business.adminPhone });
   const num = customerPhone.replace(/\D/g, "");
   const reasonText = String(reason ?? "—");
   // Con varias líneas, el aviso dice por qué número habló el cliente (antes del enlace).
@@ -2299,9 +2294,7 @@ export async function notifyAdmin(
   if (opts.optOut) {
     const n = opts.cancelled ?? 0;
     try {
-      await sendText(
-        sender,
-        to,
+      await send(
         `🚫 El cliente (${customerPhone}) pidió que NO le escriban más.\n` +
           `Motivo: ${reasonText.replace(/^HUMAN(\[[A-Z_]+\])?:\s*/, "") || "—"}\n\n` +
           `Se pausó el bot, se cancelaron ${n} recordatorio${n === 1 ? "" : "s"} pendiente${n === 1 ? "" : "s"} y queda EXCLUIDO de campañas y seguimientos automáticos (aunque reactives el bot).\n` +
@@ -2331,9 +2324,7 @@ export async function notifyAdmin(
               ? `💳 Problema de pago del cliente (${customerPhone}).`
             : `🔔 Un cliente (${customerPhone}) necesita atención humana.`;
   try {
-    await sendText(
-      sender,
-      to,
+    await send(
       `${header}\n` +
         `${motivo === "PAGO_POR_CONFIRMAR" || motivo === "PEDIDO" ? "Detalle" : "Motivo"}: ${reasonText.replace(/^HUMAN(\[[A-Z_]+\])?:\s*/, "")}\n\n` +
         (motivo === "PAGO_POR_CONFIRMAR"
@@ -2359,20 +2350,18 @@ async function handleOwnerCommand(
   companyId: string,
   config: Awaited<ReturnType<typeof buildBotConfig>>,
   inbound: InboundMessage,
+  /** Línea a la que escribió el dueño (null = la principal): por ahí se le contesta. */
+  lineId: string | null = null,
 ): Promise<boolean> {
   const text = (inbound.text ?? "").trim();
   if (!text) return false;
 
-  const sender = await loadWhatsappSender(companyId);
-  if (!sender) return false;
-  const ownerTo = (config.payment.notification?.whatsappPhone ?? "").replace(/\D/g, "");
+  // Se le contesta al número desde el que escribió y por la misma línea.
   const reply = async (msg: string) => {
-    try {
-      await sendText(sender, ownerTo, msg);
-    } catch {
-      /* best-effort */
-    }
+    await sendOwnerNotice(companyId, msg, { lineId, to: inbound.fromPhone, adminPhone: config.business.adminPhone });
   };
+  // Con varias líneas, el comando actúa sobre el chat del cliente en esa línea.
+  const prefer = (await companyHasLines(companyId)) ? { lineId } : undefined;
 
   const m = text.match(/^(HUMANO|PAUSAR|ASESOR|BOT|REANUDAR|ACTIVAR|ESTADO)\s*\+?(\d{8,15})?\s*([\s\S]*)$/i);
   if (m) {
@@ -2383,7 +2372,7 @@ async function handleOwnerCommand(
       await reply(`Indica el número del cliente. Ej: *${cmd} 51999888777*`);
       return true;
     }
-    const convo = await findConversationByCustomerPhone(companyId, num);
+    const convo = await findConversationByCustomerPhone(companyId, num, prefer);
     if (!convo) {
       await reply(`No encontré una conversación con ${num}.`);
       return true;
@@ -2416,7 +2405,7 @@ async function handleOwnerCommand(
   if (r) {
     const num = r[1];
     const msg = r[2].trim();
-    const convo = await findConversationByCustomerPhone(companyId, num);
+    const convo = await findConversationByCustomerPhone(companyId, num, prefer);
     if (!convo) {
       await reply(`No encontré una conversación con ${num}.`);
       return true;

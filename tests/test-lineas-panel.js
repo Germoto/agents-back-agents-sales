@@ -46,7 +46,7 @@ const fails = async (fn) => { try { await fn(); return null; } catch (e) { retur
   def("company", { findUnique: async () => ({ extraWhatsappLines: 0, timezone: "America/Lima" }) });
   def("whatsappConfig", { findUnique: async () => ({ provider: "SMSTOOLS", apiUrl: "u", secret: "s", account: "acc-main", rejectCalls: true, provisionPending: false }) });
   def("whatsappLine", { findMany: async () => { lineQueries++; return []; }, count: async () => { lineQueries++; return 0; }, create: async () => { lineQueries++; return { id: "x", label: "x" }; } });
-  t("cupo 0: lista vacía", await S.listLinesForPanel("c1"), { quota: 0, used: 0, lines: [], sharePurchases: false });
+  t("cupo 0: lista vacía", await S.listLinesForPanel("c1"), { quota: 0, used: 0, lines: [], sharePurchases: false, ownerNotifyPhone: null });
   t("cupo 0: no se consulta la tabla", lineQueries, 0);
   t("cupo 0: no puede crear (403)", await fails(() => S.createLine("c1", "Línea 2")), 403);
 

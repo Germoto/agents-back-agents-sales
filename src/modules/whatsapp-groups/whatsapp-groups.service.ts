@@ -196,6 +196,7 @@ async function pauseAccount(companyId: string, kind: GroupPauseKind, reason: str
     kind === "desconectado"
       ? `⚠️ *Altas a grupos en espera${where}*\n${lineLabel ? "Esa línea de WhatsApp está desconectada" : "Tu WhatsApp está desconectado"}. Vuelve a conectarlo en Canales → WhatsApp: las altas pendientes se retoman solas, espaciadas.`
       : `⚠️ *Altas a grupos en pausa por 24 horas${where}*\nWhatsApp rechazó un alta. ${reason}\nPara cuidar ${lineLabel ? "ese" : "tu"} número no se agrega a nadie hasta mañana. Los pedidos nuevos quedan en cola y saldrán espaciados.`,
+    { lineId },
   ).catch(() => undefined);
 }
 

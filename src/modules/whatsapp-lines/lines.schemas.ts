@@ -24,5 +24,13 @@ export const updateLineSchema = z
     /** Tope de mensajes automáticos por hora. null = el del negocio. */
     maxPerHour: z.number().int().min(1).max(600).nullable().optional(),
     isActive: z.boolean().optional(),
+    /** Número al que esta línea avisa al dueño. null o vacío = el del negocio. */
+    notifyPhone: z
+      .string()
+      .trim()
+      .refine((v) => v === "" || /^\+?[\d\s-]{6,20}$/.test(v), "Número no válido")
+      .refine((v) => v === "" || (v.replace(/\D/g, "").length >= 6 && v.replace(/\D/g, "").length <= 15), "Número no válido")
+      .nullable()
+      .optional(),
   })
   .refine((v) => Object.keys(v).length > 0, "No hay nada que cambiar");

@@ -79,6 +79,7 @@ export const pauseConversationController = asyncHandler(async (req: Request, res
         ? `🟡 Tomaste el control de ${num} desde la web. El bot está pausado.\n` +
             `Responde desde tu WhatsApp con: *${num} tu mensaje*\nReactivar el bot: *BOT ${num}*`
         : `🟢 Bot reactivado para ${num}. El agente vuelve a responder.`,
+      { conversationId },
     );
   }
 

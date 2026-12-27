@@ -37,6 +37,7 @@ import { consumeStoreLink, isMaskedEmail, linkPrice, linkState, maskEmail, realP
 import { handleExternalPaymentApproved } from "../agent/agent.service";
 import { loadWhatsappSender, sendMedia } from "../agent/outbound";
 import { companyHasLines, getLine, lineCanSend, listLines } from "../whatsapp-lines/lines.core";
+import { sendOwnerNotice } from "../whatsapp-lines/owner-notice";
 import { buildBotConfig } from "../bot/bot.service";
 import { readReceiptImage } from "../agent/receipt-vision";
 import { claimPayment, matchPayments, updatePaymentStatus } from "../public-payments/public-payments.service";
@@ -2127,6 +2128,7 @@ export async function fulfillStoreOrder(
       delivered
         ? `🛒 Venta en tu tienda web (${opts.providerLabel}): *${order.productName}* · ${amountText} · ${order.email}. Acceso enviado por correo ✅`
         : `⚠️ Venta en tu tienda web (${order.productName} · ${amountText} · ${order.email}) PAGADA pero no se pudo entregar: ${failure}. Reenvía el acceso desde la ficha del cliente.`,
+      { lineId: await storeLineId(companyId) },
     ).catch(() => undefined);
   }
   console.log(`[storefront] pedido ${order.id} ${delivered ? "ENTREGADO" : "FALLIDO"} email=${emailOk} wa=${waDelivered}`);
@@ -2246,6 +2248,7 @@ export async function settlePhysicalOrder(storeOrderId: string): Promise<boolean
         so.companyId,
         `⚠️ Pago recibido en tu tienda web (${amountText} · ${so.name} · ${buyerContact(so)}), pero el pedido no se pudo registrar: ${reason}. ` +
           `Lo reintento solo unos minutos; si no aparece en Pedidos, regístralo a mano. Productos: ${so.productName}.`,
+        { lineId: await storeLineId(so.companyId) },
       ).catch(() => undefined);
     }
     return false;
@@ -2300,7 +2303,7 @@ async function announcePhysicalOrder(storeOrderId: string, opts: { stockWarnings
     ]
       .filter(Boolean)
       .join("\n");
-    void notifyOwner(companyId, ownerText).catch(() => undefined);
+    void notifyOwner(companyId, ownerText, { lineId: await storeLineId(companyId) }).catch(() => undefined);
 
     // 2) Comprador: correo de «pedido recibido» si dejó correo, y confirmación por WhatsApp.
     const trackingUrl = storeOrderUrl(so.company.slug, so.id, so.accessToken);
@@ -2546,6 +2549,7 @@ export async function fulfillStoreOrderFromMp(companyId: string, storeOrderId: s
     void notifyOwner(
       companyId,
       `⚠️ Pago de tu tienda web por un monto menor al pedido (${paid} vs ${expected}) — ${order.productName} · ${buyerContact(order)}. No se entregó.`,
+      { lineId: await storeLineId(companyId) },
     ).catch(() => undefined);
     return { ok: true, ignored: true as const };
   }
@@ -2845,13 +2849,10 @@ async function notifyOwnerOrderInReview(order: StoreOrderRow) {
     `🧾 Pedido de tu tienda web pendiente de revisión: *${order.productName}* · ${amountText} · ${order.name} (${buyerContact(order)})` +
     (order.payerName ? ` · pagó: ${order.payerName}` : "") +
     `. No encontré el pago automáticamente. Revisa el comprobante y apruébalo en el panel: ${panel}`;
-  await notifyOwner(companyId, text);
-  if (order.receiptMediaUrl) {
-    const pay = await prisma.paymentConfig.findUnique({ where: { companyId }, select: { notificationPhone: true } });
-    const to = (pay?.notificationPhone ?? "").replace(/\D/g, "");
-    const sender = to ? await loadWhatsappSender(companyId) : null;
-    if (sender && to) await sendMedia(sender, to, "image", order.receiptMediaUrl, "Comprobante subido por el comprador").catch(() => undefined);
-  }
+  await sendOwnerNotice(companyId, text, {
+    lineId: await storeLineId(companyId),
+    media: order.receiptMediaUrl ? { kind: "image", url: order.receiptMediaUrl, caption: "Comprobante subido por el comprador" } : undefined,
+  });
   await prisma.storeOrder.update({
     where: { id: order.id },
     data: { metadata: { ...((order.metadata as object) ?? {}), ownerNotifiedAt: new Date().toISOString() } },

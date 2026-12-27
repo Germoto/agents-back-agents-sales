@@ -293,6 +293,7 @@ export async function sendDigitalDeliveryEmail(input: SendDigitalDeliveryEmailIn
     void notifyOwner(
       input.companyId,
       `⚠️ No pude enviar el acceso por correo a ${email} (${eligible.map((p) => p.name).join(", ")}). Revisa el chat del cliente: la entrega por WhatsApp sigue disponible.`,
+      { conversationId: input.conversationId ?? null },
     ).catch(() => undefined);
     throw new EmailDeliveryError("SEND_FAILED", "No se pudo enviar el correo en este momento.");
   }

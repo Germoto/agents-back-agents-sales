@@ -593,6 +593,9 @@ model WhatsappLine {
   reconnectedAt    DateTime?
   /// Tope de mensajes automáticos por hora de esta línea. null = el del negocio.
   maxPerHour       Int?
+  /// Número al que esta línea manda sus avisos al dueño (solo dígitos). null = el número
+  /// de avisos del negocio.
+  notifyPhone      String?
   /// Ritmo de altas a grupos propio de la línea (mismo formato que WhatsappConfig).
   groupAddPacing   Json?
   /// Línea quitada por el dueño que ya tenía chats: se conserva para que esos chats sigan

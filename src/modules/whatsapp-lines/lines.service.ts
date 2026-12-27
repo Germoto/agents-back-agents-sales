@@ -29,6 +29,8 @@ export type LineView = {
   isActive: boolean;
   connected: boolean;
   maxPerHour: number | null;
+  /** Número propio de avisos al dueño (solo dígitos). null = el del negocio. */
+  notifyPhone: string | null;
   chatsToday: number;
   sentToday: number;
   /** Anuncios que entraron hoy por esta línea, del que más al que menos. */
@@ -66,10 +68,19 @@ async function requireContext(companyId: string): Promise<{ creds: SmsToolsCrede
 }
 
 /** Cupo, uso y líneas del negocio para el panel. Con cupo 0 devuelve todo vacío sin consultar más. */
-export async function listLinesForPanel(companyId: string): Promise<{ quota: number; used: number; lines: LineView[]; sharePurchases: boolean }> {
+export async function listLinesForPanel(
+  companyId: string,
+): Promise<{ quota: number; used: number; lines: LineView[]; sharePurchases: boolean; ownerNotifyPhone: string | null }> {
   const core = await listLinesCore(companyId);
-  // Sin líneas no hay nada que compartir: no se consulta.
-  return { ...core, sharePurchases: core.lines.length ? await linePurchasesShared(companyId).catch(() => false) : false };
+  // Sin líneas no hay nada que compartir ni número de avisos que mostrar: no se consulta.
+  if (!core.lines.length) return { ...core, sharePurchases: false, ownerNotifyPhone: null };
+  const pay = await prisma.paymentConfig.findUnique({ where: { companyId }, select: { notificationPhone: true } }).catch(() => null);
+  return {
+    ...core,
+    sharePurchases: await linePurchasesShared(companyId).catch(() => false),
+    /** Número de avisos del negocio: a él avisa cada línea que no tenga uno propio. */
+    ownerNotifyPhone: (pay?.notificationPhone ?? "").replace(/\D/g, "") || null,
+  };
 }
 
 /**
@@ -176,6 +187,7 @@ async function listLinesCore(companyId: string): Promise<{ quota: number; used: 
       isActive: r.isActive,
       connected: r.connected,
       maxPerHour: r.maxPerHour,
+      notifyPhone: r.notifyPhone ?? null,
       chatsToday: chatsByLine.get(r.id) ?? 0,
       sentToday: sentByLine.get(r.id) ?? 0,
       adsToday: adsByLine.get(r.id) ?? [],
@@ -271,7 +283,7 @@ export async function linkLine(companyId: string, lineId: string, unique: string
   return { id: lineId, phone };
 }
 
-export async function updateLine(companyId: string, lineId: string, data: { label?: string; maxPerHour?: number | null; isActive?: boolean }): Promise<void> {
+export async function updateLine(companyId: string, lineId: string, data: { label?: string; maxPerHour?: number | null; isActive?: boolean; notifyPhone?: string | null }): Promise<void> {
   const line = await prisma.whatsappLine.findFirst({ where: { id: lineId, companyId, archivedAt: null }, select: { id: true } });
   if (!line) throw new AppError("Línea no encontrada", 404);
   await prisma.whatsappLine.update({
@@ -279,6 +291,8 @@ export async function updateLine(companyId: string, lineId: string, data: { labe
     data: {
       ...(data.label !== undefined ? { label: data.label } : {}),
       ...(data.maxPerHour !== undefined ? { maxPerHour: data.maxPerHour } : {}),
+      // Solo dígitos; vacío = volver al número de avisos del negocio.
+      ...(data.notifyPhone !== undefined ? { notifyPhone: (data.notifyPhone ?? "").replace(/\D/g, "") || null } : {}),
       // Al reactivar, la caída anterior deja de contar: si sigue caída se vuelve a avisar.
       ...(data.isActive !== undefined ? { isActive: data.isActive, ...(data.isActive ? { downSince: null, downNotifiedAt: null } : {}) } : {}),
     },

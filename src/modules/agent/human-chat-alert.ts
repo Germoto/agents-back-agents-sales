@@ -11,7 +11,7 @@
 
 import { prisma } from "../../lib/prisma";
 import { chatLinkLine } from "../../lib/panel-url";
-import { loadWhatsappSender, sendText } from "./outbound";
+import { sendOwnerNotice } from "../whatsapp-lines/owner-notice";
 import type { ConversationState } from "./conversation.service";
 import type { Prisma } from "@prisma/client";
 
@@ -76,9 +76,6 @@ export async function notifyHumanChatMessage(input: HumanChatAlertInput): Promis
     if (customer?.optOutAt) return false;
     if (lastAdmin && now - lastAdmin.createdAt.getTime() < ADMIN_ACTIVE_WINDOW_MS) return false;
 
-    const sender = await loadWhatsappSender(input.companyId);
-    if (!sender) return false;
-
     const num = input.customerPhone.replace(/\D/g, "");
     const who = customer?.name?.trim() ? `${customer.name.trim()} (${input.customerPhone})` : input.customerPhone;
     const text = (input.text ?? "").trim();
@@ -93,7 +90,9 @@ export async function notifyHumanChatMessage(input: HumanChatAlertInput): Promis
       `• Reactivar el bot: *BOT ${num}*` +
       chatLinkLine(input.conversationId);
 
-    await sendText(sender, ownerPhone, message);
+    // Sale por la línea del chat (o por otra conectada si esa no puede enviar).
+    const sent = await sendOwnerNotice(input.companyId, message, { conversationId: input.conversationId, adminPhone: config.business?.adminPhone });
+    if (!sent) return false;
 
     const nextState: ConversationState = { ...(input.state ?? {}), humanAlertAt: new Date(now).toISOString() };
     await prisma.conversation.update({

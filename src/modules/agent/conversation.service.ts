@@ -27,6 +27,7 @@ import { transcribeAudio } from "./audio-transcribe";
 import { onMessageDeliveryFailed } from "./invite-delivery";
 import type { ChatMessage } from "../../lib/openai";
 import { chatChannelsOf } from "../whatsapp-lines/lines.core";
+import { sendOwnerNotice } from "../whatsapp-lines/owner-notice";
 
 /** Estado conversacional persistido en Conversation.state (equivalente al customer.* de n8n). */
 export interface ConversationState {
@@ -1300,7 +1301,12 @@ export async function resetConversation(
 }
 
 /** Resuelve una conversación (whatsapp) por el teléfono del cliente. */
-export async function findConversationByCustomerPhone(companyId: string, phone: string) {
+export async function findConversationByCustomerPhone(
+  companyId: string,
+  phone: string,
+  /** Con varias líneas: se prefiere el chat del cliente en esta línea (null = la principal). */
+  prefer?: { lineId: string | null },
+) {
   const digits = phone.replace(/\D/g, "");
   if (digits.length < 8) return null;
   let cust = await prisma.customer.findFirst({
@@ -1314,10 +1320,16 @@ export async function findConversationByCustomerPhone(companyId: string, phone: 
     });
   }
   if (!cust) return null;
-  const convo = await prisma.conversation.findFirst({
-    where: { companyId, customerId: cust.id, channel: waChannelWhere() },
-    select: { id: true, botPaused: true, status: true },
-  });
+  const select = { id: true, botPaused: true, status: true } as const;
+  const preferred = prefer
+    ? await prisma.conversation.findFirst({ where: { companyId, customerId: cust.id, channel: lineChannel(prefer.lineId) }, select })
+    : null;
+  const convo =
+    preferred ??
+    (await prisma.conversation.findFirst({
+      where: { companyId, customerId: cust.id, channel: waChannelWhere() },
+      select,
+    }));
   return convo
     ? { id: convo.id, botPaused: convo.botPaused, status: convo.status, customerPhone: cust.phone }
     : null;
@@ -1336,20 +1348,13 @@ export async function getConversationCustomerPhone(
 }
 
 /** Envía un aviso al WhatsApp del dueño (número de notificación de pago). */
-export async function notifyOwner(companyId: string, message: string): Promise<void> {
-  const pay = await prisma.paymentConfig.findUnique({
-    where: { companyId },
-    select: { notificationPhone: true },
-  });
-  const ownerPhone = (pay?.notificationPhone ?? "").replace(/\D/g, "");
-  if (!ownerPhone) return;
-  const sender = await loadWhatsappSender(companyId);
-  if (!sender) return;
-  try {
-    await sendText(sender, ownerPhone, message);
-  } catch {
-    /* best-effort */
-  }
+export async function notifyOwner(
+  companyId: string,
+  message: string,
+  /** Chat o línea de la que trata el aviso: con varias líneas, sale por esa línea. */
+  opts?: { conversationId?: string | null; lineId?: string | null },
+): Promise<void> {
+  await sendOwnerNotice(companyId, message, opts ?? {});
 }
 
 const MESSAGES_DEFAULT_LIMIT = 60;

@@ -11,6 +11,7 @@
  * timeouts del worker y la página Pruebas.
  */
 
+import { sendOwnerNotice } from "../whatsapp-lines/owner-notice";
 import { isPlainAmount } from "../products/product-plans";
 import { ScheduledMessageType, type ScheduledMessage, Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
@@ -2075,13 +2076,9 @@ function buildWhatsappFlowIO(opts: WhatsappIOOpts): FlowIO {
         ]);
         owner = pay?.notificationPhone || company?.adminPhone || null;
       }
-      const ownerTo = (owner ?? "").replace(/\D/g, "");
-      if (!ownerTo) return;
-      try {
-        await sendText(opts.sender, ownerTo, text);
-      } catch {
-        /* best-effort */
-      }
+      // Sale por la línea del chat (o por otra conectada si esa no puede enviar). Con un
+      // número fijado en el flujo (`ownerPhone`) llega a ese; si no, al de avisos.
+      await sendOwnerNotice(opts.companyId, text, { conversationId: opts.conversationId, to: opts.ownerPhone ?? null, adminPhone: owner });
     },
     async pauseBot() {
       // Motivo persistente + toast en el panel (igual que derivar_humano del agente).

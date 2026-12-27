@@ -166,6 +166,7 @@ export async function deliver(
       await notifyOwner(
         ids.companyId,
         `⚠️ No se pudo enviar un archivo al cliente por WhatsApp (Meta).\nMotivo: ${reason}`,
+        { conversationId: ids.conversationId },
       ).catch(() => undefined);
     }
     // Nota de voz rechazada en el acto: lo que se iba a decir sale como texto.

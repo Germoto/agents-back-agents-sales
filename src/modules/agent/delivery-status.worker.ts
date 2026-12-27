@@ -159,6 +159,7 @@ export async function reconcile(): Promise<void> {
           await notifyOwner(
             companyId,
             `⚠️ No se pudo entregar un mensaje al cliente ${m.customer.phone.replace(/\D/g, "")} tras ${MAX_RETRIES} reintentos:\n"${preview}"\nRevísalo y contáctalo si es necesario.`,
+            { conversationId: m.conversationId },
           );
         }
         continue;

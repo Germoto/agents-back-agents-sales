@@ -59,6 +59,7 @@ export async function alertPaymentActionFailure(input: { companyId: string; acti
     await notifyOwner(
       input.companyId,
       `⚠️ *Pago recibido, pero tu sistema respondió error*\n${who} pagó${order} y «${actionName}» falló: ${why}.\nEl chat quedó en atención humana para que lo resuelvas.${link ? `\n${link}` : ""}`,
+      { conversationId: convo?.id ?? null },
     );
   } catch (err) {
     console.warn("[webhooks salientes] aviso de fallo tras un pago no enviado:", err instanceof Error ? err.message : err);
