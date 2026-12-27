@@ -214,9 +214,20 @@ export interface PreparedDriveVideo {
 }
 
 /** Prepara el archivo en disco. Lanza si no se puede (Drive niega la descarga, video dañado…). */
-async function buildDriveVideo(entry: DriveEntry, abs: string, clipSeconds: number, clipOnly: boolean = false): Promise<{ mode: "full" | "clip"; seconds?: number }> {
+async function buildDriveVideo(entry: DriveEntry, abs: string, clipSeconds: number, clipOnly: boolean = false): Promise<{ mode: "full" | "clip"; seconds?: number; pasos?: string }> {
   const src = await driveSource(entry.id);
-  const duration = await probeDuration(src);
+  // Cuánto tarda cada paso (leer, medir el audio, codificar): sale en el log para saber dónde se va el tiempo.
+  const took = { leer: 0, audio: 0, codificar: 0 };
+  const timed = async <T>(key: keyof typeof took, fn: () => Promise<T>): Promise<T> => {
+    const t = Date.now();
+    try {
+      return await fn();
+    } finally {
+      took[key] += Date.now() - t;
+    }
+  };
+  const pasos = () => `leer=${Math.round(took.leer / 1000)}s audio=${Math.round(took.audio / 1000)}s codificar=${Math.round(took.codificar / 1000)}s`;
+  const duration = await timed("leer", () => probeDuration(src));
   let plan = planDriveVideo(duration, clipSeconds, clipOnly);
   await fs.mkdir(path.dirname(abs), { recursive: true });
   const tmp = `${abs}.${process.pid}.tmp`;
@@ -224,14 +235,14 @@ async function buildDriveVideo(entry: DriveEntry, abs: string, clipSeconds: numb
     for (let attempt = 0; attempt < 2; attempt++) {
       let start = 0;
       if (plan.mode === "clip" && duration > plan.seconds + 5) {
-        const rms = await audioEnergy(src).catch(() => [] as number[]);
+        const rms = await timed("audio", () => audioEnergy(src).catch(() => [] as number[]));
         start = loudestWindowStart(rms, plan.seconds, duration);
       }
-      await encode(src, tmp, plan, start);
+      await timed("codificar", () => encode(src, tmp, plan, start));
       const size = (await fs.stat(tmp)).size;
       if (size > 0 && size <= DRIVE_VIDEO_MAX_BYTES) {
         await fs.rename(tmp, abs);
-        return plan.mode === "clip" ? { mode: "clip", seconds: plan.seconds } : { mode: "full" };
+        return plan.mode === "clip" ? { mode: "clip", seconds: plan.seconds, pasos: pasos() } : { mode: "full", pasos: pasos() };
       }
       // El completo salió más pesado de lo calculado: un intento más, como recorte.
       if (plan.mode === "clip") throw new Error(`el recorte pesa ${Math.round(size / 1048576)} MB`);
@@ -284,8 +295,10 @@ export function prepareDriveVideo(companyId: string, entry: DriveEntry, clipSeco
       return { url: loc.url, mode: clipOnly ? "clip" : "full", fromCache: true };
     }
     const t0 = Date.now();
-    const built = await withSlot(() => driveVideoDeps.build(entry, loc.abs, clipSeconds, clipOnly));
-    console.log(`[drive-video] preparado company=${companyId} file=${entry.id} modo=${built.mode}${built.seconds ? ` ${built.seconds}s` : ""} en ${Math.round((Date.now() - t0) / 1000)}s`);
+    const { pasos, ...built } = await withSlot(() => driveVideoDeps.build(entry, loc.abs, clipSeconds, clipOnly));
+    console.log(
+      `[drive-video] preparado company=${companyId} file=${entry.id} modo=${built.mode}${built.seconds ? ` ${built.seconds}s` : ""} peso=${Math.round((entry.size ?? 0) / 1048576)}MB en ${Math.round((Date.now() - t0) / 1000)}s${pasos ? ` (${pasos})` : ""}`,
+    );
     return { url: loc.url, ...built, fromCache: false };
   })();
   inFlight.set(loc.rel, job);

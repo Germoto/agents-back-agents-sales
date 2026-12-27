@@ -2872,10 +2872,10 @@ const DRIVE_REPEAT_NOTE =
   "Este archivo YA se le adjuntó antes a este cliente: no se repite el adjunto. El sistema le acaba de mandar el link del archivo en un mensaje aparte: NO lo pegues de nuevo; cierra breve.";
 
 const DRIVE_VIDEO_PENDING_NOTE =
-  "El video pesa mucho y el sistema lo está preparando: saldrá SOLO como video en unos segundos, sin que hagas nada más. Dile al cliente en una línea que espere un momento. NO pegues el link del archivo ni lo vuelvas a pedir.";
+  "El video pesa mucho y el sistema lo está preparando: saldrá SOLO como video en cerca de un minuto (a veces dos), sin que hagas nada más. Dile al cliente en una línea que te dé un minuto que se lo estás preparando; NO digas «unos segundos» ni «ya te llega». NO pegues el link del archivo ni lo vuelvas a pedir.";
 
 const DRIVE_VIDEO_BUSY_NOTE =
-  "Ya hay un video preparándose para este cliente y saldrá SOLO en un momento: no se prepara otro a la vez. Dile en una línea que ya le llega ese. NO pegues links ni lo vuelvas a pedir en este turno.";
+  "Ya hay un video preparándose para este cliente y saldrá SOLO en cerca de un minuto: no se prepara otro a la vez. Dile en una línea que ese ya está en camino y que le dé un minuto. NO pegues links ni lo vuelvas a pedir en este turno.";
 
 /**
  * Video de Drive que hoy saldría como link solo por su peso, en un producto con «Enviar los
