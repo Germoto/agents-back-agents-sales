@@ -3,8 +3,9 @@
  *
  * WhatsApp admite adjuntos de video de hasta 16 MB; los videos de un pack suelen pesar
  * mucho más y hoy salen como link. Con la opción del producto encendida, el servidor
- * prepara una versión que sí cabe: el video completo comprimido si su duración lo
- * permite, o un recorte de su parte con más energía si es demasiado largo. Lo preparado
+ * prepara una versión que sí cabe. A quien aún no compró le va siempre un recorte de la
+ * parte con más energía; a quien ya compró, el video completo comprimido si su duración
+ * lo permite, o el recorte si es demasiado largo. Lo preparado
  * se guarda y lo reutilizan todos los clientes del negocio.
  *
  * Con la opción apagada nada de esto se ejecuta.
@@ -48,11 +49,13 @@ export type DriveVideoPlan = { mode: "full"; videoKbps: number } | { mode: "clip
 
 /**
  * ¿Va el video completo o un recorte? Completo si, repartiendo el peso objetivo en su
- * duración, la imagen a 480p conserva una calidad aceptable. Puro.
+ * duración, la imagen a 480p conserva una calidad aceptable. Con `clipOnly` (cliente que
+ * aún no compró) va siempre el recorte: sale rápido y no se regala el video entero. Puro.
  */
-export function planDriveVideo(durationSec: number, clipSeconds: number): DriveVideoPlan {
+export function planDriveVideo(durationSec: number, clipSeconds: number, clipOnly: boolean = false): DriveVideoPlan {
   const clip = cleanClipSeconds(clipSeconds);
   if (!Number.isFinite(durationSec) || durationSec <= 0) return { mode: "clip", seconds: clip };
+  if (clipOnly) return { mode: "clip", seconds: Math.min(clip, Math.max(1, Math.floor(durationSec))) };
   const kbps = Math.floor((TARGET_BYTES * 8) / 1000 / durationSec) - FULL_AUDIO_KBPS;
   if (kbps >= FULL_MIN_VIDEO_KBPS) return { mode: "full", videoKbps: Math.min(kbps, FULL_MAX_VIDEO_KBPS) };
   // Un video apenas más largo que el recorte se manda entero en la calidad del recorte.
@@ -98,8 +101,9 @@ const safeId = (s: string): string => s.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 
  * Dónde vive el video preparado. La clave lleva el peso del original: si el archivo se
  * reemplaza en Drive, cambia y se prepara de nuevo. El recorte depende además de su duración.
  */
-export function driveVideoLocation(companyId: string, fileId: string, size: number | null, clipSeconds: number): { rel: string; abs: string; url: string } {
-  const name = `${safeId(fileId)}-${size ?? 0}-c${cleanClipSeconds(clipSeconds)}.mp4`;
+export function driveVideoLocation(companyId: string, fileId: string, size: number | null, clipSeconds: number, clipOnly: boolean = false): { rel: string; abs: string; url: string } {
+  // «k» = solo recorte: no comparte archivo con la versión que puede ir completa («c»).
+  const name = `${safeId(fileId)}-${size ?? 0}-${clipOnly ? "k" : "c"}${cleanClipSeconds(clipSeconds)}.mp4`;
   const rel = path.posix.join("drive-video", safeId(companyId), name);
   return {
     rel,
@@ -210,10 +214,10 @@ export interface PreparedDriveVideo {
 }
 
 /** Prepara el archivo en disco. Lanza si no se puede (Drive niega la descarga, video dañado…). */
-async function buildDriveVideo(entry: DriveEntry, abs: string, clipSeconds: number): Promise<{ mode: "full" | "clip"; seconds?: number }> {
+async function buildDriveVideo(entry: DriveEntry, abs: string, clipSeconds: number, clipOnly: boolean = false): Promise<{ mode: "full" | "clip"; seconds?: number }> {
   const src = await driveSource(entry.id);
   const duration = await probeDuration(src);
-  let plan = planDriveVideo(duration, clipSeconds);
+  let plan = planDriveVideo(duration, clipSeconds, clipOnly);
   await fs.mkdir(path.dirname(abs), { recursive: true });
   const tmp = `${abs}.${process.pid}.tmp`;
   try {
@@ -269,18 +273,19 @@ export const driveVideoDeps = {
  * Devuelve el video preparado de un archivo de Drive, tomándolo de lo guardado si ya existe.
  * Lo guardado sirve para cualquier cliente del negocio.
  */
-export function prepareDriveVideo(companyId: string, entry: DriveEntry, clipSeconds: number): Promise<PreparedDriveVideo> {
-  const loc = driveVideoLocation(companyId, entry.id, entry.size, clipSeconds);
+export function prepareDriveVideo(companyId: string, entry: DriveEntry, clipSeconds: number, clipOnly: boolean = false): Promise<PreparedDriveVideo> {
+  const loc = driveVideoLocation(companyId, entry.id, entry.size, clipSeconds, clipOnly);
   const running = inFlight.get(loc.rel);
   if (running) return running;
   const job = (async (): Promise<PreparedDriveVideo> => {
     if (await driveVideoDeps.exists(loc.abs)) {
       // Marca de «alguien lo pidió»: la limpieza borra lo que nadie pide en 90 días.
       await driveVideoDeps.touch(loc.abs);
-      return { url: loc.url, mode: "full", fromCache: true };
+      return { url: loc.url, mode: clipOnly ? "clip" : "full", fromCache: true };
     }
-    const built = await withSlot(() => driveVideoDeps.build(entry, loc.abs, clipSeconds));
-    console.log(`[drive-video] preparado company=${companyId} file=${entry.id} modo=${built.mode}${built.seconds ? ` ${built.seconds}s` : ""}`);
+    const t0 = Date.now();
+    const built = await withSlot(() => driveVideoDeps.build(entry, loc.abs, clipSeconds, clipOnly));
+    console.log(`[drive-video] preparado company=${companyId} file=${entry.id} modo=${built.mode}${built.seconds ? ` ${built.seconds}s` : ""} en ${Math.round((Date.now() - t0) / 1000)}s`);
     return { url: loc.url, ...built, fromCache: false };
   })();
   inFlight.set(loc.rel, job);
@@ -297,17 +302,26 @@ export interface DriveVideoRequest {
   conversationId: string;
   entry: DriveEntry;
   clipSeconds: number;
+  /** true = siempre el recorte (cliente que aún no compró). */
+  clipOnly?: boolean;
   caption?: string;
 }
 
-export type DriveVideoOutcome = { status: "ready"; video: PreparedDriveVideo } | { status: "pending" } | { status: "failed"; error: string };
+/** `busy` = ya había otro video preparándose para ese chat: este pedido no inició nada. */
+export type DriveVideoOutcome = { status: "ready"; video: PreparedDriveVideo } | { status: "pending"; busy?: boolean } | { status: "failed"; error: string };
+
+// Chats con un video preparándose que saldrá solo. Mientras dure, otro pedido del mismo
+// chat no inicia otro (pasó en prod: el cliente insistió y le llegaron dos videos).
+const pendingChats = new Map<string, number>();
 
 /**
  * Pide el video para un chat. Si está listo dentro de la espera, lo devuelve para adjuntarlo
  * en el mismo turno. Si tarda más, queda preparándose y se envía solo al terminar.
  */
 export async function requestDriveVideo(req: DriveVideoRequest, waitMs: number = DRIVE_VIDEO_WAIT_MS): Promise<DriveVideoOutcome> {
-  const job = prepareDriveVideo(req.companyId, req.entry, req.clipSeconds);
+  const busyAt = pendingChats.get(req.conversationId);
+  if (busyAt && Date.now() - busyAt < DRIVE_VIDEO_LATE_MS) return { status: "pending", busy: true };
+  const job = prepareDriveVideo(req.companyId, req.entry, req.clipSeconds, req.clipOnly === true);
   const settled = job.then(
     (video) => ({ status: "ready" as const, video }),
     (err: unknown) => ({ status: "failed" as const, error: err instanceof Error ? err.message : "error" }),
@@ -321,7 +335,13 @@ export async function requestDriveVideo(req: DriveVideoRequest, waitMs: number =
   if (first.status === "failed") console.warn(`[drive-video] no se pudo preparar company=${req.companyId} file=${req.entry.id}: ${redact(first.error)}`);
   if (first.status === "pending") {
     const askedAt = Date.now();
-    void settled.then((done) => sendWhenReady(req, done, askedAt)).catch((err) => console.warn("[drive-video] envío diferido falló:", err instanceof Error ? err.message : err));
+    pendingChats.set(req.conversationId, askedAt);
+    void settled
+      .then((done) => sendWhenReady(req, done, askedAt))
+      .catch((err) => console.warn("[drive-video] envío diferido falló:", err instanceof Error ? err.message : err))
+      .finally(() => {
+        if (pendingChats.get(req.conversationId) === askedAt) pendingChats.delete(req.conversationId);
+      });
   }
   return first;
 }

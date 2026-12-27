@@ -9,7 +9,7 @@
 import cron from "node-cron";
 import { prisma } from "../../lib/prisma";
 import { driveSearchEnabled, deliveryDriveRefs } from "../../lib/google-drive";
-import { ensureIndex, getIndex, isBuilding, type DriveProductLike } from "./drive-index.service";
+import { ensureIndex, getIndex, isBuilding, setDriveIndexDiskDir, defaultDriveIndexDir, type DriveProductLike } from "./drive-index.service";
 
 let started = false;
 let running = false;
@@ -24,6 +24,8 @@ export function startDriveIndexWorker(): void {
     console.log("[drive-index] sin GOOGLE_DRIVE_API_KEY: índice de Drive desactivado");
     return;
   }
+  // Copia en disco: tras un reinicio los índices se cargan al instante.
+  setDriveIndexDiskDir(defaultDriveIndexDir());
   cron.schedule("* * * * *", () => {
     void tick().catch((err) => console.error("[drive-index] tick error:", err instanceof Error ? err.message : err));
   });

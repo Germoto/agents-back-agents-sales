@@ -20,6 +20,11 @@ const file = (id, sizeMb, over) => ({ id, name: id + ".mp4", mimeType: "video/mp
   t("4:10: recorte", V.planDriveVideo(250, 45), { mode: "clip", seconds: 45 });
   t("mix de 1 hora: recorte con los segundos del producto", V.planDriveVideo(3600, 30), { mode: "clip", seconds: 30 });
   t("duración desconocida: recorte", V.planDriveVideo(0, 45), { mode: "clip", seconds: 45 });
+  // Cliente que aún no compró: siempre el recorte (caso real: salieron videos de 3:16 y 1:39 completos).
+  t("sin compra, 99 s: recorte y no completo", V.planDriveVideo(99, 45, true), { mode: "clip", seconds: 45 });
+  t("sin compra, 3:16: recorte", V.planDriveVideo(196, 45, true), { mode: "clip", seconds: 45 });
+  t("sin compra, video de 20 s: entero", V.planDriveVideo(20, 45, true), { mode: "clip", seconds: 20 });
+  t("el recorte forzado no comparte archivo con el completo", [V.driveVideoLocation("c1", "f1", 5, 45, true).rel.endsWith("f1-5-k45.mp4"), V.driveVideoLocation("c1", "f1", 5, 45).rel.endsWith("f1-5-c45.mp4")], [true, true]);
   t("segundos del recorte fuera de rango vuelven a 45", [V.cleanClipSeconds(20), V.cleanClipSeconds(5), V.cleanClipSeconds(99), V.cleanClipSeconds("x"), V.cleanClipSeconds(undefined)], [20, 45, 45, 45, 45]);
 
   // ---------- dónde empieza el recorte
@@ -79,7 +84,19 @@ const file = (id, sizeMb, over) => ({ id, name: id + ".mp4", mimeType: "video/mp
   await sleep(220);
   t("y sale solo cuando está listo, como video, al chat correcto", [sent.length, sent[0].to, sent[0].msg.kind, sent[0].msg.mediaKind, sent[0].msg.caption, sent[0].msg.mediaUrl.endsWith("/drive-video/c1/r2-105906176-c45.mp4"), sent[0].ids], [1, "51999888777", "media", "video", "mira", true, { companyId: "c1", customerId: "ana", conversationId: "cv1" }]);
   t("lleva el link de respaldo por si no abre", sent[0].msg.fallbackLink, "https://drive.google.com/file/d/r2/view");
-  sent = []; fail = "video dañado";
+  // Segundo pedido del mismo chat mientras el primero se prepara: no inicia otro video.
+  sent = []; buildMs = 150;
+  const before = builds.length;
+  r = await V.requestDriveVideo(req("d1", { conversationId: "cv-doble" }), 30);
+  const r2 = await V.requestDriveVideo(req("d2", { conversationId: "cv-doble" }), 30);
+  const otro = await V.requestDriveVideo(req("d3", { conversationId: "cv-otro" }), 300);
+  await sleep(260);
+  t("segundo pedido: avisa que ya hay uno y no prepara otro", [r.status, r2.status, r2.busy, builds.slice(before).includes("d2")], ["pending", "pending", true, false]);
+  t("llega un solo video a ese chat", sent.filter((x) => x.ids.conversationId === "cv-doble").length, 1);
+  t("otro chat no se ve afectado", otro.status, "ready");
+  r = await V.requestDriveVideo(req("d4", { conversationId: "cv-doble" }), 300);
+  t("terminado el primero, el chat puede pedir otro", r.status, "ready");
+  sent = []; fail = "video dañado"; buildMs = 150;
   r = await V.requestDriveVideo(req("r3"), 40);
   await sleep(220);
   t("tarda y falla: sale el link, como hoy", [r.status, sent.length, sent[0].msg.kind, /drive\.google\.com\/file\/d\/r3\/view/.test(sent[0].msg.text)], ["pending", 1, "text", true]);

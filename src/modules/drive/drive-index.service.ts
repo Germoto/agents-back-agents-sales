@@ -3,10 +3,18 @@
  * producto (decisión del dueño: nada se guarda en la base). Se construye por BFS
  * desde los links de digitalDelivery (instructions + followupMessages, docs de
  * Google expandidos), con tope de entradas y profundidad, y se intercambia de golpe
- * al terminar (nunca se ve un índice a medias). Se rehace al reiniciar, cada
+ * al terminar (nunca se ve un índice a medias). Se rehace cada
  * DRIVE_INDEX_REFRESH_HOURS y cuando cambian los links de la entrega.
+ *
+ * Copia en disco: cada índice terminado se guarda comprimido en una carpeta oculta del
+ * volumen de archivos (no se sirve por /uploads). Al reiniciar se carga esa copia al
+ * instante y se actualiza por detrás; sin ella el agente pasaba varios minutos sin
+ * encontrar nada tras cada reinicio (pasó en prod el 27-dic-2026).
  */
 
+import fs from "fs";
+import path from "path";
+import zlib from "zlib";
 import { env } from "../../config/env";
 import {
   deliveryDriveRefs,
@@ -109,6 +117,144 @@ export function allIndexes(): ProductDriveIndex[] {
 export function _resetDriveIndexes(): void {
   indexes.clear();
   building.clear();
+  diskTried.clear();
+}
+
+// --- Copia en disco -------------------------------------------------------------------
+
+const DISK_VERSION = 1;
+/** Carpeta de la copia; null = no se guarda (pruebas, o antes de arrancar el worker). */
+let diskDir: string | null = null;
+const diskTried = new Set<string>();
+
+/**
+ * Carpeta por defecto: oculta (empieza con punto) dentro del volumen de archivos, para que
+ * sobreviva a los deploys. express.static no sirve rutas con punto inicial, así que los
+ * nombres e ids de la entrega no quedan expuestos por /uploads.
+ */
+export function defaultDriveIndexDir(): string {
+  return path.resolve(process.cwd(), env.UPLOAD_DIR, ".drive-index");
+}
+
+/** Enciende (o apaga con null) la copia en disco. La llama el worker al arrancar. */
+export function setDriveIndexDiskDir(dir: string | null): void {
+  diskDir = dir;
+  diskTried.clear();
+}
+
+const diskFile = (dir: string, productId: string): string => path.join(dir, `${productId.replace(/[^A-Za-z0-9_-]/g, "")}.json.gz`);
+
+type DiskEntry = [id: string, name: string, mimeType: string, size: number | null, parentId: string | null, depth: number, rootRefId: string];
+
+/** Guarda el índice terminado. Nunca lanza: si falla, solo se pierde la copia. */
+export async function saveIndexToDisk(idx: ProductDriveIndex): Promise<void> {
+  const dir = diskDir;
+  if (!dir || !idx.entries.length || idx.status === "ERROR" || idx.status === "RUNNING") return;
+  try {
+    const labels: Record<string, string> = {};
+    for (const e of idx.entries) if (!(e.rootRefId in labels)) labels[e.rootRefId] = e.rootLabel;
+    const payload = {
+      v: DISK_VERSION,
+      productId: idx.productId,
+      companyId: idx.companyId,
+      status: idx.status,
+      finishedAt: (idx.finishedAt ?? new Date()).toISOString(),
+      refsHash: idx.refsHash,
+      rootRefs: idx.rootRefs,
+      labels,
+      truncated: idx.truncated,
+      unindexedFolderIds: idx.unindexedFolderIds,
+      inaccessible: idx.inaccessible,
+      buildMs: idx.buildMs,
+      // Las carpetas van antes que su contenido (orden del recorrido): al cargar, la ruta
+      // de cada entrada se arma con la de su carpeta.
+      entries: idx.entries.map((e): DiskEntry => [e.id, e.name, e.mimeType, e.size, e.parentId, e.depth, e.rootRefId]),
+    };
+    const gz = await new Promise<Buffer>((resolve, reject) => zlib.gzip(Buffer.from(JSON.stringify(payload)), (err, out) => (err ? reject(err) : resolve(out))));
+    await fs.promises.mkdir(dir, { recursive: true });
+    const file = diskFile(dir, idx.productId);
+    const tmp = `${file}.${process.pid}.tmp`;
+    await fs.promises.writeFile(tmp, gz);
+    await fs.promises.rename(tmp, file);
+  } catch (err) {
+    console.warn(`[drive-index] no se pudo guardar la copia (product=${idx.productId}): ${err instanceof Error ? err.message : err}`);
+  }
+}
+
+/**
+ * Carga la copia guardada si es de los mismos links de la entrega. Se intenta una vez por
+ * producto. La copia vencida igual sirve: se usa mientras se rehace por detrás.
+ */
+function loadIndexFromDisk(product: DriveProductLike, hash: string): ProductDriveIndex | undefined {
+  const dir = diskDir;
+  if (!dir || diskTried.has(product.id)) return undefined;
+  diskTried.add(product.id);
+  try {
+    const file = diskFile(dir, product.id);
+    if (!fs.existsSync(file)) return undefined;
+    const data = JSON.parse(zlib.gunzipSync(fs.readFileSync(file)).toString("utf8")) as {
+      v: number;
+      productId: string;
+      companyId: string;
+      status: DriveIndexStatus;
+      finishedAt: string;
+      refsHash: string;
+      rootRefs: DriveRef[];
+      labels: Record<string, string>;
+      truncated: boolean;
+      unindexedFolderIds: string[];
+      inaccessible: string[];
+      buildMs: number;
+      entries: DiskEntry[];
+    };
+    if (data.v !== DISK_VERSION || data.productId !== product.id || data.companyId !== product.companyId || data.refsHash !== hash || !Array.isArray(data.entries)) return undefined;
+    const entries: IndexEntry[] = [];
+    const byId = new Map<string, IndexEntry>();
+    const children = new Map<string, IndexEntry[]>();
+    let files = 0;
+    let folders = 0;
+    for (const [id, name, mimeType, size, parentId, depth, rootRefId] of data.entries) {
+      if (byId.has(id)) continue;
+      const parent = parentId ? byId.get(parentId) : undefined;
+      const e = makeEntry({ id, name, mimeType, size: size == null ? null : String(size) }, { id: parentId, path: parent?.path ?? "", depth, rootRefId, rootLabel: data.labels?.[rootRefId] ?? "" });
+      byId.set(id, e);
+      entries.push(e);
+      if (parentId) {
+        const list = children.get(parentId) ?? [];
+        list.push(e);
+        children.set(parentId, list);
+      }
+      if (e.isFolder) folders++;
+      else files++;
+    }
+    if (!entries.length) return undefined;
+    const finishedAt = new Date(data.finishedAt);
+    const idx: ProductDriveIndex = {
+      productId: product.id,
+      companyId: product.companyId,
+      status: data.status === "PARTIAL" ? "PARTIAL" : "OK",
+      startedAt: finishedAt,
+      finishedAt,
+      nextSyncAt: new Date(finishedAt.getTime() + refreshMs()),
+      entries,
+      byId,
+      children,
+      rootRefs: Array.isArray(data.rootRefs) ? data.rootRefs : [],
+      files,
+      folders,
+      truncated: !!data.truncated,
+      unindexedFolderIds: Array.isArray(data.unindexedFolderIds) ? data.unindexedFolderIds : [],
+      inaccessible: Array.isArray(data.inaccessible) ? data.inaccessible : [],
+      refsHash: hash,
+      error: null,
+      buildMs: Number(data.buildMs) || 0,
+    };
+    console.log(`[drive-index] product=${product.id} cargado de la copia en disco: ${files} archivos, ${folders} carpetas (del ${data.finishedAt})`);
+    return idx;
+  } catch (err) {
+    console.warn(`[drive-index] copia en disco ilegible (product=${product.id}): ${err instanceof Error ? err.message : err}`);
+    return undefined;
+  }
 }
 
 async function acquireBuildSlot(): Promise<void> {
@@ -170,12 +316,17 @@ function makeEntry(
 export function ensureIndex(product: DriveProductLike, opts: { force?: boolean } = {}): ProductDriveIndex | undefined {
   if (!driveSearchEnabled()) return undefined;
   const refs = deliveryDriveRefs(product.digitalDelivery);
-  const current = indexes.get(product.id);
+  let current = indexes.get(product.id);
   if (!refs.length) {
     if (current) indexes.delete(product.id);
     return undefined;
   }
   const hash = refsHashFor(refs);
+  // Tras un reinicio: la copia en disco se usa al instante y, si venció, se rehace por detrás.
+  if (!current) {
+    current = loadIndexFromDisk(product, hash);
+    if (current) indexes.set(product.id, current);
+  }
   const stale = !current || current.refsHash !== hash || current.nextSyncAt.getTime() <= Date.now() || (current.status === "ERROR" && !current.entries.length);
   if ((opts.force || stale) && !building.has(product.id)) {
     const task = buildIndex(product, refs, hash)
@@ -315,6 +466,7 @@ async function buildIndex(product: DriveProductLike, refs: DriveRef[], hash: str
       buildMs: Date.now() - t0,
     };
     indexes.set(product.id, built);
+    void saveIndexToDisk(built);
     console.log(
       `[drive-index] product=${product.id} ${built.status}: ${files} archivos, ${folders} carpetas en ${Math.round(built.buildMs / 1000)}s${truncated ? ` (tope ${limit}, ${unindexed.length} carpetas sin indexar)` : ""}${inaccessible.length ? `, ${inaccessible.length} sin acceso` : ""}`,
     );

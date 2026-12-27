@@ -2869,12 +2869,15 @@ const DRIVE_REPEAT_NOTE =
 const DRIVE_VIDEO_PENDING_NOTE =
   "El video pesa mucho y el sistema lo está preparando: saldrá SOLO como video en unos segundos, sin que hagas nada más. Dile al cliente en una línea que espere un momento. NO pegues el link del archivo ni lo vuelvas a pedir.";
 
+const DRIVE_VIDEO_BUSY_NOTE =
+  "Ya hay un video preparándose para este cliente y saldrá SOLO en un momento: no se prepara otro a la vez. Dile en una línea que ya le llega ese. NO pegues links ni lo vuelvas a pedir en este turno.";
+
 /**
  * Video de Drive que hoy saldría como link solo por su peso, en un producto con «Enviar los
  * videos pesados como video» encendido: se adjunta el video preparado (o queda preparándose
  * y sale solo). Devuelve null cuando no aplica o no se pudo: sigue el camino de siempre.
  */
-export async function driveVideoInstead(ctx: TurnContext, product: BotProduct, entry: DriveEntry, texto: unknown): Promise<{ estado: "enviado" | "preparando" } | null> {
+export async function driveVideoInstead(ctx: TurnContext, product: BotProduct, entry: DriveEntry, texto: unknown): Promise<{ estado: "enviado" | "preparando"; ocupado?: boolean } | null> {
   const dd = product.digitalDelivery as { driveVideoAttach?: boolean; driveClipSeconds?: number } | null | undefined;
   if (!dd?.driveVideoAttach || !isHeavyDriveVideo(entry)) return null;
   const caption = typeof texto === "string" && texto.trim() ? texto.trim().slice(0, 600) : undefined;
@@ -2883,8 +2886,8 @@ export async function driveVideoInstead(ctx: TurnContext, product: BotProduct, e
     return { estado: "enviado" };
   }
   if (!ctx.conversationId) return null;
-  const r = await requestDriveVideo({ companyId: ctx.companyId, customerId: ctx.customerId, conversationId: ctx.conversationId, entry, clipSeconds: cleanClipSeconds(dd.driveClipSeconds), caption });
-  if (r.status === "pending") return { estado: "preparando" };
+  const r = await requestDriveVideo({ companyId: ctx.companyId, customerId: ctx.customerId, conversationId: ctx.conversationId, entry, clipSeconds: cleanClipSeconds(dd.driveClipSeconds), clipOnly: !drivePurchased(ctx.state, product), caption });
+  if (r.status === "pending") return { estado: "preparando", ...(r.busy ? { ocupado: true } : {}) };
   if (r.status === "failed") return null;
   markDriveAttached(ctx, entry.id);
   ctx.outbox.push({ kind: "media", mediaUrl: r.video.url, mediaKind: "video", caption, fileName: entry.name, fallbackLink: driveViewLink(entry) });
@@ -4093,7 +4096,7 @@ export async function executeTool(
         const r = await searchProductDrive(driveProductOf(ctx, product), query, { offset, limit: 12 });
         if (r.entries.length) ctx.driveHitsThisTurn = (ctx.driveHitsThisTurn ?? 0) + r.entries.length;
         for (const e of r.entries) if (!e.isFolder) (ctx.driveTurnFiles ??= []).push({ productId: product.id, id: e.id, name: e.name });
-        const indiceNota = r.indice.estado === "construyendo" || r.indice.estado === "sin indice" ? " (índice aún construyéndose: se buscó en vivo, puede faltar contenido profundo)" : r.indice.parcial ? " (índice parcial: carpetas muy grandes)" : "";
+        const indiceNota = r.indice.estado === "construyendo" || r.indice.estado === "sin indice" ? " (la lista de archivos se está cargando: se buscó solo en las carpetas de arriba y falta casi todo el contenido)" : r.indice.parcial ? " (índice parcial: carpetas muy grandes)" : "";
         return JSON.stringify({
           ok: true,
           total: r.total,
@@ -4103,7 +4106,9 @@ export async function executeTool(
           resultados: r.entries.map(view),
           nota: r.entries.length
             ? `${r.total} coincidencia(s)${r.nextOffset != null ? `; más con offset=${r.nextOffset}. Solo ves las primeras: si el cliente pidió un tema puntual y no está en esta página, busca de nuevo con artista + título antes de decir que no existe` : ""}${indiceNota}. Los videos se mandan con enviar_archivo_drive, no pegando su link; los demás links cópialos tal cual.${purchased ? "" : " Las carpetas sin link son de la entrega: disponibles tras la compra (lo decide el sistema)."}`
-            : `Sin coincidencias${indiceNota}. Prueba otra palabra (sinónimo, en inglés, nombre del artista o del género) o explora una carpeta con carpetaId; si no está, dilo con naturalidad. No inventes links ni nombres.`,
+            : r.indice.estado === "construyendo" || r.indice.estado === "sin indice"
+              ? `Sin coincidencias${indiceNota}. Esto NO significa que no exista: NO le digas al cliente que no lo tienes ni que no aparece. Dile que lo estás revisando y que te lo pida de nuevo en un par de minutos. No inventes links ni nombres.`
+              : `Sin coincidencias${indiceNota}. Prueba otra palabra (sinónimo, en inglés, nombre del artista o del género) o explora una carpeta con carpetaId; si no está, dilo con naturalidad. No inventes links ni nombres.`,
         });
       } catch (error) {
         const msg = error instanceof DriveAccessError ? error.message : error instanceof Error ? error.message : "error";
@@ -4224,7 +4229,7 @@ export async function executeTool(
         if ("motivo" in check) {
           const heavy = await driveVideoInstead(ctx, product, entry, args.texto);
           if (heavy?.estado === "enviado") return JSON.stringify({ ok: true, enviado: true, archivo: describeEntry(entry, false), nota: `${DRIVE_SENT_NOTE} No lo describas de nuevo.` });
-          if (heavy?.estado === "preparando") return JSON.stringify({ ok: true, enviado: false, videoEnPreparacion: true, archivo: describeEntry(entry, false), nota: DRIVE_VIDEO_PENDING_NOTE });
+          if (heavy?.estado === "preparando") return JSON.stringify({ ok: true, enviado: false, videoEnPreparacion: true, archivo: describeEntry(entry, false), nota: heavy.ocupado ? DRIVE_VIDEO_BUSY_NOTE : DRIVE_VIDEO_PENDING_NOTE });
           return JSON.stringify({ ok: false, error: check.motivo, archivo: describeEntry(entry, true), nota: "mándalo por link" });
         }
         markDriveAttached(ctx, entry.id);
