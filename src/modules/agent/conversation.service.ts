@@ -103,6 +103,8 @@ export interface ConversationState {
   repurchaseUnknownAt?: string | null;
   /** Última entrega real hecha en este chat. */
   lastDeliveryAt?: string | null;
+  /** Cuándo el sistema pasó este chat a la lista de atención humana (sale-mute.ts). */
+  saleMutedAt?: string | null;
   /** Llamadas a entregar_producto que no enviaron nada desde la última entrega real. */
   emptyDeliveries?: { count: number; since: string } | null;
   /** Si hay un reintento de validación de pago agendado (evita duplicar el PAYMENT_RECHECK). */

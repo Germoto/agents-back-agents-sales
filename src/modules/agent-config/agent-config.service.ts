@@ -32,6 +32,7 @@ function mapAgentConfig(config: {
   testNumbers?: unknown;
   mutedNumbers?: unknown;
   muteAfterSale?: boolean;
+  muteAfterSaleHours?: number | null;
   negotiationHandoff?: boolean;
   unknownHandoff?: boolean;
   promptCache?: boolean;
@@ -70,6 +71,7 @@ function mapAgentConfig(config: {
       ? config.mutedNumbers.filter((item): item is string => typeof item === "string")
       : [],
     muteAfterSale: config.muteAfterSale ?? true,
+    muteAfterSaleHours: config.muteAfterSaleHours ?? null,
     negotiationHandoff: config.negotiationHandoff ?? false,
     unknownHandoff: config.unknownHandoff ?? false,
     promptCache: config.promptCache ?? false,
@@ -223,6 +225,7 @@ export async function updateAgentMutedNumbers(
   companyId: string,
   mutedNumbers: string[],
   muteAfterSale?: boolean,
+  muteAfterSaleHours?: number | null,
 ) {
   const normalized = [...new Set((mutedNumbers ?? []).map((n) => n.replace(/\D/g, "")).filter(Boolean))];
   const config = await prisma.agentConfig.update({
@@ -230,6 +233,7 @@ export async function updateAgentMutedNumbers(
     data: {
       mutedNumbers: normalized as Prisma.InputJsonValue,
       ...(typeof muteAfterSale === "boolean" ? { muteAfterSale } : {}),
+      ...(muteAfterSaleHours !== undefined ? { muteAfterSaleHours } : {}),
     },
   });
   return mapAgentConfig(config);

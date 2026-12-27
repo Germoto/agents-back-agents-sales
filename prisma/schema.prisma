@@ -388,6 +388,9 @@ model AgentConfig {
   // ofreció enganche (cross-sell), pasar al cliente a la lista de atención
   // humana automáticamente. Activado por defecto.
   muteAfterSale        Boolean  @default(true)
+  // Horas tras la última compra para que el bot vuelva a atender a un comprador de la
+  // lista de atención humana. null = nunca (como siempre). Ver agent/sale-mute.ts.
+  muteAfterSaleHours   Int?
   // Negociación de precio: si el cliente pide rebaja/descuento, el agente lo
   // intenta una vez con el argumento de valor y luego DERIVA a un asesor humano
   // (en vez de cerrarse con el precio del catálogo). Apagado por defecto.

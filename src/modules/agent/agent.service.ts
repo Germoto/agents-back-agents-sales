@@ -11,6 +11,7 @@ import { PERSON_OFFER_SOURCES, noteAdvisorMessage } from "./advisor-offer";
 import { AGENT_OFFER_SOURCE, agreedPriceGuard } from "./agreed-price";
 import { Prisma, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
+import { saleMuteDecision } from "./sale-mute";
 import { env } from "../../config/env";
 import { buildBotConfig } from "../bot/bot.service";
 import { isCallId, type CallEvent, type InboundMessage, type TypingEvent } from "../../lib/smstools-client";
@@ -94,6 +95,63 @@ import { waChannelWhere, isWhatsappChannel } from "../../lib/wa-channel";
 interface FollowupConfig {
   abandonedCartHours?: number;
   leftOnReadMinutes?: number;
+}
+
+/**
+ * Número de la lista de atención humana que vuelve a escribir: si su última compra es
+ * más antigua que el plazo del negocio, se quita de la lista y se reactiva el chat.
+ * Devuelve true cuando el bot debe atender este mensaje. Nunca lanza.
+ */
+async function releaseSaleMute(
+  companyId: string,
+  convo: { conversationId: string; customerId: string; botPaused: boolean; state: ConversationState },
+  config: unknown,
+  fromPhone: string,
+  muted: string[],
+): Promise<boolean> {
+  try {
+    const hours = (config as { agent?: { muteAfterSaleHours?: number | null } }).agent?.muteAfterSaleHours ?? null;
+    if (!hours || hours <= 0) return false;
+    const [chats, receipt, advisor] = await Promise.all([
+      prisma.conversation.findMany({ where: { companyId, customerId: convo.customerId }, select: { id: true, state: true } }),
+      prisma.paymentReceipt.findFirst({
+        where: { companyId, customerId: convo.customerId, status: "APROBADO" },
+        orderBy: { createdAt: "desc" },
+        select: { createdAt: true, validatedAt: true },
+      }),
+      prisma.conversationMessage.findFirst({
+        where: { conversationId: convo.conversationId, role: "ADMIN" },
+        orderBy: { createdAt: "desc" },
+        select: { createdAt: true },
+      }),
+    ]);
+    const states = chats.map((c) => ((c.state as ConversationState | null) ?? {}) as ConversationState);
+    const own = states[chats.findIndex((c) => c.id === convo.conversationId)] ?? convo.state;
+    const decision = saleMuteDecision({
+      hours,
+      purchaseDates: [...states.flatMap((s) => [s.saleMutedAt, s.lastDeliveryAt]), receipt ? (receipt.validatedAt ?? receipt.createdAt) : null],
+      hasPurchase: !!receipt || states.some((s) => Array.isArray(s.purchasedProductIds) && s.purchasedProductIds.length > 0),
+      lastAdvisorAt: advisor?.createdAt ?? null,
+      humanTag: typeof own.pendingAction === "string" && own.pendingAction.startsWith("HUMAN["),
+    });
+    if (decision !== "release") return false;
+    const rest = muted.filter((n) => !isPhoneAllowed(fromPhone, [n]));
+    await prisma.agentConfig.update({ where: { companyId }, data: { mutedNumbers: rest as Prisma.InputJsonValue } });
+    const agentCfg = (config as { agent?: { mutedNumbers?: string[] } }).agent;
+    if (agentCfg) agentCfg.mutedNumbers = rest;
+    if (convo.botPaused) {
+      await setBotPaused(companyId, convo.conversationId, false);
+      convo.botPaused = false;
+      // setBotPaused puede haber limpiado la derivación en el estado: se toma el vigente.
+      const fresh = await prisma.conversation.findUnique({ where: { id: convo.conversationId }, select: { state: true } });
+      if (fresh) convo.state = ((fresh.state as ConversationState | null) ?? {}) as ConversationState;
+    }
+    console.log(`[agent] ${fromPhone} sale de la lista de atención humana: su última compra pasó el plazo de ${hours} h`);
+    return true;
+  } catch (err) {
+    console.warn("[agent] releaseSaleMute falló (sigue en atención humana):", err instanceof Error ? err.message : err);
+    return false;
+  }
 }
 
 /** Match tolerante por sufijo de dígitos (cubre con/sin código de país). */
@@ -633,7 +691,11 @@ export async function handleInbound(inbound: InboundMessage): Promise<void> {
 
   // Conversaciones y la conversación pasa a HUMANO automáticamente.
   const muted = ((config as any).agent?.mutedNumbers ?? []) as string[];
-  if (muted.length > 0 && isPhoneAllowed(inbound.fromPhone, muted)) {
+  // Con plazo configurado, un comprador cuya última compra ya es antigua sale de la lista
+  // y el bot lo atiende (sale-mute.ts). Sin plazo, todo sigue como siempre.
+  const mutedHit = muted.length > 0 && isPhoneAllowed(inbound.fromPhone, muted);
+  const released = mutedHit ? await releaseSaleMute(companyId, convo, config, inbound.fromPhone, muted) : false;
+  if (mutedHit && !released) {
     await recordMessage({
       companyId,
       customerId: convo.customerId,

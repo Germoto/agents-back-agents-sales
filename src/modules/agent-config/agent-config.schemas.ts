@@ -286,4 +286,6 @@ export const mutedNumbersConfigSchema = z.object({
   // Flag: auto-pasar a atención humana tras entregar una venta (catálogo de 1
   // producto sin enganche). Opcional para no pisarlo al guardar solo la lista.
   muteAfterSale: z.boolean().optional(),
+  // Horas para que el bot vuelva a atender al comprador. null = nunca. Opcional para no pisarlo.
+  muteAfterSaleHours: z.number().int().min(1).max(720).nullable().optional(),
 });

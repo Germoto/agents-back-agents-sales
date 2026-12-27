@@ -1,0 +1,30 @@
+process.env.DATABASE_URL ||= "postgresql://x:x@localhost:5432/x"; process.env.JWT_SECRET ||= "x".repeat(40); process.env.CREDENTIALS_ENC_KEY ||= "a".repeat(64);
+process.env.PUBLIC_BASE_URL ||= "https://api.example.test";
+const base = process.argv[2] + "/dist/src/";
+const S = require(base + "modules/agent/sale-mute.js");
+let ok = 0, bad = 0; const t = (n, got, want) => { if (JSON.stringify(got) === JSON.stringify(want)) ok++; else { bad++; console.log("FALLA", n, JSON.stringify(got), JSON.stringify(want)); } };
+const now = new Date("2026-12-27T06:00:00Z");
+const ago = (h) => new Date(now.getTime() - h * 3600e3).toISOString();
+const d = (x) => S.saleMuteDecision({ hours: 24, purchaseDates: [], hasPurchase: false, now, ...x });
+
+// Caso real (Pack Digital, 27-dic-2026): compró el 13-dic y escribe por otro anuncio.
+t("compra de hace dos semanas: el bot atiende", d({ purchaseDates: ["2026-12-13T15:00:00Z"], hasPurchase: true }), "release");
+t("compra de hace 1 hora: sigue callado", d({ purchaseDates: [ago(1)], hasPurchase: true }), "silent");
+t("justo en el plazo: atiende", d({ purchaseDates: [ago(24)] }), "release");
+t("un minuto antes del plazo: callado", d({ purchaseDates: [ago(23.98)] }), "silent");
+t("varias compras: cuenta la más reciente", d({ purchaseDates: [ago(400), ago(2), null, undefined] }), "silent");
+t("varias compras antiguas: atiende", d({ purchaseDates: [ago(400), ago(30)] }), "release");
+t("número puesto a mano, sin compra: nunca se libera", d({}), "silent");
+t("compra registrada sin fecha: se toma como antigua", d({ hasPurchase: true }), "release");
+t("fecha ilegible y sin compra: callado", d({ purchaseDates: ["no es fecha"] }), "silent");
+t("el asesor escribió hace poco: callado", d({ purchaseDates: [ago(200)], lastAdvisorAt: ago(3) }), "silent");
+t("el asesor escribió hace días: atiende", d({ purchaseDates: [ago(200)], lastAdvisorAt: ago(50) }), "release");
+t("chat tomado o derivado: no se reactiva solo", d({ purchaseDates: [ago(200)], humanTag: true }), "silent");
+t("plazo en nunca (null): como siempre", d({ hours: null, purchaseDates: [ago(999)], hasPurchase: true }), "silent");
+t("plazo 0: como siempre", d({ hours: 0, purchaseDates: [ago(999)] }), "silent");
+t("plazo inválido: como siempre", d({ hours: NaN, purchaseDates: [ago(999)] }), "silent");
+t("plazo de 12 h con compra de hace 13 h: atiende", d({ hours: 12, purchaseDates: [ago(13)] }), "release");
+t("plazo de 7 días con compra de hace 3 días: callado", d({ hours: 168, purchaseDates: [ago(72)] }), "silent");
+t("acepta fechas tipo Date", d({ purchaseDates: [new Date(ago(48))] }), "release");
+t("plazos del panel", S.SALE_MUTE_HOURS, [12, 24, 48, 168]);
+console.log(`${ok} ok, ${bad} fallas`); process.exit(bad ? 1 : 0);

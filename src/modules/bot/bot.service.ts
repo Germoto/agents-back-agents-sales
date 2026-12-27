@@ -364,6 +364,7 @@ export async function buildBotConfig(companyId: string, account?: string) {
         ? (agentConfig.mutedNumbers as unknown[]).filter((x): x is string => typeof x === "string")
         : [],
       muteAfterSale: agentConfig.muteAfterSale ?? true,
+      muteAfterSaleHours: agentConfig.muteAfterSaleHours ?? null,
       negotiationHandoff: agentConfig.negotiationHandoff ?? false,
       promptCache: agentConfig.promptCache ?? false,
       // Compat: antes el toggle del panel guardaba una frase en `rules`; si sigue

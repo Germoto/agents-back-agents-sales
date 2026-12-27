@@ -875,12 +875,23 @@ export async function muteCustomerToHuman(
       });
     }
     await setBotPaused(companyId, conversationId, true);
+    // Fecha de la pausa: con ella el plazo «el bot vuelve a atender» sabe desde cuándo contar.
+    await stampSaleMuted(conversationId).catch(() => undefined);
     console.log(`[agent] muteCustomerToHuman: ${digits} agregado a atención humana (company=${companyId})`);
     return true;
   } catch (err) {
     console.warn("[agent] muteCustomerToHuman falló (se ignora):", err instanceof Error ? err.message : err);
     return false;
   }
+}
+
+/** Guarda en el estado del chat cuándo se pasó a la lista de atención humana. */
+async function stampSaleMuted(conversationId: string): Promise<void> {
+  const row = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { state: true } });
+  if (!row) return;
+  const state = ((row.state as Record<string, unknown> | null) ?? {}) as Record<string, unknown>;
+  state.saleMutedAt = new Date().toISOString();
+  await prisma.conversation.update({ where: { id: conversationId }, data: { state: state as Prisma.InputJsonValue } });
 }
 
 async function maybeMuteAfterSale(ctx: TurnContext, opts: { forced?: boolean } = {}): Promise<void> {
@@ -892,6 +903,8 @@ async function maybeMuteAfterSale(ctx: TurnContext, opts: { forced?: boolean } =
   }
   const muted = await muteCustomerToHuman(ctx.companyId, ctx.conversationId, ctx.customerPhone);
   if (!muted) return;
+  // El turno guarda ctx.state al terminar: la marca también va ahí para que no se pierda.
+  (ctx.state as { saleMutedAt?: string | null }).saleMutedAt = new Date().toISOString();
   ctx.adminNotices.push(
     `✅ Venta entregada a ${ctx.customerPhone}. Pasé el chat a atención humana automáticamente ` +
       (opts.forced

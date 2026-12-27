@@ -29,6 +29,7 @@ export async function updateMutedNumbersController(req: Request, res: Response) 
     req.user!.companyId,
     req.body.mutedNumbers ?? [],
     req.body.muteAfterSale,
+    req.body.muteAfterSaleHours,
   );
   return res.json(config);
 }
