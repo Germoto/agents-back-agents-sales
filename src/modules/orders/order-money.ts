@@ -175,10 +175,10 @@ async function addOrderBuyersToGroups(companyId: string, orderId: string): Promi
       const onSale = (p?.whatsappGroupConfig as { onSale?: string | null } | null | undefined)?.onSale;
       if (onSale) groupIds.add(onSale);
     }
-    if (groupIds.size === 0) return;
     // Import diferido: evita un ciclo con el módulo de grupos (usa la tienda web).
-    const { autoGroupAdd } = await import("../whatsapp-groups/whatsapp-groups.service");
-    for (const gid of groupIds) await autoGroupAdd(companyId, gid, order.customerId, "VENTA");
+    // Aunque el producto no tenga grupo, la línea del comprador puede tener el suyo.
+    const { autoGroupAddOnSale } = await import("../whatsapp-groups/whatsapp-groups.service");
+    await autoGroupAddOnSale(companyId, [...groupIds], order.customerId);
   } catch (err) {
     console.warn("[orders] grupo de WhatsApp al pagar omitido:", err instanceof Error ? err.message : err);
   }

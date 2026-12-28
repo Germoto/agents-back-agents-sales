@@ -3,14 +3,18 @@
  * de «agregar al cliente X al grupo Y». Nadie llama al gateway directo: todo pedido
  * (venta, botón, lote, flujo, agente, Copiloto) es una fila de WhatsappGroupMember.
  *
- * - Hay UNA cola por negocio y sale de a un número, nunca dos seguidos: minutos entre
- *   altas (30 de fábrica, mínimo 15), tope diario y horario (reglas en group-pacing.ts).
+ * - Hay UNA cola por número (la principal y cada línea adicional despachan los grupos
+ *   que administran) y sale de a un contacto, nunca dos seguidos: minutos entre altas
+ *   (30 de fábrica, mínimo 15), tope diario y horario (reglas en group-pacing.ts).
  *   Con un alta por minuto WhatsApp bloqueó el número; ningún camino se salta la cola.
+ * - Grupo de compradores por línea: quien compra entra al grupo marcado de la línea
+ *   donde compró; sin grupo marcado en esa línea, al del producto, como siempre.
  * - Prioridad por niveles: venta y cobro, luego presentación/agente/flujo, luego las
  *   altas a mano y al final el lote del CRM. `immediate` solo intenta salir ya si el
  *   hueco está cumplido.
- * - Antes de cada alta se consulta el grupo (groupinfo): suspendido o sin admin pausa
- *   ese grupo; quien ya es participante se marca sin llamar al gateway.
+ * - Antes de cada alta se consulta el grupo (groupinfo): suspendido pausa ese grupo;
+ *   sin admin, se invita con el link guardado (o se pausa si no hay link); quien ya es
+ *   participante se marca sin llamar al gateway. Al llegar a 980 participantes se avisa.
  * - Un 500 del gateway (bloqueo o cuenta desconectada) pausa las altas de TODO el
  *   negocio (24 h, o 30 min si está desconectada); 401/403/404 pausan el grupo.
  * - Número oculto: no va a groupadd; se le envía el link del grupo por mensaje.
@@ -26,19 +30,22 @@ import { SOCKET_EVENTS, socketService } from "../../lib/socket";
 import { notifyOwner, recordMessage, sendHumanReply } from "../agent/conversation.service";
 import { GROUP_INVITE_SOURCE, inviteGroupOf } from "../agent/invite-delivery";
 import { applySpintax } from "../agent/reminder-templates";
-import { WA_CHANNEL, lineChannel, waChannelWhere } from "../../lib/wa-channel";
-import { companyHasLines, getLine, lineCanSend, listLines } from "../whatsapp-lines/lines.core";
+import { WA_CHANNEL, isWhatsappChannel, lineChannel, waChannelWhere } from "../../lib/wa-channel";
+import { MAIN_LINE_LABEL, companyHasLines, getLine, lineCanSend, listLines } from "../whatsapp-lines/lines.core";
 import {
   BLOCK_PAUSE_MS,
   DEFAULT_GROUP_PACING,
   DISCONNECTED_RECHECK_MS,
+  GROUP_MAX_PARTICIPANTS,
   GROUP_PACING_LIMITS,
   SOURCE_TIERS,
   buildLinkMessage,
   estimateMinutes,
   isHiddenNumber,
   isInviteLink,
+  nearFullStep,
   nextAddWaitMs,
+  pickSaleGroups,
   tierOf,
   normalizePacing,
   pauseKindFor,
@@ -51,6 +58,8 @@ import {
 
 const TRANSIENT_RETRY_MS = 5 * 60_000;
 const STALE_CLAIM_MS = 10 * 60_000;
+/** El link de invitación de una venta recién hecha espera a que termine la entrega. */
+const LINK_AFTER_SALE_MS = 2 * 60_000;
 
 /** Estados en los que el cliente ya está (o ya fue invitado) y no hay nada que hacer. */
 const SETTLED: WhatsappGroupMemberStatus[] = ["AGREGADO", "INVITADO", "YA_ESTABA"];
@@ -117,6 +126,7 @@ export async function requireGroup(companyId: string, groupId: string) {
 // ---------------------------------------------------------------------------
 
 export { DEFAULT_GROUP_PACING, GROUP_PACING_LIMITS, estimateMinutes, normalizePacing, type GroupPacing };
+export { GROUP_MAX_PARTICIPANTS, GROUP_NEAR_FULL, nearFullStep, pickSaleGroups } from "./group-pacing";
 
 function rawPacingObj(raw: unknown): Record<string, unknown> {
   return raw && typeof raw === "object" && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : {};
@@ -300,6 +310,7 @@ export async function listSavedGroups(companyId: string) {
           }),
       )
     : null;
+  const pacingOfLane = new Map((lanes ?? []).map((l) => [l.lineId, l.pacing]));
   return {
     supported,
     lanes,
@@ -315,11 +326,12 @@ export async function listSavedGroups(companyId: string) {
         gid: g.gid,
         name: g.name,
         lineId: g.lineId,
+        buyersGroup: g.buyersGroup,
         pausedReason: g.pausedReason,
         pausedAt: g.pausedAt,
         nextBatchAt: g.nextBatchAt,
         counters,
-        etaMinutes: estimateMinutes(counters.pendientes, pacing),
+        etaMinutes: estimateMinutes(counters.pendientes, (g.lineId ? pacingOfLane.get(g.lineId) : null) ?? pacing),
         inviteMessage: g.inviteMessage,
         inviteLink: g.inviteLink,
         chatEnabled: g.chatEnabled,
@@ -356,6 +368,25 @@ export async function saveGroup(companyId: string, data: { gid: string; name: st
     create: { companyId, gid: data.gid, name: data.name, lineId },
     update: { name: data.name },
   });
+}
+
+/**
+ * Marca (o desmarca) el grupo como «grupo de compradores» de su línea: quien compra por
+ * esa línea entra a este grupo, antes que al del producto. Uno por línea: al marcar uno
+ * se desmarca el anterior de la misma línea.
+ */
+export async function setBuyersGroup(companyId: string, groupId: string, enabled: boolean) {
+  const group = await requireGroup(companyId, groupId);
+  const select = { id: true, name: true, lineId: true, buyersGroup: true } as const;
+  if (!enabled) return prisma.whatsappGroup.update({ where: { id: groupId }, data: { buyersGroup: false }, select });
+  const [, saved] = await prisma.$transaction([
+    prisma.whatsappGroup.updateMany({
+      where: { companyId, lineId: group.lineId, buyersGroup: true, id: { not: groupId } },
+      data: { buyersGroup: false },
+    }),
+    prisma.whatsappGroup.update({ where: { id: groupId }, data: { buyersGroup: true }, select }),
+  ]);
+  return saved;
 }
 
 export async function removeGroup(companyId: string, groupId: string) {
@@ -556,7 +587,7 @@ export async function refreshInvited(companyId: string, groupId: string) {
   const creds = await requireGroupCreds(companyId, group.lineId);
   const info = await smsTools.getGroupInfo(creds, creds.account, group.gid);
   if (!info) throw new AppError("El proveedor no devolvió los datos del grupo.", 502);
-  await prisma.whatsappGroup.update({ where: { id: groupId }, data: groupInfoData(info) });
+  await checkNearFull(await prisma.whatsappGroup.update({ where: { id: groupId }, data: groupInfoData(info) }));
   const updated = await settleParticipants(groupId, info);
   return { queued: 0, updated: updated.joined, failed, etaMinutes: 0 };
 }
@@ -598,9 +629,11 @@ export async function enqueueGroupAdd(opts: {
   dryRun?: boolean;
   /** Se conserva por compatibilidad de los llamadores; ya no fuerza a quien salió del grupo. */
   force?: boolean;
+  /** Línea del chat donde ocurrió (venta): evita deducirla del chat más reciente. */
+  customerLineId?: string | null;
 }): Promise<EnqueueResult> {
   const { companyId, groupId, source } = opts;
-  await requireGroup(companyId, groupId);
+  const groupLineId = (await requireGroup(companyId, groupId)).lineId ?? null;
   await requireGroupCreds(companyId);
 
   const ids = [...new Set(opts.customerIds)];
@@ -618,8 +651,12 @@ export async function enqueueGroupAdd(opts: {
   const skipped = { yaEnGrupo: 0, enCola: 0, noContactar: 0, sinWhatsapp: 0, salioDelGrupo: 0, noEncontrados: ids.length - customers.length, otraLinea: 0 };
   // Varias líneas: un cliente solo entra a grupos de la MISMA línea de su chat. Agregarlo
   // desde un número que no conoce es lo que provoca bloqueos. Sin líneas adicionales no aplica.
-  const lineOfCustomer = (await companyHasLines(companyId)) ? await latestChatLines(companyId, ids) : null;
-  const groupLineId = lineOfCustomer ? ((await prisma.whatsappGroup.findUnique({ where: { id: groupId }, select: { lineId: true } }))?.lineId ?? null) : null;
+  const lane = await laneOf(companyId, groupLineId);
+  const lineOfCustomer = !lane
+    ? null
+    : opts.customerLineId !== undefined && ids.length === 1
+      ? new Map<string, string | null>([[ids[0]!, opts.customerLineId]])
+      : await latestChatLines(companyId, ids);
   const toCreate: Prisma.WhatsappGroupMemberCreateManyInput[] = [];
   const toRequeue: string[] = [];
   const immediate = opts.immediate === true;
@@ -653,13 +690,16 @@ export async function enqueueGroupAdd(opts: {
     // Solo espera detrás de lo que tiene igual o más prioridad (ventas primero, lote al final).
     const tier = tierOf(source);
     const aheadSources = SOURCE_TIERS.slice(0, tier + 1).flat() as WhatsappGroupAddSource[];
+    // Con líneas, la espera es la del número que administra el grupo (su ritmo y su cola).
     const [pacing, ahead] = await Promise.all([
-      loadGroupPacing(companyId),
-      prisma.whatsappGroupMember.count({ where: { companyId, status: { in: IN_QUEUE }, source: { in: aheadSources } } }),
+      loadGroupPacing(companyId, lane ? groupLineId : null),
+      prisma.whatsappGroupMember.count({
+        where: { companyId, status: { in: IN_QUEUE }, source: { in: aheadSources }, ...(lane ? { group: { lineId: groupLineId } } : {}) },
+      }),
     ]);
     const pending = opts.dryRun ? ahead + queued : ahead;
     // Sola y con el hueco ya cumplido: sale ya (0). Si no, se estima la espera.
-    const goesNow = immediate && pending <= 1 && (await quotaWaitMs(companyId)) === 0;
+    const goesNow = immediate && pending <= 1 && (await quotaWaitMs(companyId, lane ? groupLineId : null, lane)) === 0;
     etaMinutes = goesNow ? 0 : estimateMinutes(pending, pacing);
   }
   if (!opts.dryRun && queued > 0 && immediate) {
@@ -680,13 +720,26 @@ export async function autoGroupAdd(
   groupId: string | null | undefined,
   customerId: string,
   source: WhatsappGroupAddSource,
+  opts?: { customerLineId?: string | null },
 ): Promise<{ ok: boolean; reason?: string; groupName?: string }> {
   if (!groupId) return { ok: false, reason: "sin_grupo" };
   try {
     const group = await prisma.whatsappGroup.findFirst({ where: { id: groupId, companyId }, select: { name: true } });
     if (!group) return { ok: false, reason: "grupo_no_existe" };
-    const res = await enqueueGroupAdd({ companyId, groupId, customerIds: [customerId], source, immediate: true });
+    const res = await enqueueGroupAdd({
+      companyId,
+      groupId,
+      customerIds: [customerId],
+      source,
+      immediate: true,
+      ...(opts?.customerLineId !== undefined ? { customerLineId: opts.customerLineId } : {}),
+    });
     if (res.queued > 0) return { ok: true, groupName: group.name };
+    if (res.skipped.otraLinea) {
+      // El grupo es de otra línea: agregarlo desde un número que no conoce provoca bloqueos.
+      console.warn(`[wa-groups] alta omitida: el grupo «${group.name}» es de otra línea que la del cliente ${customerId} (${source}).`);
+      return { ok: false, reason: "otra_linea", groupName: group.name };
+    }
     const reason = res.skipped.yaEnGrupo || res.skipped.enCola
       ? "ya_estaba"
       : res.skipped.noContactar
@@ -725,9 +778,45 @@ export async function autoGroupAddForProducts(
       const gid = (p.whatsappGroupConfig as ProductGroupConfig | null)?.[moment];
       if (gid) groupIds.add(gid);
     }
+    if (moment === "onSale") return await autoGroupAddOnSale(companyId, [...groupIds], customerId);
     for (const gid of groupIds) await autoGroupAdd(companyId, gid, customerId, MOMENT_SOURCE[moment]);
   } catch (err) {
     console.warn("[wa-groups] alta por producto omitida:", err instanceof Error ? err.message : err);
+  }
+}
+
+/**
+ * Alta «al comprar». El grupo sale de la línea donde compró: si esa línea tiene grupo de
+ * compradores va a ese (aunque el producto no tenga grupo); si no, a los grupos del
+ * producto. La línea es la del chat de la venta cuando se conoce; si no, la del chat de
+ * WhatsApp más reciente del cliente. Sin ningún grupo marcado, todo sigue como siempre.
+ * Best-effort: nunca lanza ni frena la entrega.
+ */
+export async function autoGroupAddOnSale(
+  companyId: string,
+  productGroupIds: Array<string | null | undefined>,
+  customerId: string | null | undefined,
+  opts?: { lineId?: string | null; conversationId?: string | null },
+): Promise<void> {
+  if (!customerId) return;
+  try {
+    const fromProduct = [...new Set(productGroupIds.filter((v): v is string => Boolean(v)))];
+    const buyers = await prisma.whatsappGroup.findMany({ where: { companyId, buyersGroup: true }, select: { id: true, lineId: true } });
+    if (buyers.length === 0) {
+      for (const gid of fromProduct) await autoGroupAdd(companyId, gid, customerId, "VENTA");
+      return;
+    }
+    let lineId: string | null | undefined = opts?.lineId;
+    if (lineId === undefined && opts?.conversationId) {
+      const conv = await prisma.conversation.findFirst({ where: { id: opts.conversationId, companyId }, select: { channel: true, lineId: true } });
+      if (conv && isWhatsappChannel(conv.channel)) lineId = conv.lineId ?? null;
+    }
+    if (lineId === undefined) lineId = (await latestChatLines(companyId, [customerId])).get(customerId) ?? null;
+    for (const gid of pickSaleGroups(lineId, buyers, fromProduct)) {
+      await autoGroupAdd(companyId, gid, customerId, "VENTA", { customerLineId: lineId });
+    }
+  } catch (err) {
+    console.warn("[wa-groups] alta al comprar omitida:", err instanceof Error ? err.message : err);
   }
 }
 
@@ -792,12 +881,9 @@ async function chatForGroup(companyId: string, customerId: string, groupLineId: 
   });
 }
 
-async function noteInChat(companyId: string, customerId: string, text: string, silent = false): Promise<void> {
-  const conv = await prisma.conversation.findFirst({
-    where: { companyId, customerId, channel: waChannelWhere() },
-    orderBy: { lastMessageAt: "desc" },
-    select: { id: true },
-  });
+/** Nota en el chat del cliente. Con `groupLineId`, en el chat de la línea del grupo. */
+async function noteInChat(companyId: string, customerId: string, text: string, silent = false, groupLineId?: string | null): Promise<void> {
+  const conv = await chatForGroup(companyId, customerId, groupLineId);
   if (!conv) return;
   await recordMessage({
     companyId,
@@ -821,10 +907,13 @@ const INVITE_SOURCE = GROUP_INVITE_SOURCE;
 async function sendInviteMessage(
   companyId: string,
   customerId: string,
-  group: { name: string; inviteMessage: string | null; lineId?: string | null },
+  group: { name: string; inviteMessage: string | null; inviteLink?: string | null; lineId?: string | null },
 ): Promise<void> {
   const template = (group.inviteMessage ?? "").trim();
-  if (!template) return;
+  // Con link guardado, el link va siempre (al final si el texto no lo trae), aunque no
+  // haya mensaje propio: a quien bloquea que lo agreguen le sirve para entrar por su cuenta.
+  const link = isInviteLink(group.inviteLink) ? (group.inviteLink ?? "").trim() : "";
+  if (!template && !link) return;
   try {
     const customer = await prisma.customer.findFirst({
       where: { id: customerId, companyId },
@@ -834,18 +923,20 @@ async function sendInviteMessage(
     const conv = await chatForGroup(companyId, customerId, group.lineId);
     if (!conv) return;
     const nombre = (customer.name ?? "").trim().split(/\s+/)[0] ?? "";
-    const text = applySpintax(template)
-      .replace(/\{nombre\}/gi, nombre)
-      .replace(/\{grupo\}/gi, group.name)
-      .replace(/[^\S\n]{2,}/g, " ")
-      .replace(/[^\S\n]+([,.!?])/g, "$1")
-      .trim();
+    const text = link
+      ? buildLinkMessage(applySpintax(template), { nombre, grupo: group.name, link })
+      : applySpintax(template)
+          .replace(/\{nombre\}/gi, nombre)
+          .replace(/\{grupo\}/gi, group.name)
+          .replace(/[^\S\n]{2,}/g, " ")
+          .replace(/[^\S\n]+([,.!?])/g, "$1")
+          .trim();
     if (!text) return;
     // «companion»: acompaña a la tarjeta de WhatsApp; su fallo no cambia el estado del miembro.
     await sendHumanReply(companyId, conv.id, text, { source: INVITE_SOURCE, sourceData: { companion: "1" } });
   } catch (err) {
     console.warn(`[wa-groups] mensaje de invitación falló (cliente ${customerId}): ${err instanceof Error ? err.message : err}`);
-    void noteInChat(companyId, customerId, `👥 No se pudo enviar tu mensaje de invitación al grupo «${group.name}».`, true);
+    void noteInChat(companyId, customerId, `👥 No se pudo enviar tu mensaje de invitación al grupo «${group.name}».`, true, group.lineId);
   }
 }
 
@@ -885,7 +976,7 @@ async function sendInviteLink(
 export async function markInviteLinkFailed(companyId: string, customerId: string, groupId?: string | null): Promise<number> {
   const rows = await prisma.whatsappGroupMember.findMany({
     where: { companyId, customerId, status: "INVITADO", lastResult: LINK_SENT, ...(groupId ? { groupId } : {}) },
-    select: { id: true, groupId: true, group: { select: { name: true } } },
+    select: { id: true, groupId: true, group: { select: { name: true, lineId: true } } },
   });
   let changed = 0;
   for (const row of rows) {
@@ -901,6 +992,7 @@ export async function markInviteLinkFailed(companyId: string, customerId: string
       customerId,
       `👥 No se pudo entregar la invitación al grupo «${row.group.name}». Puedes reintentarla en Canales → WhatsApp → Grupos.`,
       true,
+      row.group.lineId,
     );
   }
   return changed;
@@ -947,6 +1039,7 @@ function groupInfoData(info: SmsToolsGroupInfo): Prisma.WhatsappGroupUpdateInput
   return {
     participantCount: info.participantCount,
     isAdmin: info.isAdmin,
+    ...(info.isAdmin ? { notAdminNotifiedAt: null } : {}),
     announce: info.announce,
     participants: info.participants as unknown as Prisma.InputJsonValue,
     infoSyncedAt: new Date(),
@@ -964,7 +1057,7 @@ async function settleParticipants(groupId: string, info: SmsToolsGroupInfo) {
   // Invitados que ya entraron: se anota en su chat (sin moverlo en la lista).
   const accepted = await prisma.whatsappGroupMember.findMany({
     where: { groupId, status: "INVITADO", phone: { in: phones } },
-    select: { companyId: true, customerId: true, group: { select: { name: true } } },
+    select: { companyId: true, customerId: true, group: { select: { name: true, lineId: true } } },
   });
   const [already, joined] = await Promise.all([
     prisma.whatsappGroupMember.updateMany({
@@ -977,17 +1070,71 @@ async function settleParticipants(groupId: string, info: SmsToolsGroupInfo) {
     }),
   ]);
   for (const m of accepted) {
-    void noteInChat(m.companyId, m.customerId, `👥 Aceptó la invitación y entró al grupo «${m.group.name}».`, true);
+    void noteInChat(m.companyId, m.customerId, `👥 Aceptó la invitación y entró al grupo «${m.group.name}».`, true, m.group.lineId);
   }
   return { already: already.count, joined: joined.count };
 }
 
-async function pauseGroup(group: { id: string; companyId: string; name: string }, reason: string): Promise<void> {
+async function pauseGroup(group: { id: string; companyId: string; name: string; lineId?: string | null }, reason: string): Promise<void> {
   await prisma.whatsappGroup.update({ where: { id: group.id }, data: { pausedReason: reason, pausedAt: new Date() } });
   emitMembersChanged(group.companyId, group.id);
   void notifyOwner(
     group.companyId,
-    `⚠️ *Grupo de WhatsApp en pausa*\nNo se pudo agregar clientes al grupo «${group.name}».\n${reason}\nCuando lo corrijas, reanúdalo en Canales → WhatsApp → Grupos.`,
+    `⚠️ *Grupo de WhatsApp en pausa*\nNo se pudo agregar clientes al grupo «${group.name}»${await lineSuffix(group.companyId, group.lineId)}.\n${reason}\nCuando lo corrijas, reanúdalo en Canales → WhatsApp → Grupos.`,
+    { lineId: group.lineId ?? null },
+  ).catch(() => undefined);
+}
+
+/** « (Línea 3)» para los avisos al dueño. Vacío si el negocio no usa líneas adicionales. */
+async function lineSuffix(companyId: string, lineId: string | null | undefined): Promise<string> {
+  if (!(await companyHasLines(companyId))) return "";
+  const label = lineId ? ((await getLine(companyId, lineId))?.label ?? "Línea quitada") : MAIN_LINE_LABEL;
+  return ` (${label})`;
+}
+
+/**
+ * Aviso de grupo casi lleno: una sola vez al llegar al umbral, con la línea y el nombre.
+ * Se rearma si el grupo vuelve a bajar. Nunca lanza.
+ */
+async function checkNearFull(group: {
+  id: string;
+  companyId: string;
+  name: string;
+  lineId: string | null;
+  participantCount: number | null;
+  nearFullNotifiedAt: Date | null;
+}): Promise<void> {
+  try {
+    const step = nearFullStep(group.participantCount, group.nearFullNotifiedAt);
+    if (!step) return;
+    if (step === "rearm") {
+      await prisma.whatsappGroup.update({ where: { id: group.id }, data: { nearFullNotifiedAt: null } });
+      return;
+    }
+    // Marca atómica: dos pasadas a la vez no avisan dos veces.
+    const marked = await prisma.whatsappGroup.updateMany({ where: { id: group.id, nearFullNotifiedAt: null }, data: { nearFullNotifiedAt: new Date() } });
+    if (marked.count === 0) return;
+    await notifyOwner(
+      group.companyId,
+      `⚠️ *Grupo de WhatsApp casi lleno*\nEl grupo «${group.name}»${await lineSuffix(group.companyId, group.lineId)} ya tiene ${group.participantCount} participantes. WhatsApp deja de aceptar gente al llegar a ${GROUP_MAX_PARTICIPANTS.toLocaleString("en-US")}.\nPrepara un grupo nuevo y guárdalo en Canales → WhatsApp → Grupos.`,
+      { lineId: group.lineId },
+    );
+  } catch (err) {
+    console.warn(`[wa-groups] aviso de grupo casi lleno falló (grupo ${group.id}): ${err instanceof Error ? err.message : err}`);
+  }
+}
+
+/**
+ * La cuenta dejó de ser admin pero el grupo tiene link: la cola sigue por el link. El
+ * dueño recibe un solo aviso (se rearma cuando la cuenta vuelve a ser admin).
+ */
+async function noteNotAdmin(group: { id: string; companyId: string; name: string; lineId?: string | null }): Promise<void> {
+  const marked = await prisma.whatsappGroup.updateMany({ where: { id: group.id, notAdminNotifiedAt: null }, data: { notAdminNotifiedAt: new Date() } });
+  if (marked.count === 0) return;
+  void notifyOwner(
+    group.companyId,
+    `⚠️ *Grupo de WhatsApp sin administrador*\nTu número ya no es administrador del grupo «${group.name}»${await lineSuffix(group.companyId, group.lineId)}: no puede agregar participantes.\nMientras tanto, cada cliente recibe el link de invitación por su chat. Vuelve a hacerlo administrador para agregarlos directo.`,
+    { lineId: group.lineId ?? null },
   ).catch(() => undefined);
 }
 
@@ -1005,11 +1152,11 @@ async function backoffGroup(groupId: string): Promise<void> {
  * Devuelve false si el grupo no puede recibir altas ahora.
  */
 async function precheckGroup(
-  group: { id: string; companyId: string; name: string; gid: string },
+  group: { id: string; companyId: string; name: string; gid: string; inviteLink?: string | null; lineId?: string | null },
   creds: Creds,
   checked: Set<string>,
   lineId: string | null = null,
-): Promise<boolean> {
+): Promise<boolean | "link"> {
   if (checked.has(group.id)) return true;
   let info: SmsToolsGroupInfo | null;
   try {
@@ -1033,12 +1180,19 @@ async function precheckGroup(
     await pauseGroup(group, "SMS Tools no encontró el grupo. Puede que ya no exista o que tu número ya no esté en él.");
     return false;
   }
-  await prisma.whatsappGroup.update({ where: { id: group.id }, data: groupInfoData(info) });
+  await checkNearFull(await prisma.whatsappGroup.update({ where: { id: group.id }, data: groupInfoData(info) }));
   if (info.suspended) {
     await pauseGroup(group, "WhatsApp suspendió este grupo: no se puede agregar a nadie.");
     return false;
   }
   if (!info.isAdmin) {
+    // Con link guardado la cola no se detiene: cada cliente recibe el link por su chat.
+    if (isInviteLink(group.inviteLink)) {
+      await noteNotAdmin(group);
+      const done = await settleParticipants(group.id, info);
+      if (done.already + done.joined > 0) emitMembersChanged(group.companyId, group.id);
+      return "link";
+    }
     await pauseGroup(group, "Tu número no es administrador de este grupo: no puede agregar participantes.");
     return false;
   }
@@ -1081,10 +1235,12 @@ async function dispatchNext(
             next.customerId,
             `👥 No se pudo invitar al grupo «${group.name}»: su número está oculto y el grupo no tiene guardado el link de invitación (Canales → WhatsApp → Grupos).`,
             true,
+            group.lineId,
           );
         }
         continue;
       }
+      if (await holdLinkAfterSale(next, now)) continue;
       const claimHidden = await prisma.whatsappGroupMember.updateMany({
         where: { id: next.id, status: "PENDIENTE" },
         data: { status: "PROCESANDO", claimedAt: now },
@@ -1094,10 +1250,22 @@ async function dispatchNext(
       return true;
     }
 
-    if (!(await precheckGroup(group, creds, checked, lineId))) {
+    const pre = await precheckGroup(group, creds, checked, lineId);
+    if (!pre) {
       // Si la consulta previa detuvo la cuenta entera, no se sigue con otro grupo.
       if (await loadGroupPause(companyId, lineId)) return false;
       continue;
+    }
+    if (pre === "link") {
+      // La cuenta no es admin: no se llama a groupadd; sale el link y ocupa su turno.
+      if (await holdLinkAfterSale(next, now)) continue;
+      const claimLink = await prisma.whatsappGroupMember.updateMany({
+        where: { id: next.id, status: "PENDIENTE" },
+        data: { status: "PROCESANDO", claimedAt: now },
+      });
+      if (claimLink.count === 0) continue;
+      await settleByLink(companyId, next, group, null, "not_admin");
+      return true;
     }
 
     // Reclamo atómico: si la consulta previa ya lo resolvió (o alguien lo canceló), sigue otro.
@@ -1172,7 +1340,7 @@ async function dispatchNext(
               : status === "EN_ESPERA"
                 ? `👥 No se pudo agregar al grupo «${group.name}»: salió del grupo hace poco.`
                 : `👥 No se pudo agregar al grupo «${group.name}» (${raw}).`;
-      if (text) await noteInChat(companyId, next.customerId, text, !next.immediate);
+      if (text) await noteInChat(companyId, next.customerId, text, !next.immediate, group.lineId);
     }
     // Mensaje propio del negocio: una sola vez por persona y grupo (no en reintentos
     // de alguien a quien ya se le envió la invitación).
@@ -1235,7 +1403,14 @@ async function nextInQueue(companyId: string, now: Date, lane?: { lineId: string
 }
 
 /** Resuelve una fila por el camino del link (número oculto o invitación fallida). */
-async function settleByLink(companyId: string, next: QueueRow, group: QueueRow["group"], code: number | null = null): Promise<void> {
+async function settleByLink(
+  companyId: string,
+  next: QueueRow,
+  group: QueueRow["group"],
+  code: number | null = null,
+  why: "hidden" | "not_admin" = "hidden",
+): Promise<void> {
+  const cause = why === "not_admin" ? "la línea no es administradora del grupo" : "su número está oculto";
   const result = await sendInviteLink(companyId, next.customerId, group);
   const sent = result === LINK_SENT;
   await prisma.whatsappGroupMember.update({
@@ -1252,11 +1427,23 @@ async function settleByLink(companyId: string, next: QueueRow, group: QueueRow["
   });
   emitMembersChanged(companyId, group.id);
   const text = sent
-    ? `👥 Invitación al grupo «${group.name}» enviada por mensaje con el link (su número está oculto y no se puede agregar directo).`
+    ? `👥 Invitación al grupo «${group.name}» enviada por mensaje con el link (${cause} y no se puede agregar directo).`
     : result === NO_INVITE_LINK
-      ? `👥 No se pudo invitar al grupo «${group.name}»: su número está oculto y el grupo no tiene guardado el link de invitación (Canales → WhatsApp → Grupos).`
+      ? `👥 No se pudo invitar al grupo «${group.name}»: ${cause} y el grupo no tiene guardado el link de invitación (Canales → WhatsApp → Grupos).`
       : `👥 No se pudo enviar la invitación al grupo «${group.name}».`;
-  await noteInChat(companyId, next.customerId, text, true);
+  await noteInChat(companyId, next.customerId, text, true, group.lineId);
+}
+
+/**
+ * El link de una venta recién hecha no debe llegar antes que la entrega: se aparta la
+ * fila un par de minutos (no gasta turno). true = se apartó y hay que seguir con otra.
+ */
+async function holdLinkAfterSale(next: QueueRow, now: Date): Promise<boolean> {
+  if (next.source !== "VENTA") return false;
+  const readyAt = next.createdAt.getTime() + LINK_AFTER_SALE_MS;
+  if (now.getTime() >= readyAt) return false;
+  await prisma.whatsappGroupMember.updateMany({ where: { id: next.id, status: "PENDIENTE" }, data: { nextAttemptAt: new Date(readyAt) } });
+  return true;
 }
 
 /**

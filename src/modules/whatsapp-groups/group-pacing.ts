@@ -223,3 +223,39 @@ export function buildLinkMessage(template: string | null | undefined, vars: { no
     .replace(/[^\S\n]+([,.!?])/g, "$1")
     .trim();
 }
+
+// ---------------------------------------------------------------------------
+// Grupo de compradores por línea y aviso de grupo casi lleno
+// ---------------------------------------------------------------------------
+
+/** WhatsApp deja de aceptar participantes al llegar a este número. */
+export const GROUP_MAX_PARTICIPANTS = 1024;
+/** Desde aquí se avisa al dueño que el grupo está por llenarse. */
+export const GROUP_NEAR_FULL = 980;
+/** Si el grupo baja de aquí, el aviso se rearma. */
+export const GROUP_NEAR_FULL_REARM = 960;
+
+/**
+ * Grupos a los que entra quien compra. Si la línea donde compró tiene grupo de
+ * compradores, va a ese y solo a ese; si no, a los del producto, como siempre.
+ * `lineId` null = línea principal. Puro.
+ */
+export function pickSaleGroups(
+  lineId: string | null,
+  buyersGroups: Array<{ id: string; lineId: string | null }>,
+  productGroupIds: string[],
+): string[] {
+  const own = buyersGroups.find((g) => (g.lineId ?? null) === (lineId ?? null));
+  return own ? [own.id] : [...new Set(productGroupIds.filter(Boolean))];
+}
+
+/**
+ * Qué hacer con el aviso de grupo casi lleno según el conteo: «notify» una sola vez al
+ * llegar al umbral, «rearm» cuando baja lo suficiente, null = nada. Puro.
+ */
+export function nearFullStep(count: number | null | undefined, notifiedAt: Date | null | undefined): "notify" | "rearm" | null {
+  if (typeof count !== "number") return null;
+  if (count >= GROUP_NEAR_FULL) return notifiedAt ? null : "notify";
+  if (count < GROUP_NEAR_FULL_REARM && notifiedAt) return "rearm";
+  return null;
+}

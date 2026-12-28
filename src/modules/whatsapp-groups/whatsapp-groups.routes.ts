@@ -11,6 +11,7 @@ import {
   savePacingController,
   saveInviteMessageController,
   saveInviteLinkController,
+  setBuyersGroupController,
   resumeAccountController,
   groupReadController,
   groupSendController,
@@ -38,6 +39,7 @@ import {
   groupPacingSchema,
   groupInviteMessageSchema,
   groupInviteLinkSchema,
+  groupBuyersSchema,
   groupSendSchema,
   groupStarSchema,
   listMembersQuery,
@@ -71,6 +73,8 @@ router.put(
   validate({ params: groupIdParams, body: groupInviteLinkSchema }),
   asyncHandler(saveInviteLinkController),
 );
+// Grupo de compradores de su línea: quien compra por esa línea entra a este grupo.
+router.put("/:id/buyers", validate({ params: groupIdParams, body: groupBuyersSchema }), asyncHandler(setBuyersGroupController));
 router.post("/:id/resume", validate({ params: groupIdParams }), asyncHandler(resumeGroupController));
 
 // Miembros y cola.

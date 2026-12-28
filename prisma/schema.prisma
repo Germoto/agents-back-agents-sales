@@ -2849,6 +2849,12 @@ model WhatsappGroup {
   // Link de invitación del grupo (https://chat.whatsapp.com/…) que pega el dueño: se envía
   // por mensaje a los clientes con número oculto, que no se pueden agregar por la API.
   inviteLink         String?
+  // Grupo de compradores de su línea: quien compra por esa línea entra aquí, antes que al
+  // grupo del producto. Uno por línea (lineId null = principal). Apagado por defecto.
+  buyersGroup        Boolean                @default(false)
+  // Avisos al dueño que salen una sola vez: grupo casi lleno y cuenta sin admin.
+  nearFullNotifiedAt DateTime?
+  notAdminNotifiedAt DateTime?
   // --- Chat del grupo (apagado por defecto). Encendido = el grupo está vigilado
   // en el gateway y sus mensajes llegan por webhook. Sin historial previo.
   chatEnabled        Boolean                @default(false)

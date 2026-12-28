@@ -76,6 +76,9 @@ export const groupInviteMessageSchema = z.object({
 });
 
 // Link de invitación del grupo ("" o null = quitarlo). El formato lo valida el servicio.
+// Grupo de compradores de su línea (uno por línea).
+export const groupBuyersSchema = z.object({ enabled: z.boolean() });
+
 export const groupInviteLinkSchema = z.object({
   link: z.string().trim().max(200).nullable(),
 });

@@ -121,7 +121,7 @@ import {
 } from "../shipping/shipping-config";
 import { searchAgencies, courierLabel } from "../shipping/agency-search";
 import { resolveOrderShipping, resolvePaymentModeChoice, type OrderPayMode } from "../shipping/order-shipping-resolver";
-import { autoGroupAdd } from "../whatsapp-groups/whatsapp-groups.service";
+import { autoGroupAdd, autoGroupAddOnSale } from "../whatsapp-groups/whatsapp-groups.service";
 import { orderDueFor, applyOrderPayment, acceptsAmount, moneyOf, type OrderDue } from "../orders/order-money";
 import { candidatesText, reopenIfLateExpired, resolvePaymentOrder, type PayCandidate } from "../orders/payment-target";
 
@@ -2038,7 +2038,8 @@ export async function assignAndBuildDelivery(
         }
       }
       // Grupo de WhatsApp «al comprar»: se encola y se intenta en segundo plano.
-      void autoGroupAdd(opts.companyId, find(pid)?.whatsappGroupConfig?.onSale, opts.customerId, "VENTA");
+      // Con grupo de compradores en la línea del chat, entra a ese antes que al del producto.
+      void autoGroupAddOnSale(opts.companyId, [find(pid)?.whatsappGroupConfig?.onSale], opts.customerId, { conversationId: opts.conversationId ?? null });
     }
   }
 
@@ -5797,6 +5798,7 @@ export async function executeTool(
           no_contactar: "el cliente pidió no ser contactado",
           salio_del_grupo: "el cliente salió de ese grupo hace poco y no se le vuelve a agregar",
           sin_whatsapp: "este chat no es de WhatsApp",
+          otra_linea: "ese grupo lo administra otro número del negocio, no el de este chat",
         };
         return JSON.stringify({ ok: false, error: `No se pudo agregar al grupo: ${why[r.reason ?? ""] ?? "no está disponible ahora"}. No lo prometas; sigue la conversación normalmente.` });
       }

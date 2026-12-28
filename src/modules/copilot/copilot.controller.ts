@@ -131,6 +131,7 @@ import {
   resumeGroup,
   retryMembers as retryGroupMembers,
   saveGroup,
+  setBuyersGroup,
   saveGroupPacing,
   saveInviteMessage,
   saveInviteLink,
@@ -139,6 +140,7 @@ import {
   loadGroupPacing,
   DEFAULT_GROUP_PACING,
   GROUP_PACING_LIMITS,
+  GROUP_NEAR_FULL,
 } from "../whatsapp-groups/whatsapp-groups.service";
 import { getCallSettings, setCallRejection } from "../whatsapp-config/whatsapp-config.service";
 import { waGroupsByCustomer } from "../whatsapp-groups/customer-groups";
@@ -2075,11 +2077,14 @@ export const TOOLS: ToolDefinition[] = [
     function: {
       name: "ver_grupos_whatsapp",
       description:
-        "GRUPOS DE WHATSAPP (Canales → WhatsApp → Grupos; solo con SMS Tools): muestra los grupos GUARDADOS del negocio con sus contadores (agregados, invitados, pendientes, en espera, fallidos), el estado de la cola (minutos estimados, si está PAUSADA y por qué), el RITMO de altas del negocio (`ritmo`: minutos entre altas, tope por día y horario), lo ya usado (`usado`: altas en las últimas 24 h y hora de la última), si las altas del negocio están EN PAUSA (`altasEnPausa`: bloqueo de 24 h tras un rechazo de WhatsApp, o cuenta desconectada), el link de invitación de cada grupo (`linkInvitacion`) y el total en cola con su tiempo estimado (`cola`), y, con traerDeLaCuenta=true, TODOS los grupos de la cuenta de WhatsApp para elegir cuál guardar. Cada grupo indica además si tiene el CHAT encendido (chat), si la cuenta es admin, si es solo-admins, el último mensaje y los mensajes sin leer. FlowApp trabaja sobre grupos ya existentes: no crea grupos. Para agregar o sacar gente la cuenta de WhatsApp debe ser ADMIN del grupo. Solo lectura.",
+        "GRUPOS DE WHATSAPP (Canales → WhatsApp → Grupos; solo con SMS Tools): muestra los grupos GUARDADOS del negocio con sus contadores (agregados, invitados, pendientes, en espera, fallidos), el estado de la cola (minutos estimados, si está PAUSADA y por qué), el RITMO de altas del negocio (`ritmo`: minutos entre altas, tope por día y horario), lo ya usado (`usado`: altas en las últimas 24 h y hora de la última; con líneas adicionales estos datos de arriba son de la línea PRINCIPAL y `lineas` trae lo mismo de cada línea adicional), si las altas del negocio están EN PAUSA (`altasEnPausa`: bloqueo de 24 h tras un rechazo de WhatsApp, o cuenta desconectada), el link de invitación de cada grupo (`linkInvitacion`) y el total en cola con su tiempo estimado (`cola`), y, con traerDeLaCuenta=true, TODOS los grupos de la cuenta de WhatsApp para elegir cuál guardar. Con líneas adicionales cada grupo indica su `linea` (el número que lo administra y agrega) y si es el GRUPO DE COMPRADORES de esa línea (`grupoDeCompradores`); `casiLleno` aparece desde 980 participantes (WhatsApp corta en 1,024). Cada grupo indica además si tiene el CHAT encendido (chat), si la cuenta es admin, si es solo-admins, el último mensaje y los mensajes sin leer. FlowApp trabaja sobre grupos ya existentes: no crea grupos. Para agregar o sacar gente la cuenta de WhatsApp debe ser ADMIN del grupo. Solo lectura.",
       parameters: {
         type: "object",
         additionalProperties: false,
-        properties: { traerDeLaCuenta: { type: "boolean", description: "true = consulta en vivo los grupos de la cuenta de WhatsApp" } },
+        properties: {
+          traerDeLaCuenta: { type: "boolean", description: "true = consulta en vivo los grupos de la cuenta de WhatsApp (con `linea`, los de la cuenta de esa línea; sin ella, la principal)" },
+          linea: { type: "string", description: "muestra solo los grupos de esa línea (nombre de ver_lineas_whatsapp o 'principal'). Omitida = todos" },
+        },
       },
     },
   },
@@ -2088,7 +2093,7 @@ export const TOOLS: ToolDefinition[] = [
     function: {
       name: "guardar_grupo_whatsapp",
       description:
-        "Guarda un grupo de la cuenta de WhatsApp en la lista del negocio (para poder usarlo en productos, flujos, el agente y lotes), lo QUITA de la lista (quitar=true: borra su registro de miembros en FlowApp, NO saca a nadie del grupo real) REANUDA su cola pausada (reanudar=true, tras corregir la causa: p. ej. hacer admin a la cuenta) o ENCIENDE / APAGA el «Chat del grupo» de un grupo ya guardado (chat=true/false: con el chat encendido FlowApp empieza a recibir y guardar los mensajes de ese grupo desde ese momento, sin historial anterior, y se puede leer y escribir con leer_chat_grupo / enviar_mensaje_grupo; el bot nunca responde en grupos). `grupo` = nombre o gid tal como sale en ver_grupos_whatsapp. Confirma con el dueño antes de quitar.",
+        "Guarda un grupo de la cuenta de WhatsApp en la lista del negocio (para poder usarlo en productos, flujos, el agente y lotes), lo QUITA de la lista (quitar=true: borra su registro de miembros en FlowApp, NO saca a nadie del grupo real) REANUDA su cola pausada (reanudar=true, tras corregir la causa: p. ej. hacer admin a la cuenta) o ENCIENDE / APAGA el «Chat del grupo» de un grupo ya guardado (chat=true/false: con el chat encendido FlowApp empieza a recibir y guardar los mensajes de ese grupo desde ese momento, sin historial anterior, y se puede leer y escribir con leer_chat_grupo / enviar_mensaje_grupo; el bot nunca responde en grupos). `grupo` = nombre o gid tal como sale en ver_grupos_whatsapp. LÍNEAS: con `linea` el grupo se busca y se guarda en la cuenta de ESA línea (su número debe estar en el grupo y ser admin); el grupo queda atado a esa línea y solo ese número agrega gente. grupoDeCompradores=true lo marca como GRUPO DE COMPRADORES de su línea: todo el que compra por esa línea entra a este grupo, antes que al grupo del producto (que queda de respaldo para las líneas sin grupo de compradores); uno por línea (al marcar uno se desmarca el anterior), false lo desmarca; vale también para la principal y para negocios sin líneas adicionales. Confirma con el dueño antes de quitar.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -2098,6 +2103,8 @@ export const TOOLS: ToolDefinition[] = [
           quitar: { type: "boolean" },
           reanudar: { type: "boolean" },
           chat: { type: "boolean", description: "true enciende el chat del grupo, false lo apaga (el grupo debe estar guardado)" },
+          linea: { type: "string", description: "línea de WhatsApp dueña del grupo: su nombre tal como sale en ver_lineas_whatsapp, o 'principal'. Solo en negocios con líneas adicionales; omitida = cualquier línea (o la principal al guardar un grupo nuevo o al tocar el ritmo)" },
+          grupoDeCompradores: { type: "boolean", description: "true = quien compra por la línea de este grupo entra aquí (uno por línea); false lo desmarca" },
         },
       },
     },
@@ -2107,7 +2114,7 @@ export const TOOLS: ToolDefinition[] = [
     function: {
       name: "agregar_a_grupo_whatsapp",
       description:
-        "AGREGA UN cliente a un grupo GUARDADO de WhatsApp. Por aquí es DE A UN cliente por llamada. Si el dueño pide agregar a muchos, dile que lo haga desde el CRM (botón 👥 de la tarjeta o «+ Grupo» en la selección múltiple, hasta 100 por vez: entran al final de la cola y salen de a uno, así que un lote tarda días) o que deje el alta automática por producto; NO encadenes muchas llamadas por tu cuenta. No se agrega a visitantes del chat web, a clientes en «No contactar», a quien SALIÓ del grupo ni a quien ya está o ya espera en la cola. Pasa por la cola del negocio, que agrega DE A UNO con minutos de espera entre altas, tope diario y horario (configurar_ritmo_grupos): sale al momento solo si ya pasó la espera desde la última alta y, si no, espera su turno (minutosEstimados). A un cliente con el número oculto se le envía el link del grupo por mensaje (si el grupo lo tiene guardado). Muchos clientes reciben una INVITACIÓN en vez de entrar directo (su privacidad): cuenta como hecho. Requiere confirmación del dueño.",
+        "AGREGA UN cliente a un grupo GUARDADO de WhatsApp. Por aquí es DE A UN cliente por llamada. Si el dueño pide agregar a muchos, dile que lo haga desde el CRM (botón 👥 de la tarjeta o «+ Grupo» en la selección múltiple, hasta 100 por vez: entran al final de la cola y salen de a uno, así que un lote tarda días) o que deje el alta automática por producto; NO encadenes muchas llamadas por tu cuenta. No se agrega a visitantes del chat web, a clientes en «No contactar», a quien SALIÓ del grupo ni a quien ya está o ya espera en la cola. Con líneas adicionales solo entra a un grupo de la MISMA línea de su chat (si no, sale omitido como `otraLinea`: agregarlo desde un número que no conoce provoca bloqueos). Pasa por la cola del número que administra el grupo, que agrega DE A UNO con minutos de espera entre altas, tope diario y horario (configurar_ritmo_grupos): sale al momento solo si ya pasó la espera desde la última alta y, si no, espera su turno (minutosEstimados). A un cliente con el número oculto se le envía el link del grupo por mensaje (si el grupo lo tiene guardado). Muchos clientes reciben una INVITACIÓN en vez de entrar directo (su privacidad): cuenta como hecho. Requiere confirmación del dueño.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -2115,6 +2122,7 @@ export const TOOLS: ToolDefinition[] = [
         properties: {
           grupo: { type: "string", description: "nombre o id del grupo guardado (ver_grupos_whatsapp)" },
           cliente: { type: "string", description: "teléfono o id de UN cliente" },
+          linea: { type: "string", description: "línea de WhatsApp dueña del grupo: su nombre tal como sale en ver_lineas_whatsapp, o 'principal'. Solo en negocios con líneas adicionales; omitida = cualquier línea (o la principal al guardar un grupo nuevo o al tocar el ritmo)" },
           soloContar: { type: "boolean", description: "true = solo revisa si entraría (u omitido y por qué), no lo agrega" },
         },
       },
@@ -2125,7 +2133,7 @@ export const TOOLS: ToolDefinition[] = [
     function: {
       name: "configurar_mensaje_invitacion_grupo",
       description:
-        "Guarda o apaga el MENSAJE QUE ACOMPAÑA LA INVITACIÓN de un grupo guardado de WhatsApp (Canales → WhatsApp → Grupos → tarjeta del grupo). Contexto: cuando la privacidad de una persona no deja agregarla directo, WhatsApp le envía por privado su tarjeta «Te invitaron al grupo»; esa tarjeta la arma WhatsApp y su texto NO se puede cambiar. Con este mensaje, FlowApp envía ADEMÁS un texto del negocio por el chat justo después de la invitación (queda en la conversación, lleva la firma). Solo se envía a quien quedó INVITADO, una sola vez por persona y grupo; nunca a quien entró directo ni a clientes en «No contactar». Sale al ritmo de la cola de altas. Variables: {nombre} (primer nombre) y {grupo}; admite variantes {Hola|Buenas} (recomiéndalas: es un mensaje repetido a muchas personas). Máximo 1000 caracteres. apagar=true lo quita (no se envía nada extra). APAGADO de fábrica. Es un mensaje saliente más por invitado: muéstrale el texto al dueño y guárdalo SOLO tras su confirmación (confirmar=true). Sin mensaje ni apagar, muestra el actual.",
+        "Guarda o apaga el MENSAJE QUE ACOMPAÑA LA INVITACIÓN de un grupo guardado de WhatsApp (Canales → WhatsApp → Grupos → tarjeta del grupo). Contexto: cuando la privacidad de una persona no deja agregarla directo, WhatsApp le envía por privado su tarjeta «Te invitaron al grupo»; esa tarjeta la arma WhatsApp y su texto NO se puede cambiar. Con este mensaje, FlowApp envía ADEMÁS un texto del negocio por el chat justo después de la invitación (queda en la conversación, lleva la firma). Solo se envía a quien quedó INVITADO, una sola vez por persona y grupo; nunca a quien entró directo ni a clientes en «No contactar». Sale al ritmo de la cola de altas. Variables: {nombre} (primer nombre) y {grupo}; admite variantes {Hola|Buenas} (recomiéndalas: es un mensaje repetido a muchas personas). Máximo 1000 caracteres. Si el grupo tiene LINK guardado, el link va al final de este mensaje (o donde pongas {link}); con link guardado y sin mensaje propio, al invitado le llega un texto de fábrica con el link. apagar=true quita el mensaje (sin link guardado no se envía nada extra). APAGADO de fábrica. Es un mensaje saliente más por invitado: muéstrale el texto al dueño y guárdalo SOLO tras su confirmación (confirmar=true). Sin mensaje ni apagar, muestra el actual.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -2135,6 +2143,7 @@ export const TOOLS: ToolDefinition[] = [
           apagar: { type: "boolean", description: "true = quitar el mensaje (no se envía nada extra)" },
           link: { type: "string", description: "LINK DE INVITACIÓN del grupo (https://chat.whatsapp.com/…) que el dueño copia desde WhatsApp → info del grupo → «Enlace de invitación»; '' lo quita. Se guarda sin pedir confirmar. Sirve para invitar POR MENSAJE a los clientes con número oculto, que no se pueden agregar directo: reciben el mensaje de invitación con el link (variable {link}; si el mensaje no la trae, el link va al final; sin mensaje propio se usa uno de fábrica)." },
           confirmar: { type: "boolean", description: "true solo después de que el dueño aprobó el texto" },
+          linea: { type: "string", description: "línea de WhatsApp dueña del grupo: su nombre tal como sale en ver_lineas_whatsapp, o 'principal'. Solo en negocios con líneas adicionales; omitida = cualquier línea (o la principal al guardar un grupo nuevo o al tocar el ritmo)" },
         },
         required: ["grupo"],
       },
@@ -2215,7 +2224,7 @@ export const TOOLS: ToolDefinition[] = [
     function: {
       name: "configurar_ritmo_grupos",
       description:
-        "Cambia el RITMO con que FlowApp agrega clientes a los grupos de WhatsApp (Canales → WhatsApp → Grupos → «Ritmo de altas»). Es UNO por negocio y lo comparten todos los grupos y todas las vías (venta, cobro, flujo, agente, chat, CRM, Copiloto), porque lo que WhatsApp bloquea es el número. Ajustes: minutosEntreAltas (15 a 240; de fábrica 30), porDia (1 a 60 en las últimas 24 h; de fábrica 30) y horario de altas horaDesde/horaHasta en hora local (de fábrica 8 a 21; 0 y 24 = todo el día). La cola suelta UNA alta por vez, con un pequeño azar, y NUNCA lo acumulado de golpe. Bajar los minutos, subir el tope o ampliar el horario AUMENTA el riesgo de bloqueo: adviérteselo al dueño, muéstrale los valores actuales y los nuevos y cámbialo SOLO tras su confirmación explícita (confirmar=true). restablecer=true vuelve a los valores de fábrica. Sin confirmar=true solo muestra el ritmo actual.",
+        "Cambia el RITMO con que FlowApp agrega clientes a los grupos de WhatsApp (Canales → WhatsApp → Grupos → «Ritmo de altas»). Es UNO por NÚMERO: sin líneas adicionales es el del negocio; con líneas, la principal y cada línea tienen el suyo (parámetro `linea`; omitida = la principal) y una línea sin ritmo propio usa los valores de fábrica. Lo comparten todos los grupos de ese número y todas las vías (venta, cobro, flujo, agente, chat, CRM, Copiloto), porque lo que WhatsApp bloquea es el número. Si una línea cae, su cola espera: nunca pasa a otra línea. Ajustes: minutosEntreAltas (15 a 240; de fábrica 30), porDia (1 a 60 en las últimas 24 h; de fábrica 30) y horario de altas horaDesde/horaHasta en hora local (de fábrica 8 a 21; 0 y 24 = todo el día). La cola suelta UNA alta por vez, con un pequeño azar, y NUNCA lo acumulado de golpe. Bajar los minutos, subir el tope o ampliar el horario AUMENTA el riesgo de bloqueo: adviérteselo al dueño, muéstrale los valores actuales y los nuevos y cámbialo SOLO tras su confirmación explícita (confirmar=true). restablecer=true vuelve a los valores de fábrica. Sin confirmar=true solo muestra el ritmo actual.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -2225,6 +2234,7 @@ export const TOOLS: ToolDefinition[] = [
           horaDesde: { type: "number", description: "hora local desde la que se agrega (0-23)" },
           horaHasta: { type: "number", description: "hora local hasta la que se agrega (1-24)" },
           restablecer: { type: "boolean", description: "true = volver a 30 minutos, 30 por día, de 8 a 21" },
+          linea: { type: "string", description: "línea de WhatsApp dueña del grupo: su nombre tal como sale en ver_lineas_whatsapp, o 'principal'. Solo en negocios con líneas adicionales; omitida = cualquier línea (o la principal al guardar un grupo nuevo o al tocar el ritmo)" },
           confirmar: { type: "boolean", description: "true solo después de que el dueño confirmó los valores" },
         },
       },
@@ -2242,6 +2252,7 @@ export const TOOLS: ToolDefinition[] = [
         required: ["grupo"],
         properties: {
           grupo: { type: "string", description: "nombre o id del grupo guardado" },
+          linea: { type: "string", description: "línea de WhatsApp dueña del grupo: su nombre tal como sale en ver_lineas_whatsapp, o 'principal'. Solo en negocios con líneas adicionales; omitida = cualquier línea (o la principal al guardar un grupo nuevo o al tocar el ritmo)" },
           filtro: { type: "string", enum: ["agregados", "invitados", "pendientes", "enEspera", "fallidos", "cancelados"] },
           buscar: { type: "string", description: "nombre o teléfono" },
           pagina: { type: "number" },
@@ -3164,8 +3175,22 @@ async function describeCrmToolConfig(companyId: string, raw: unknown) {
 // ---------------------------------------------------------------------------
 type SavedGroupRef = { id: string; gid: string; name: string };
 
-async function savedGroupRefs(companyId: string): Promise<SavedGroupRef[]> {
-  return prisma.whatsappGroup.findMany({ where: { companyId }, select: { id: true, gid: true, name: true }, orderBy: { name: "asc" } });
+/** Grupos guardados. Con `lane` (null = principal, id = línea adicional), solo los de esa línea. */
+async function savedGroupRefs(companyId: string, lane?: string | null): Promise<SavedGroupRef[]> {
+  return prisma.whatsappGroup.findMany({
+    where: { companyId, ...(lane !== undefined ? { lineId: lane } : {}) },
+    select: { id: true, gid: true, name: true },
+    orderBy: { name: "asc" },
+  });
+}
+
+/**
+ * Línea del argumento `linea` en las tools de grupos: undefined = sin preferencia,
+ * null = principal, id = línea adicional. En un negocio sin líneas adicionales se ignora.
+ */
+async function groupLaneOfArg(companyId: string, linea: unknown): Promise<string | null | undefined> {
+  const channel = await channelOfLineArg(companyId, linea);
+  return channel === null ? undefined : lineIdOfChannel(channel);
 }
 
 function matchGroupRef(groups: SavedGroupRef[], ref: unknown): SavedGroupRef {
@@ -7737,9 +7762,17 @@ export async function runCopilotTool(
       }
       let deLaCuenta: Array<{ gid: string; nombre: string; guardado: boolean }> | undefined;
       let errorCuenta: string | undefined;
+      let laneFilter: string | null | undefined;
+      try {
+        laneFilter = await groupLaneOfArg(companyId, args.linea);
+      } catch (err) {
+        return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "línea no encontrada" }), wrote: false };
+      }
+      const labelOf = await lineLabeler(companyId);
+      const fmtPacing = (p: GroupPacing) => ({ minutosEntreAltas: p.gapMinutes, porDia: p.perDay, horario: { desde: p.hours.from, hasta: p.hours.to } });
       if (args.traerDeLaCuenta === true) {
         try {
-          deLaCuenta = (await listAvailableGroups(companyId)).map((g) => ({ gid: g.gid, nombre: g.name, guardado: Boolean(g.savedId) }));
+          deLaCuenta = (await listAvailableGroups(companyId, laneFilter ?? null)).map((g) => ({ gid: g.gid, nombre: g.name, guardado: Boolean(g.savedId) }));
         } catch (err) {
           errorCuenta = err instanceof Error ? err.message : "no se pudieron traer los grupos de la cuenta";
         }
@@ -7747,10 +7780,13 @@ export async function runCopilotTool(
       return {
         result: JSON.stringify({
           ok: true,
-          guardados: saved.groups.map((g) => ({
+          guardados: saved.groups.filter((g) => laneFilter === undefined || (g.lineId ?? null) === laneFilter).map((g) => ({
             id: g.id,
             nombre: g.name,
             gid: g.gid,
+            ...(labelOf ? { linea: labelOf(null, g.lineId) } : {}),
+            grupoDeCompradores: g.buyersGroup,
+            ...((g.participantCount ?? 0) >= GROUP_NEAR_FULL ? { casiLleno: true } : {}),
             ...g.counters,
             chat: g.chatEnabled,
             cuentaEsAdmin: g.isAdmin,
@@ -7766,9 +7802,20 @@ export async function runCopilotTool(
           usado: { ultimas24h: saved.usage.lastDay, ultimaAlta: saved.usage.lastAt },
           altasEnPausa: saved.pause ? { hasta: saved.pause.until, tipo: saved.pause.kind, causa: saved.pause.reason } : null,
           cola: { pendientes: saved.queue.pending, minutosEstimados: saved.queue.etaMinutes },
+          ...(saved.lanes
+            ? {
+                lineas: saved.lanes.map((l) => ({
+                  linea: l.label,
+                  ritmo: fmtPacing(l.pacing),
+                  usado: { ultimas24h: l.usage.lastDay, ultimaAlta: l.usage.lastAt },
+                  altasEnPausa: l.pause ? { hasta: l.pause.until, tipo: l.pause.kind, causa: l.pause.reason } : null,
+                  cola: { pendientes: l.queue.pending, minutosEstimados: l.queue.etaMinutes },
+                })),
+              }
+            : {}),
           ...(deLaCuenta ? { gruposDeLaCuenta: deLaCuenta } : {}),
           ...(errorCuenta ? { errorAlTraerDeLaCuenta: errorCuenta } : {}),
-          nota: "La cola es UNA por negocio y agrega de a un número, con minutos de espera entre altas, tope diario y horario (se cambia con configurar_ritmo_grupos); fuera de horario o al llegar al tope se detiene y retoma sola, siempre espaciada. Prioridad: venta y cobro, luego presentación/agente/flujo, luego altas a mano y al final el lote del CRM. Si `altasEnPausa` no es null, la cola acepta pedidos pero no envía hasta esa hora. Un grupo pausado no avanza hasta corregir la causa que indica `pausado.causa` (WhatsApp suspendió el grupo, la cuenta no es admin, WhatsApp desconectado o el motivo que dio SMS Tools) y reanudarlo con guardar_grupo_whatsapp reanudar=true.",
+          nota: "Hay UNA cola por NÚMERO (sin líneas adicionales, una por negocio; con líneas, `ritmo`/`usado`/`altasEnPausa`/`cola` de arriba son de la línea principal y `lineas` trae los de cada línea adicional: cada número agrega solo a los grupos que administra y, si cae, su cola espera sin pasar a otra línea). Agrega de a un contacto, con minutos de espera entre altas, tope diario y horario (se cambia con configurar_ritmo_grupos); fuera de horario o al llegar al tope se detiene y retoma sola, siempre espaciada. Prioridad: venta y cobro, luego presentación/agente/flujo, luego altas a mano y al final el lote del CRM. Si `altasEnPausa` no es null, la cola acepta pedidos pero no envía hasta esa hora. Un grupo pausado no avanza hasta corregir la causa que indica `pausado.causa` (WhatsApp suspendió el grupo, la cuenta no es admin y el grupo no tiene link guardado, WhatsApp desconectado o el motivo que dio SMS Tools) y reanudarlo con guardar_grupo_whatsapp reanudar=true. `grupoDeCompradores`=true: quien compra por la línea de ese grupo entra ahí, antes que al grupo del producto. `casiLleno`: el grupo pasó de 980 participantes y WhatsApp corta en 1,024; conviene preparar otro grupo.",
         }),
         wrote: false,
       };
@@ -7776,8 +7823,32 @@ export async function runCopilotTool(
     case "guardar_grupo_whatsapp": {
       try {
         const ref = String(args.grupo ?? "").trim();
+        const lane = await groupLaneOfArg(companyId, args.linea);
+        const labelOf = await lineLabeler(companyId);
+        const markBuyers = async (id: string, enabled: boolean) => {
+          const b = await setBuyersGroup(companyId, id, enabled);
+          const de = labelOf ? ` de la línea «${labelOf(null, b.lineId)}»` : "";
+          return {
+            grupo: b.name,
+            ...(labelOf ? { linea: labelOf(null, b.lineId) } : {}),
+            grupoDeCompradores: b.buyersGroup,
+            nota: enabled
+              ? `Desde ahora, quien compra${labelOf ? " por esa línea" : ""} entra a este grupo, antes que al grupo del producto. Es el único grupo de compradores${de}. Recuerda guardar su link de invitación (configurar_mensaje_invitacion_grupo link) para los clientes que no se pueden agregar directo.`
+              : `Ya no es el grupo de compradores${de}: los compradores vuelven al grupo que tenga cada producto.`,
+          };
+        };
+        if (typeof args.grupoDeCompradores === "boolean" && args.quitar !== true && args.reanudar !== true && typeof args.chat !== "boolean") {
+          // Sobre un grupo ya guardado solo cambia la marca; si no está guardado, se guarda abajo.
+          let existing: { id: string } | null = null;
+          try {
+            existing = matchGroupRef(await savedGroupRefs(companyId, lane), ref);
+          } catch {
+            existing = null;
+          }
+          if (existing) return { result: JSON.stringify({ ok: true, ...(await markBuyers(existing.id, args.grupoDeCompradores)) }), wrote: true };
+        }
         if (args.quitar === true || args.reanudar === true || typeof args.chat === "boolean") {
-          const g = matchGroupRef(await savedGroupRefs(companyId), ref);
+          const g = matchGroupRef(await savedGroupRefs(companyId, lane), ref);
           if (typeof args.chat === "boolean" && args.quitar !== true && args.reanudar !== true) {
             await setGroupChat(companyId, g.id, args.chat);
             return {
@@ -7799,7 +7870,7 @@ export async function runCopilotTool(
           await resumeGroup(companyId, g.id);
           return { result: JSON.stringify({ ok: true, reanudado: g.name, nota: "La cola vuelve a avanzar en el próximo minuto. Si la causa sigue, se pausará de nuevo." }), wrote: true };
         }
-        const live = await listAvailableGroups(companyId);
+        const live = await listAvailableGroups(companyId, lane ?? null);
         const n = ref.toLowerCase();
         const matches = live.filter((x) => x.gid === ref || x.name.trim().toLowerCase() === n);
         if (matches.length !== 1) {
@@ -7812,15 +7883,18 @@ export async function runCopilotTool(
             wrote: false,
           };
         }
-        const g = await saveGroup(companyId, { gid: matches[0].gid, name: matches[0].name });
-        return { result: JSON.stringify({ ok: true, id: g.id, nombre: g.name, nota: "Grupo guardado. Recuerda: la cuenta de WhatsApp debe ser ADMIN del grupo para poder agregar; se sabrá en el primer intento." }), wrote: true };
+        const g = await saveGroup(companyId, { gid: matches[0].gid, name: matches[0].name, lineId: lane ?? null });
+        if (args.grupoDeCompradores === true) {
+          return { result: JSON.stringify({ ok: true, id: g.id, guardado: true, ...(await markBuyers(g.id, true)) }), wrote: true };
+        }
+        return { result: JSON.stringify({ ok: true, id: g.id, nombre: g.name, ...(labelOf ? { linea: labelOf(null, g.lineId) } : {}), nota: "Grupo guardado. Recuerda: la cuenta de WhatsApp debe ser ADMIN del grupo para poder agregar; se sabrá en el primer intento." }), wrote: true };
       } catch (err) {
         return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "no se pudo guardar el grupo" }), wrote: false };
       }
     }
     case "agregar_a_grupo_whatsapp": {
       try {
-        const g = matchGroupRef(await savedGroupRefs(companyId), args.grupo);
+        const g = matchGroupRef(await savedGroupRefs(companyId, await groupLaneOfArg(companyId, args.linea)), args.grupo);
         const dryRun = args.soloContar === true;
         // De a un cliente por llamada: el alta en lote no existe (riesgo de suspensión del grupo).
         const legacy = Array.isArray(args.clientes) ? (args.clientes as unknown[]).map((v) => String(v).trim()).filter(Boolean) : [];
@@ -7863,7 +7937,7 @@ export async function runCopilotTool(
               ? "Cuéntale al dueño si entraría y agrega solo si confirma (misma llamada sin soloContar)."
               : res.queued > 0
                 ? "Va primero en la cola: sale al momento si el ritmo del negocio lo permite; si no, espera su turno (minutosEstimados). El resultado aparece en ver_miembros_grupo y como nota 👥 en el chat."
-                : "No se agregó: mira `omitidos` para la causa.",
+                : "No se agregó: mira `omitidos` para la causa (`otraLinea` = el grupo lo administra otro número que el del chat de ese cliente).",
           }),
           wrote: !dryRun && res.queued > 0,
         };
@@ -7873,7 +7947,7 @@ export async function runCopilotTool(
     }
     case "configurar_mensaje_invitacion_grupo": {
       try {
-        const g = matchGroupRef(await savedGroupRefs(companyId), args.grupo);
+        const g = matchGroupRef(await savedGroupRefs(companyId, await groupLaneOfArg(companyId, args.linea)), args.grupo);
         const actual = (await prisma.whatsappGroup.findFirst({ where: { id: g.id, companyId }, select: { inviteMessage: true } }))?.inviteMessage ?? null;
         const apagar = args.apagar === true;
         const mensaje = String(args.mensaje ?? "").trim();
@@ -8092,7 +8166,10 @@ export async function runCopilotTool(
 
     case "configurar_ritmo_grupos": {
       try {
-        const actual = await loadGroupPacing(companyId);
+        const lane = (await groupLaneOfArg(companyId, args.linea)) ?? null;
+        const laneLabel = (await lineLabeler(companyId))?.(null, lane);
+        const deLinea = laneLabel ? { linea: laneLabel } : {};
+        const actual = await loadGroupPacing(companyId, lane);
         const fmt = (p: GroupPacing) => ({ minutosEntreAltas: p.gapMinutes, porDia: p.perDay, horario: { desde: p.hours.from, hasta: p.hours.to } });
         const patch: { gapMinutes?: number; perDay?: number; hours?: { from: number; to: number } } = {};
         if (args.restablecer === true) Object.assign(patch, DEFAULT_GROUP_PACING);
@@ -8116,7 +8193,7 @@ export async function runCopilotTool(
           patch.hours = hours;
         }
         if (!Object.keys(patch).length) {
-          return { result: JSON.stringify({ ok: true, ritmo: fmt(actual), deFabrica: fmt(DEFAULT_GROUP_PACING), nota: "Sin cambios: indica minutosEntreAltas, porDia, horaDesde/horaHasta o restablecer." }), wrote: false };
+          return { result: JSON.stringify({ ok: true, ...deLinea, ritmo: fmt(actual), deFabrica: fmt(DEFAULT_GROUP_PACING), nota: "Sin cambios: indica minutosEntreAltas, porDia, horaDesde/horaHasta o restablecer." }), wrote: false };
         }
         const propuesto: GroupPacing = { ...actual, ...patch, hours: patch.hours ?? actual.hours };
         if (args.confirmar !== true) {
@@ -8124,6 +8201,7 @@ export async function runCopilotTool(
             result: JSON.stringify({
               ok: false,
               requiereConfirmacion: true,
+              ...deLinea,
               ritmoActual: fmt(actual),
               ritmoPropuesto: fmt(propuesto),
               nota: "Muéstrale al dueño el ritmo actual y el propuesto. Si BAJA los minutos entre altas, sube el tope del día o amplía el horario, adviértele que aumenta el riesgo de que WhatsApp bloquee el número (SMS Tools recomienda 30 minutos; con 1 por minuto bloquearon el número tras 6 a 8 altas). Vuelve a llamar con confirmar=true solo si acepta.",
@@ -8131,15 +8209,15 @@ export async function runCopilotTool(
             wrote: false,
           };
         }
-        const saved = await saveGroupPacing(companyId, patch);
-        return { result: JSON.stringify({ ok: true, ritmo: fmt(saved), nota: "Rige desde la siguiente alta de la cola." }), wrote: true };
+        const saved = await saveGroupPacing(companyId, patch, lane);
+        return { result: JSON.stringify({ ok: true, ...deLinea, ritmo: fmt(saved), nota: "Rige desde la siguiente alta de la cola." }), wrote: true };
       } catch (err) {
         return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "no se pudo cambiar el ritmo" }), wrote: false };
       }
     }
     case "ver_miembros_grupo": {
       try {
-        const g = matchGroupRef(await savedGroupRefs(companyId), args.grupo);
+        const g = matchGroupRef(await savedGroupRefs(companyId, await groupLaneOfArg(companyId, args.linea)), args.grupo);
         const accion = String(args.accion ?? "");
         let resultadoAccion: Record<string, unknown> | undefined;
         if (accion === "reintentar") {
@@ -9530,7 +9608,7 @@ const SYSTEM_GUIDE = [
   "- MODO AUSENTE DE LOS PAGOS (Pagos → «Modo ausente»; modo_ausente_pagos; apagado por defecto): para cuando el dueño no puede recibir ni revisar pagos (viaje, celular apagado: ValidPay lee los pagos desde ese celular y no reporta nada). Sin este modo, el agente no encuentra el pago, le pide datos al cliente, reintenta una vez y pasa el chat a un asesor que no está. CON EL MODO ACTIVO: el agente sigue vendiendo y respondiendo; cuando el cliente paga o manda su captura NO valida, no pide titular ni otra captura y NO pasa el chat a un asesor: registra el pago «En revisión» (Comprobantes) y envía UNA vez el mensaje de ausencia (uno solo para todos los productos, editable, admite {nombre}). NADA SE ENTREGA SIN VALIDAR, en ningún caso. Si el cliente pregunta por su acceso, el agente le dice que su pago quedó registrado y que se confirma al volver la conexión. A quien ya pagó no le llegan recordatorios de venta. No se avisa al dueño por cada pago. AL VOLVER: cada aviso de ValidPay que entra (aunque llegue horas tarde) hace que el sistema revise los chats en espera (hasta 72 h) y, si el código de seguridad de la captura coincide con un pago, aprueba y ENTREGA solo; lo que no coincide (sin código legible, Plin u otros) queda «En revisión» para aprobar a mano (aprobar_comprobante entrega por el chat). No es seguro que el celular entregue las notificaciones atrasadas al prenderse: si no llegan, se aprueba a mano. Se apaga a mano o a la hora de regreso (`hasta`); no cambia el modo de validación normal (automática o «La reviso yo»). ver_configuracion lo muestra en pagos.modoAusente.",
   "- LÍNEAS DE WHATSAPP (Canales → WhatsApp → subpestaña «Líneas»; solo SMS Tools y solo si FlowApp le dio CUPO al negocio; con cupo 0 la función no existe y nada de esto aplica): un negocio puede tener VARIOS NÚMEROS. Todos comparten productos, agente IA, CRM, pagos, recordatorios y dashboard. La línea PRINCIPAL es el número de siempre; las ADICIONALES se agregan en el panel escaneando un QR (no por chat) y usan la misma cuenta de SMS Tools del negocio. REGLAS: (1) UN CHAT POR NÚMERO: si un cliente escribe a dos líneas son dos chats separados y el agente no ve en uno lo hablado en el otro; las compras sí son del cliente. (2) Cada chat responde SIEMPRE por el número al que escribió el cliente: agente, asesor, entregas, recordatorios, flujos y respuestas rápidas. Nunca sale por otro número. (3) El REPARTO lo hace el anuncio: cada anuncio de Meta apunta a un número; FlowApp no puede mover a un cliente de línea. (4) Cada línea tiene su TOPE de mensajes automáticos por hora (un número nuevo empieza en 30) y su propio ritmo de recordatorios. (5) LÍNEA CAÍDA o apagada: sus recordatorios quedan EN ESPERA (no se cancelan) y siguen solos al reconectar; el dueño recibe UN aviso con cuántos recordatorios esperan y qué anuncios le mandaron gente en las últimas 24 h, para pausarlos en Meta (detalle en «LÍNEA DESCONECTADA», más abajo). (6) GRUPOS: cada grupo guardado es del número que lo administra; un cliente solo se agrega a grupos de la MISMA línea de su chat, y cada línea lleva su cola y su ritmo de altas. (7) AVISOS AL DUEÑO (pago, derivación, pedido, comprobante, CRM): cada línea avisa DESDE SU PROPIO número, el del chat donde pasó; si esa línea no puede enviar, sale por otra conectada (la principal o una adicional), así que una principal caída o baneada no deja al dueño sin avisos. Llegan al número de avisos del negocio (Pagos) salvo que la línea tenga su propio «Avisar a» (configurar_linea_whatsapp {avisarA}; panel: Canales → WhatsApp → Líneas). Un aviso por evento, sin duplicados; cada aviso dice la línea. Los avisos sin chat (falla de la IA, integraciones) salen por la principal o, si no puede, por la primera conectada; los de la tienda web por la «Línea de la tienda». COMANDOS DEL DUEÑO por WhatsApp (BOT número, HUMANO número, «número mensaje»): se contestan por la línea a la que el dueño escribió y actúan sobre el chat del cliente en esa línea (si no existe, sobre el que haya). Reportes y CAMPAÑAS masivas siguen saliendo por la principal. (8) La TIENDA WEB le escribe al comprador por la «Línea de la tienda» (Tienda web → Pagos; por defecto la principal). (9) El rechazo de llamadas vale para todas las líneas. HERRAMIENTAS: ver_lineas_whatsapp (estado, tope, chats y enviados de hoy, anuncios que entran por cada línea) y configurar_linea_whatsapp (renombrar, tope por hora, encender/apagar, número de avisos). listar_conversaciones y leer_conversacion devuelven `linea`; leer_conversacion, enviar_mensaje_cliente e iniciar_conversacion aceptan `linea` (nombre o 'principal') para elegir entre los chats de un mismo cliente; sin ella usan el chat más reciente. PANEL: etiqueta y filtro por línea en Conversaciones y CRM (el CRM tiene una tarjeta por cliente y muestra la línea de su chat más reciente), «Enviar por» al crear una conversación, selector de línea y pestaña «Por línea» en el Dashboard, «Entra por» en el catálogo de anuncios y en «Por anuncio», y selector de línea en Grupos, Mensajes y la prueba de envío. INTEGRACIONES: los webhooks salientes agregan chat.linea y chat.lineaNumero, las Acciones HTTP tienen las variables {{linea}} y {{lineaNumero}}, y la API entrante acepta `linea` al enviar un mensaje; el canal sigue siendo 'whatsapp'. NO garantiza evitar baneos: baja el volumen por número y limita el daño si uno cae. Campañas por línea y flujos por línea todavía no existen.",
   "- LLAMADAS DE WHATSAPP (solo SMS Tools): por defecto toda llamada entrante se rechaza sola y queda en el chat como evento 📞. El dueño puede apagar el rechazo (configurar_llamadas_whatsapp {rechazar:false} o Canales → WhatsApp → SMS Tools → Llamadas) para que la llamada suene en su celular. Cada llamada guarda su resultado (contestada, perdida, rechazada desde el celular, rechazada sola). El agente nunca atiende llamadas: con el rechazo prendido responde por chat sabiendo que el cliente intentó llamar; con el rechazo apagado espera el resultado y solo escribe si nadie contestó. Qué decirle a quien llama (ej. «por aquí te atiendo más rápido») va en el prompt del agente, no hay texto fijo. No se conoce la duración de la llamada.",
-  "- GRUPOS DE WHATSAPP (Canales → WhatsApp → Grupos; solo con SMS Tools, con Meta o chat web aparece bloqueado): FlowApp AGREGA clientes a grupos que el dueño ya tiene y, si se enciende el «Chat del grupo», permite LEER y ESCRIBIR en ellos (no crea grupos, no cambia nombre/foto, no nombra admins). Primero se GUARDA el grupo (ver_grupos_whatsapp traerDeLaCuenta=true + guardar_grupo_whatsapp). Formas de agregar: automática por producto (grupoWhatsapp: alComprar / alPresentar / alCobrar), manual DE A UN cliente desde Conversaciones (menú ⋯ o pestaña Contacto; en el CRM, con el botón 👥 de cada tarjeta o «+ Grupo» en la selección múltiple, hasta 100 por vez, que entran al final de la cola) o con agregar_a_grupo_whatsapp, bloque de flujo «Agregar a grupo» (wa-group-add, salidas éxito/error) y la tool opcional del agente (configurar_agente grupoTool). YA NO EXISTE NINGÚN ALTA EN LOTE (ni selección múltiple del CRM, ni etiquetas, ni columna, ni compradores antiguos): se quitó porque WhatsApp suspendía el grupo; a mano se agrega lead por lead y la cola igual los espacia aunque el dueño agregue varios seguidos. REGLAS: la cuenta de WhatsApp debe ser ADMIN del grupo; antes de cada alta FlowApp consulta el grupo y, si WhatsApp lo suspendió, si la cuenta no es admin o si WhatsApp está desconectado, la cola de ese grupo se PAUSA con la causa exacta y se avisa al dueño una vez (tras corregirlo se reanuda); quien ya es participante se marca «ya estaba» sin gastar cupo; nunca se agrega a visitantes web ni a clientes en «No contactar»; nadie se duplica; quien salió del grupo no se vuelve a agregar solo. RITMO (clave para que WhatsApp no bloquee el número ni suspenda el grupo): hay UNA cola por negocio que agrega DE A UN número y NUNCA dos seguidos. Se configura en Canales → WhatsApp → Grupos → «Ritmo de altas» o con configurar_ritmo_grupos: MINUTOS ENTRE ALTAS (de fábrica 30, mínimo 15), tope por día (30) y horario de altas (8 a 21). Con 1 alta por minuto WhatsApp bloqueó el número tras 6 a 8 altas; con 30 minutos nunca. TODAS las vías pasan por esa cola y lo acumulado nunca sale de golpe (tampoco al abrir el horario o al terminar una pausa). PRIORIDAD: primero lo que se va vendiendo (venta y cobro), luego presentación, agente y flujos, luego las altas a mano y al final el lote del CRM. Un lote de 100 tarda varios días: es el costo de cuidar el número. PAUSA DE LA CUENTA: si WhatsApp rechaza un alta (error 500), las altas de TODO el negocio se detienen 24 h (ver_grupos_whatsapp → altasEnPausa) y luego retoman espaciadas; si el motivo es que el WhatsApp está desconectado, se espera a que lo vuelva a conectar. El dueño puede usar «Reanudar ahora» en el panel, bajo su riesgo. ver_grupos_whatsapp muestra el ritmo, lo usado y el tiempo estimado. En CRM y Conversaciones cada cliente muestra con 👥 los grupos en los que está (invitado se ve atenuado). NÚMERO NUEVO: si el dueño cambia de número de WhatsApp, los grupos guardados eran del número anterior; debe entrar al grupo con el número nuevo, ser admin y volver a guardarlo. INVITACIONES: por la privacidad del cliente muchos reciben una invitación en vez de entrar directo; cuenta como hecho y no se sabe si aceptó hasta 'actualizar_invitados' (ver_miembros_grupo), que solo lee los participantes del grupo. La invitación NO aparece como mensaje en Conversaciones (la envía WhatsApp, no FlowApp): en el chat del cliente queda una nota 👥 «Invitación al grupo enviada» y otra cuando acepta. El texto de esa tarjeta NO se puede personalizar; lo que sí se puede es un MENSAJE PROPIO por grupo que FlowApp envía por el chat justo después (configurar_mensaje_invitacion_grupo o la tarjeta del grupo en el panel; apagado de fábrica; variables {nombre} y {grupo}; solo a invitados, una vez). Un fallo NO se reintenta solo: queda FALLIDO con «Reintentar» a mano. Quien SALIÓ del grupo no se vuelve a agregar por ninguna vía. NÚMERO OCULTO: no se puede agregar directo; se le envía por el chat el mensaje de invitación con el LINK del grupo (el dueño lo guarda en la tarjeta del grupo o con configurar_mensaje_invitacion_grupo link) y queda Invitado; sin link guardado queda FALLIDO con ese motivo. Si WhatsApp no ENTREGA ese mensaje (sale con aviso de no entregado en el chat), el cliente pasa solo a FALLIDO «link_failed» con una nota 👥 en su chat y NO se reenvía solo: el dueño lo reintenta con ver_miembros_grupo accion='reintentar' o el botón «Reintentar», y vuelve a la cola respetando el ritmo. Lo mismo si WhatsApp no pudo ni agregar ni enviar su tarjeta. En modo simulación no se agrega a nadie.",
+  "- GRUPOS DE WHATSAPP (Canales → WhatsApp → Grupos; solo con SMS Tools, con Meta o chat web aparece bloqueado): FlowApp AGREGA clientes a grupos que el dueño ya tiene y, si se enciende el «Chat del grupo», permite LEER y ESCRIBIR en ellos (no crea grupos, no cambia nombre/foto, no nombra admins). Primero se GUARDA el grupo (ver_grupos_whatsapp traerDeLaCuenta=true + guardar_grupo_whatsapp). Formas de agregar: automática por producto (grupoWhatsapp: alComprar / alPresentar / alCobrar), manual DE A UN cliente desde Conversaciones (menú ⋯ o pestaña Contacto; en el CRM, con el botón 👥 de cada tarjeta o «+ Grupo» en la selección múltiple, hasta 100 por vez, que entran al final de la cola) o con agregar_a_grupo_whatsapp, bloque de flujo «Agregar a grupo» (wa-group-add, salidas éxito/error) y la tool opcional del agente (configurar_agente grupoTool). YA NO EXISTE NINGÚN ALTA EN LOTE (ni selección múltiple del CRM, ni etiquetas, ni columna, ni compradores antiguos): se quitó porque WhatsApp suspendía el grupo; a mano se agrega lead por lead y la cola igual los espacia aunque el dueño agregue varios seguidos. REGLAS: la cuenta de WhatsApp debe ser ADMIN del grupo; antes de cada alta FlowApp consulta el grupo y, si WhatsApp lo suspendió, si la cuenta no es admin (y el grupo no tiene link guardado) o si WhatsApp está desconectado, la cola de ese grupo se PAUSA con la causa exacta y se avisa al dueño una vez (tras corregirlo se reanuda); CUENTA SIN ADMIN CON LINK GUARDADO: la cola NO se pausa, cada cliente recibe por su chat el link de invitación (queda Invitado) y el dueño recibe un solo aviso hasta que vuelva a ser admin; quien ya es participante se marca «ya estaba» sin gastar cupo; nunca se agrega a visitantes web ni a clientes en «No contactar»; nadie se duplica; quien salió del grupo no se vuelve a agregar solo. RITMO (clave para que WhatsApp no bloquee el número ni suspenda el grupo): hay UNA cola por NÚMERO (una por negocio si no hay líneas adicionales) que agrega DE A UN contacto y NUNCA dos seguidos. Se configura en Canales → WhatsApp → Grupos → «Ritmo de altas» o con configurar_ritmo_grupos: MINUTOS ENTRE ALTAS (de fábrica 30, mínimo 15), tope por día (30) y horario de altas (8 a 21). Con 1 alta por minuto WhatsApp bloqueó el número tras 6 a 8 altas; con 30 minutos nunca. TODAS las vías pasan por esa cola y lo acumulado nunca sale de golpe (tampoco al abrir el horario o al terminar una pausa). PRIORIDAD: primero lo que se va vendiendo (venta y cobro), luego presentación, agente y flujos, luego las altas a mano y al final el lote del CRM. Un lote de 100 tarda varios días: es el costo de cuidar el número. PAUSA DE LA CUENTA: si WhatsApp rechaza un alta (error 500), las altas de TODO el negocio se detienen 24 h (ver_grupos_whatsapp → altasEnPausa) y luego retoman espaciadas; si el motivo es que el WhatsApp está desconectado, se espera a que lo vuelva a conectar. El dueño puede usar «Reanudar ahora» en el panel, bajo su riesgo. ver_grupos_whatsapp muestra el ritmo, lo usado y el tiempo estimado. En CRM y Conversaciones cada cliente muestra con 👥 los grupos en los que está (invitado se ve atenuado). NÚMERO NUEVO: si el dueño cambia de número de WhatsApp, los grupos guardados eran del número anterior; debe entrar al grupo con el número nuevo, ser admin y volver a guardarlo. INVITACIONES: por la privacidad del cliente muchos reciben una invitación en vez de entrar directo; cuenta como hecho y no se sabe si aceptó hasta 'actualizar_invitados' (ver_miembros_grupo), que solo lee los participantes del grupo. La invitación NO aparece como mensaje en Conversaciones (la envía WhatsApp, no FlowApp): en el chat del cliente queda una nota 👥 «Invitación al grupo enviada» y otra cuando acepta. El texto de esa tarjeta NO se puede personalizar; lo que sí se puede es un MENSAJE PROPIO por grupo que FlowApp envía por el chat justo después (configurar_mensaje_invitacion_grupo o la tarjeta del grupo en el panel; apagado de fábrica; variables {nombre} y {grupo}; solo a invitados, una vez). Un fallo NO se reintenta solo: queda FALLIDO con «Reintentar» a mano. Quien SALIÓ del grupo no se vuelve a agregar por ninguna vía. NÚMERO OCULTO: no se puede agregar directo; se le envía por el chat el mensaje de invitación con el LINK del grupo (el dueño lo guarda en la tarjeta del grupo o con configurar_mensaje_invitacion_grupo link) y queda Invitado; sin link guardado queda FALLIDO con ese motivo. Si WhatsApp no ENTREGA ese mensaje (sale con aviso de no entregado en el chat), el cliente pasa solo a FALLIDO «link_failed» con una nota 👥 en su chat y NO se reenvía solo: el dueño lo reintenta con ver_miembros_grupo accion='reintentar' o el botón «Reintentar», y vuelve a la cola respetando el ritmo. Lo mismo si WhatsApp no pudo ni agregar ni enviar su tarjeta. En modo simulación no se agrega a nadie. GRUPOS POR LÍNEA (negocios con líneas adicionales): cada grupo pertenece a UNA línea (la que lo guardó; `linea` en guardar_grupo_whatsapp) y SOLO ese número agrega gente, con su propio ritmo, tope, horario y pausa (configurar_ritmo_grupos `linea`; ver_grupos_whatsapp → `lineas`). Un cliente solo entra a grupos de la MISMA línea de su chat; nadie pasa a la cola de otra línea, y si una línea cae o queda en pausa su cola ESPERA mientras las demás siguen. GRUPO DE COMPRADORES (guardar_grupo_whatsapp grupoDeCompradores=true, o el interruptor de la tarjeta del grupo en el panel; uno por línea, vale también para la principal y para negocios sin líneas): quien COMPRA entra al grupo de compradores de la línea donde compró, aunque el producto no tenga grupo; si esa línea no tiene uno, va al grupo «al comprar» del producto (solo si ese grupo es de su misma línea). Aplica solo al comprar: alPresentar y alCobrar siguen con el grupo del producto. RESPALDO CON LINK: número oculto, invitación que WhatsApp no pudo mandar o cuenta sin admin → el cliente recibe el link del grupo por el chat de esa misma línea; si su privacidad no deja agregarlo, WhatsApp le manda su tarjeta y FlowApp el mensaje de invitación con el link al final. El link de una venta sale un par de minutos después, para que llegue tras la entrega. Por eso cada grupo de compradores debe tener su link guardado. GRUPO CASI LLENO: al llegar a 980 participantes el dueño recibe un aviso con la línea y el nombre del grupo (WhatsApp corta en 1,024; ver_grupos_whatsapp → `casiLleno`); FlowApp no crea ni cambia el grupo solo: el dueño prepara otro, lo guarda y lo marca como grupo de compradores.",
   "- CHAT DE GRUPOS (Conversaciones → selector «Chats | Grupos»; solo SMS Tools): cada grupo guardado tiene un interruptor «Chat del grupo», APAGADO por defecto (guardar_grupo_whatsapp chat=true o Canales → WhatsApp → Grupos). Encendido: FlowApp recibe y guarda los mensajes del grupo desde ese momento (SIN historial anterior) y el dueño puede responder, citar, mencionar con @, mandar adjuntos y encuestas, ver participantes y sacar gente (si la cuenta es admin). Tools: ver_grupos_whatsapp (chat, último mensaje, sin leer), ver_info_grupo (participantes, admin, solo-admins), leer_chat_grupo, enviar_mensaje_grupo y sacar_de_grupo. REGLAS: un mensaje de grupo NO es un lead (no crea cliente ni gasta cuota) y el agente IA y los flujos JAMÁS responden en un grupo; lo único automático es el bloque de flujo «Enviar al grupo» (wa-group-send), que publica cuando el flujo de un cliente llega a ese paso. Tope de seguridad: 12 mensajes automáticos por grupo y hora (flujos + Copiloto); el asesor en el panel no tiene tope. Grupo «solo admins»: solo se puede escribir si la cuenta es admin. LÍMITES de WhatsApp vía SMS Tools: se VEN las reacciones de los participantes pero no se puede reaccionar; hay un solo ✓✓/visto por mensaje (el primero de cualquier participante), no por persona; un participante puede aparecer con un identificador en vez de su número (privacidad). Si la cuenta sale del grupo, el chat se apaga solo y se avisa al dueño.",
   "- LÍNEA DESCONECTADA (vale para el número PRINCIPAL y para las líneas adicionales, solo SMS Tools): FlowApp revisa cada 3 minutos si cada número sigue conectado. MIENTRAS ESTÁ CAÍDO: sus recordatorios NO se marcan fallidos ni se cancelan, quedan pendientes EN ESPERA con el motivo «línea desconectada» (listar_recordatorios_programados → enEspera; en el panel, Recordatorios → Programados); no salen por otro número; y NO nacen series nuevas de carrito abandonado ni de «dejado en visto» para los chats de esa línea (lo que el dueño programa a mano y lo que pidió el cliente sí se guarda y espera). Si un envío es rechazado por «cuenta desconectada», la línea se anota caída en el momento. AVISOS: uno al caer (tras 5 minutos seguidos caída) y otro al volver; salen por una línea que sí esté conectada (si cayó la principal, por otra línea del negocio) y, si no hay ninguna, por correo al administrador. AL RECONECTAR: (1) por cliente sale un solo paso, el más reciente; (2) los seguimientos automáticos cuya hora ORIGINAL quedó más de 12 h atrás se descartan con motivo «venció durante la caída de la línea» (el atraso se mide con la hora planificada, no con los reintentos); (3) lo que pidió el cliente («escríbeme el sábado») y lo puesto a mano NO se descarta a las 12 h: sale si no pasaron 48 h; (4) el recordatorio de una cita que ya pasó se cancela, no se envía tarde; (5) durante 24 h esa línea sale con TOPE REDUCIDO (de fábrica 10 por hora; configurar_linea_whatsapp {topeAlReconectar}, o en el panel Canales → WhatsApp) y en este orden: citas y renovaciones, luego lo pedido por el cliente o a mano, luego carritos abandonados (quienes ya pidieron los datos de pago), y al final «dejado en visto» del más reciente al más viejo. Pasadas las 24 h vuelve el tope normal. Los recordatorios que ya quedaron FALLIDOS antes de existir esta función no se reviven. ver_lineas_whatsapp muestra el estado, desde cuándo cayó, cuántos esperan y hasta cuándo dura el ritmo reducido. Si el dueño pregunta por qué no salen sus recordatorios, mira primero ver_lineas_whatsapp.\n" +
   "- COLA DE RECORDATORIOS: cada respuesta del bot programa TODOS los pasos de la secuencia de golpe (delays desde ese momento). Cada paso puede llevar VARIOS MENSAJES seguidos (extraMessages, hasta 5: texto + audio + texto) y cuenta como uno; un audio con texto sale como audio + texto aparte. El worker respeta el tope por hora y el horario; dos pasos puestos seguidos a propósito salen los dos en orden (el segundo 1-2 min después); con atraso real (más de 10 min), si varios pasos de un cliente están vencidos envía solo el más reciente (activando el precio de la oferta escalonada más avanzada; nunca sube un precio ya ofrecido) y cancela los demás; un paso con más de 12 h de atraso vence si ya hay uno más nuevo (48 h si es el último); el paso 1 de cada lead tiene prioridad sobre pasos atrasados. listar_recordatorios_programados muestra el total real y los atrasados: si los atrasados crecen, la capacidad (tope/hora × horas) no cubre la demanda. cancelar_recordatorios cancela uno, una selección por ids o un lote por filtro (cliente, tipo, producto, atraso): en lote primero soloContar y confirmación del dueño. editar_recordatorio cambia el texto, la multimedia o la hora de UN recordatorio pendiente (en el panel: Recordatorios → Programados → ✎ Editar); para cambiar muchos, cambia la secuencia. El listado va por páginas (pagina, hayMas, siguientePagina): el total real es `total`, nunca el número de filas mostradas. SEGUIMIENTO INTELIGENTE (configurar_recordatorios {resume, postpone, aiReview}; las tres nacen apagadas): «no repetir pasos» hace que la secuencia continúe en el paso siguiente cuando el cliente responde y vuelve a callar; «posponer a pedido» da al agente la herramienta posponer_seguimiento (un ítem con pospuesto:true es ese mensaje; mientras está vigente no salen otros recordatorios a ese cliente) y trae una GUARDIA: si el agente promete escribir en una fecha («te escribo el lunes a las 9») sin llamar a la herramienta, ese texto no sale y el sistema le exige programarla; si aun así no lo hace, el sistema programa ese día el mensaje de respaldo (postpone.fallbackMessage) y, si no logra leer la fecha, deja una nota interna 🗓️ en el chat. Para saber si el agente llamó a una herramienta en un turno, leer_conversacion devuelve turnosDelAgente (ahí aparecen también las guardias: p. ej. «disculpa por mensaje anterior» = el agente quiso disculparse o desautorizar un mensaje ya enviado, casi siempre un recordatorio, y el sistema no dejó salir esa frase; el agente ve los recordatorios marcados como seguimientos automáticos del negocio y los trata como válidos; «turno cerrado por el sistema: ficha enviada…» = el producto tiene la ficha con cierre propio y por eso el agente no agregó texto tras la ficha, es lo esperado); «revisión con IA» lee el chat antes de enviar y puede omitir un paso (cancelado con motivo «Omitido por revisión IA: …»), gasta consultas de IA y tiene tope diario. Si el dueño se queja de recordatorios que ignoran la conversación o repiten mensajes, explícale estas tres opciones con ver_configuracion → recordatorios.seguimientoInteligente y actívalas solo con su confirmación.\n" +

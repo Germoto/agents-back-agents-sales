@@ -8,6 +8,7 @@ import {
   saveGroupPacing,
   saveInviteMessage,
   saveInviteLink,
+  setBuyersGroup,
   loadGroupPause,
   resumeAccount,
   requireLane,
@@ -124,6 +125,10 @@ export async function resumeAccountController(req: Request, res: Response) {
 
 export async function saveInviteLinkController(req: Request, res: Response) {
   return res.json(await saveInviteLink(req.user!.companyId, String(req.params.id), req.body.link));
+}
+
+export async function setBuyersGroupController(req: Request, res: Response) {
+  return res.json(await setBuyersGroup(req.user!.companyId, String(req.params.id), req.body.enabled === true));
 }
 
 export async function saveInviteMessageController(req: Request, res: Response) {
