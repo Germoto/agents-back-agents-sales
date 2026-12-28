@@ -366,6 +366,7 @@ export async function buildBotConfig(companyId: string, account?: string) {
       muteAfterSale: agentConfig.muteAfterSale ?? true,
       muteAfterSaleHours: agentConfig.muteAfterSaleHours ?? null,
       negotiationHandoff: agentConfig.negotiationHandoff ?? false,
+      driveDenialGuard: agentConfig.driveDenialGuard ?? false,
       promptCache: agentConfig.promptCache ?? false,
       // Compat: antes el toggle del panel guardaba una frase en `rules`; si sigue
       // ahí, el negocio lo tenía activado → se respeta sin obligar a re-guardar.

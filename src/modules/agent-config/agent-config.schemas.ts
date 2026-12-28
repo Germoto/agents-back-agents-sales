@@ -239,6 +239,8 @@ export const coreAgentConfigSchema = z.object({
   rules: z.array(z.string().min(1)).default([]),
   // Si el cliente pide rebaja: intentar una vez y derivar a un asesor humano.
   negotiationHandoff: z.boolean().optional(),
+  // Guardia de Drive: si el agente niega un tema que el cliente pidió sin buscarlo, el sistema lo busca.
+  driveDenialGuard: z.boolean().optional(),
   // Si el cliente pregunta algo que no está configurado: derivar (motivo CONSULTA) en vez de inventar.
   unknownHandoff: z.boolean().optional(),
   // Caché del texto fijo (solo Anthropic): mismo texto, se cobra menos. Apagado por defecto.

@@ -137,9 +137,59 @@ export const DRIVE_SEARCH_TOOLS = ["buscar_en_drive", "obtener_muestra", "enviar
 export function driveDenialRetryNote(query: string, toolResult: string, searchedBySystem: boolean): string {
   return (
     `[SISTEMA · no visible para el cliente] Tu respuesta anterior NO se envió: le decías al cliente que no lo tienes` +
-    (searchedBySystem ? ` sin haber buscado en este turno. El sistema buscó «${query}» en la entrega y esto devolvió:` : ` aunque la búsqueda de este turno devolvió resultados:`) +
+    (searchedBySystem ? ` sin haber buscado en este turno. El cliente pidió «${query}»; el sistema lo buscó en la entrega y esto devolvió:` : ` aunque la búsqueda de este turno devolvió resultados para «${query}»:`) +
     `\n${toolResult.slice(0, 3500)}\n` +
-    `Responde de nuevo mirando esos resultados. Si lo que pidió está ahí (aunque el nombre no sea idéntico), envíaselo con enviar_archivo_drive. ` +
+    `Responde de nuevo mirando esos resultados y contesta lo que el cliente preguntó. Si «${query}» está ahí (aunque el nombre no sea idéntico), dile que sí lo tienes; ` +
+    `envía un archivo o una muestra SOLO si el cliente la pidió, y solo de «${query}», nunca otra cosa por tu cuenta. ` +
     `Solo si de verdad no aparece, dilo con naturalidad y ofrece lo más cercano. No pegues links de videos en el texto.`
   );
+}
+
+// ---------------------------------------------------------------------------
+// ¿El cliente pidió algo concreto? (revisión corta con IA antes de la guardia)
+// ---------------------------------------------------------------------------
+
+/** Herramienta de la revisión: qué tema, artista, género o muestra concreta pidió el cliente. */
+export const DRIVE_REQUEST_TOOL = "pedido_del_cliente";
+
+export const DRIVE_REQUEST_SYSTEM =
+  `Lees el último mensaje que un cliente le escribió a un negocio que vende packs de archivos. Tu única tarea es llamar a la herramienta ${DRIVE_REQUEST_TOOL}; no escribas texto. ` +
+  "Indica si el cliente está pidiendo o preguntando por algo CONCRETO del contenido que se pueda buscar por nombre: una canción, un artista, un género, un título o una muestra de algo en particular. " +
+  "Una pregunta GENERAL sobre el pack NO es un pedido concreto: si es actual, cuánto dura, cuánto pesa, si sirve, cómo llega, cuánto cuesta, qué incluye en general, si es confiable. " +
+  "Si pide algo concreto, copia en `termino` SOLO el nombre que escribió el cliente (artista, canción o género), sin las demás palabras de su mensaje. Si tienes duda, responde que no.";
+
+export const DRIVE_REQUEST_PARAMS = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    pide_algo_concreto: { type: "boolean", description: "true solo si nombra una canción, artista, género, título o muestra concreta" },
+    termino: { type: "string", description: "el nombre tal como lo escribió el cliente; vacío si no pide nada concreto" },
+  },
+  required: ["pide_algo_concreto", "termino"],
+} as const;
+
+/**
+ * Término que el cliente pidió, según la revisión. null = no pidió nada concreto, la
+ * revisión no respondió, o devolvió un nombre que el cliente no escribió (no se confía:
+ * al menos la mitad de sus palabras debe estar en el mensaje). Puro.
+ */
+export function parseDriveRequest(
+  res: { toolCalls?: Array<{ function: { name: string; arguments: string } }> } | null | undefined,
+  customerText: string,
+): string | null {
+  const call = (res?.toolCalls ?? []).find((c) => c.function.name === DRIVE_REQUEST_TOOL);
+  if (!call) return null;
+  let args: Record<string, unknown> = {};
+  try {
+    args = JSON.parse(call.function.arguments || "{}");
+  } catch {
+    return null;
+  }
+  if (args.pide_algo_concreto !== true || typeof args.termino !== "string") return null;
+  const term = cleanDriveQuery(args.termino).slice(0, 80).trim();
+  const words = term.split(" ").filter((w) => w.length >= 3);
+  if (!words.length) return null;
+  const said = new Set(normalizeText(customerText).split(" ").filter(Boolean));
+  const present = words.filter((w) => said.has(w)).length;
+  return present * 2 >= words.length ? term : null;
 }

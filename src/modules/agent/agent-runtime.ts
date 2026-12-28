@@ -27,7 +27,18 @@ import { prisma } from "../../lib/prisma";
 import { voiceRuleApplies, VOICE_DUE_NOTE, voiceRetryNote } from "./voice-guard";
 import { voiceToolAvailable } from "./agent-tools";
 import { claimsEmailSent, emailPendingRetryNote } from "./chat-receipt";
-import { deniesHavingIt, cleanDriveQuery, driveDenialRetryNote, DRIVE_SEARCH_TOOLS, stripSendPlaceholders, promisesAttachment, pickPromisedFile } from "../drive/drive-link-guard";
+import {
+  deniesHavingIt,
+  driveDenialRetryNote,
+  DRIVE_REQUEST_PARAMS,
+  DRIVE_REQUEST_SYSTEM,
+  DRIVE_REQUEST_TOOL,
+  DRIVE_SEARCH_TOOLS,
+  parseDriveRequest,
+  stripSendPlaceholders,
+  promisesAttachment,
+  pickPromisedFile,
+} from "../drive/drive-link-guard";
 import { deliveryDriveRefs } from "../../lib/google-drive";
 
 const MAX_ITERATIONS = 6;
@@ -727,6 +738,50 @@ export async function reasoningCut(ctx: TurnContext, text: string, customerText:
 }
 
 /**
+ * Guardia de Drive «no lo tengo sin buscar»: qué tema, artista o género concreto pidió el
+ * cliente en su último mensaje, según una revisión corta con IA. null = no pidió nada
+ * concreto (pregunta general del pack), o la revisión falló, tardó o devolvió un nombre que
+ * el cliente no escribió. Con null la guardia no actúa y el texto del agente sale como está.
+ */
+export async function driveRequestOf(ctx: TurnContext, customerText: string): Promise<string | null> {
+  const apiKey = ctx.config.openai.apiKey;
+  const text = customerText.trim();
+  if (!apiKey || !text) return null;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const res = await Promise.race([
+      chatCompletion({
+        apiKey,
+        model: ctx.config.openai.model,
+        baseUrl: ctx.config.openai.baseUrl,
+        temperature: 0,
+        maxTokens: 100,
+        track: { companyId: ctx.companyId, conversationId: ctx.conversationId, purpose: "revision" },
+        messages: [
+          { role: "system", content: DRIVE_REQUEST_SYSTEM },
+          { role: "user", content: `Último mensaje del cliente: ${text.slice(0, 400)}` },
+        ],
+        tools: [{ type: "function", function: { name: DRIVE_REQUEST_TOOL, description: "Indica si el cliente pidió algo concreto y qué.", parameters: DRIVE_REQUEST_PARAMS } }],
+        toolChoice: { type: "function", function: { name: DRIVE_REQUEST_TOOL } },
+      }),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), AUX_CHECK_TIMEOUT_MS);
+      }),
+    ]);
+    if (res === null) {
+      console.warn(`[agent] guardia de Drive: la revisión del pedido no respondió a tiempo (la guardia no actúa) convo=${ctx.conversationId}`);
+      return null;
+    }
+    return parseDriveRequest(res, text);
+  } catch (err) {
+    console.warn("[agent] guardia de Drive: la revisión del pedido falló (la guardia no actúa):", err instanceof Error ? err.message : err);
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
  * Ejecuta un turno completo. `history` debe incluir ya el último mensaje del
  * cliente (se lee de la BD después de persistirlo). Devuelve el texto final;
  * los adjuntos y acciones quedan acumulados en ctx.outbox / ctx.reminders.
@@ -1310,13 +1365,21 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
       console.warn(`[agent] cierre repetido descartado (cliente escribió durante la respuesta) convo=${ctx.conversationId}: ${final.slice(0, 160)}`);
       return "";
     }
-    // Guardia de Drive: el modelo le dice al cliente que no lo tiene. Si no buscó en este
-    // turno, busca el sistema; si hubo resultados (suyos o del sistema), ese texto no sale
-    // y responde de nuevo con los resultados a la vista. Un intento por turno.
-    if (final && !driveDenialRetried && toolNames.has("buscar_en_drive") && deniesHavingIt(final)) {
+    // Guardia de Drive (interruptor del negocio, apagado por defecto): el modelo le dice al
+    // cliente que no lo tiene. Solo actúa si el cliente pidió algo concreto (una revisión
+    // corta con IA dice qué): si el modelo no buscó en este turno, el sistema busca ESE
+    // nombre; si hubo resultados (suyos o del sistema), ese texto no sale y responde de
+    // nuevo con los resultados a la vista. Un intento por turno. Ante una pregunta general
+    // del pack («¿son actuales?») no hay búsqueda ni reintento: el texto sale como está.
+    const driveGuardOn = (ctx.config.agent as { driveDenialGuard?: boolean }).driveDenialGuard === true;
+    const driveAsked =
+      driveGuardOn && final && !driveDenialRetried && toolNames.has("buscar_en_drive") && deniesHavingIt(final)
+        ? await driveRequestOf(ctx, trailingUserText(history))
+        : null;
+    if (final && driveAsked) {
       driveDenialRetried = true;
       const searched = (ctx.turnLog ?? []).some((t) => DRIVE_SEARCH_TOOLS.includes(t.tool));
-      const query = cleanDriveQuery(trailingUserText(history)).slice(0, 120);
+      const query = driveAsked;
       const product = driveProductInFocus(ctx);
       let result: string | null = null;
       if (!searched && product && query) {

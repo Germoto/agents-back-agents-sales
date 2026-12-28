@@ -395,6 +395,10 @@ model AgentConfig {
   // intenta una vez con el argumento de valor y luego DERIVA a un asesor humano
   // (en vez de cerrarse con el precio del catálogo). Apagado por defecto.
   negotiationHandoff   Boolean  @default(false)
+  // Guardia de Drive «no lo tengo sin buscar»: si el agente le niega al cliente un tema
+  // que pidió sin haberlo buscado, el sistema lo busca y le pide responder de nuevo.
+  // Solo actúa cuando el cliente pidió algo concreto. Apagada por defecto.
+  driveDenialGuard     Boolean  @default(false)
   // «Derivar si no sabe responder»: si el cliente pregunta algo que no está en
   // lo configurado (dato, producto, pedido especial), el agente NO inventa ni
   // promete consultar: deriva a un asesor con motivo CONSULTA. Apagado por defecto.

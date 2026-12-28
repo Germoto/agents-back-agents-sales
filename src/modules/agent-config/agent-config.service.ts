@@ -34,6 +34,7 @@ function mapAgentConfig(config: {
   muteAfterSale?: boolean;
   muteAfterSaleHours?: number | null;
   negotiationHandoff?: boolean;
+  driveDenialGuard?: boolean;
   unknownHandoff?: boolean;
   promptCache?: boolean;
   humanChatAlerts?: boolean;
@@ -73,6 +74,7 @@ function mapAgentConfig(config: {
     muteAfterSale: config.muteAfterSale ?? true,
     muteAfterSaleHours: config.muteAfterSaleHours ?? null,
     negotiationHandoff: config.negotiationHandoff ?? false,
+    driveDenialGuard: config.driveDenialGuard ?? false,
     unknownHandoff: config.unknownHandoff ?? false,
     promptCache: config.promptCache ?? false,
     humanChatAlerts: config.humanChatAlerts ?? true,
@@ -111,6 +113,7 @@ export async function upsertAgentConfig(companyId: string, data: {
   salesStyle: string;
   rules: string[];
   negotiationHandoff?: boolean;
+  driveDenialGuard?: boolean;
   unknownHandoff?: boolean;
   promptCache?: boolean;
   humanChatAlerts?: boolean;
@@ -170,6 +173,7 @@ export async function upsertAgentConfig(companyId: string, data: {
     ...(typeof data.negotiationHandoff === "boolean"
       ? { negotiationHandoff: data.negotiationHandoff }
       : {}),
+    ...(typeof data.driveDenialGuard === "boolean" ? { driveDenialGuard: data.driveDenialGuard } : {}),
     ...(typeof data.unknownHandoff === "boolean" ? { unknownHandoff: data.unknownHandoff } : {}),
     ...(typeof data.promptCache === "boolean" ? { promptCache: data.promptCache } : {}),
     ...(typeof data.humanChatAlerts === "boolean" ? { humanChatAlerts: data.humanChatAlerts } : {}),
