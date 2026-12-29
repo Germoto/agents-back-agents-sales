@@ -19,6 +19,8 @@ import { startWhatsappGroupsWorker } from "./modules/whatsapp-groups/whatsapp-gr
 import { startExternalOrdersWorker } from "./modules/orders/external-orders.worker";
 import { startOutgoingWebhooksWorker } from "./modules/outgoing-webhooks/outgoing-webhooks.worker";
 
+import { startLoopMonitor } from "./lib/loop-monitor";
+
 const httpServer = createServer(app);
 
 // Inicializar Socket.IO sobre el mismo servidor HTTP
@@ -26,6 +28,8 @@ socketService.init(httpServer);
 
 httpServer.listen(env.PORT, () => {
   console.log(`Server running on port ${env.PORT} (HTTP + WebSocket)`);
+  // Medidor del propio proceso: avisa en el log cuando algo lo deja trabado.
+  startLoopMonitor();
   // Worker de recordatorios/seguimientos (node-cron, in-process)
   startScheduler();
   // Worker de estado de entrega: reintenta mensajes que el gateway marcó failed

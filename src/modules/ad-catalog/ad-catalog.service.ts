@@ -11,6 +11,20 @@ import { companyHasLines } from "../whatsapp-lines/lines.core";
 
 const normalize = (s: string) => s.trim().toLowerCase();
 
+/**
+ * Copia en memoria del catálogo resuelto, por negocio. Lo piden la lista de chats, cada
+ * chat suelto y el CRM en cada refresco: sin copia eran dos consultas por pedido. Se
+ * limpia al crear, editar o borrar una entrada; el plazo corto cubre lo demás (p. ej.
+ * un producto renombrado).
+ */
+const RESOLVED_TTL_MS = 60_000;
+const resolvedCache = new Map<string, { at: number; map: Map<string, AdCatalogResolved> }>();
+
+/** Olvida la copia del catálogo de un negocio (tras cualquier cambio en sus entradas). */
+export function clearAdCatalogCache(companyId: string): void {
+  resolvedCache.delete(companyId);
+}
+
 /** Valida que el producto (si viene) pertenezca al tenant. */
 async function ensureProduct(companyId: string, productId: string | null | undefined) {
   if (!productId) return;
@@ -65,10 +79,12 @@ export async function createAdCatalogEntry(
   const matchers = [...new Set(data.matchers.map((m) => m.trim()).filter(Boolean))];
   if (!matchers.length) throw new AppError("Agrega al menos un ID o título del anuncio", 422);
   await ensureProduct(companyId, data.productId);
-  return prisma.adCatalogEntry.create({
+  const created = await prisma.adCatalogEntry.create({
     data: { companyId, description: data.description.trim(), matchers, productId: data.productId ?? null, ...crmActionData(data) },
     include: { product: { select: { id: true, name: true } } },
   });
+  clearAdCatalogCache(companyId);
+  return created;
 }
 
 export async function updateAdCatalogEntry(
@@ -86,7 +102,7 @@ export async function updateAdCatalogEntry(
     crmId: data.crmId !== undefined ? data.crmId : existing.crmId,
     crmColumnId: data.crmColumnId !== undefined ? data.crmColumnId : existing.crmColumnId,
   };
-  return prisma.adCatalogEntry.update({
+  const updated = await prisma.adCatalogEntry.update({
     where: { id },
     data: {
       ...(data.description !== undefined ? { description: data.description.trim() } : {}),
@@ -96,12 +112,15 @@ export async function updateAdCatalogEntry(
     },
     include: { product: { select: { id: true, name: true } } },
   });
+  clearAdCatalogCache(companyId);
+  return updated;
 }
 
 export async function deleteAdCatalogEntry(companyId: string, id: string) {
   const existing = await prisma.adCatalogEntry.findFirst({ where: { id, companyId } });
   if (!existing) throw new AppError("Entrada del catálogo no encontrada", 404);
   await prisma.adCatalogEntry.delete({ where: { id } });
+  clearAdCatalogCache(companyId);
 }
 
 export type AdCatalogResolved = {
@@ -116,6 +135,8 @@ export type AdCatalogResolved = {
 
 /** Map matcher(normalizado) → {descripción, producto}, para resolver en lote. */
 export async function resolveAdCatalog(companyId: string): Promise<Map<string, AdCatalogResolved>> {
+  const cached = resolvedCache.get(companyId);
+  if (cached && Date.now() - cached.at < RESOLVED_TTL_MS) return cached.map;
   const entries = await listAdCatalog(companyId);
   const map = new Map<string, AdCatalogResolved>();
   for (const entry of entries) {
@@ -131,6 +152,7 @@ export async function resolveAdCatalog(companyId: string): Promise<Map<string, A
       });
     }
   }
+  resolvedCache.set(companyId, { at: Date.now(), map });
   return map;
 }
 

@@ -409,7 +409,7 @@ export async function recordMessage(opts: {
       ...(opts.callStatus ? { callStatus: opts.callStatus } : {}),
       ...(opts.rawPayload !== undefined ? { rawPayload: opts.rawPayload } : {}),
     },
-    select: { id: true, role: true, message: true, mediaUrl: true, mediaType: true, fileName: true, createdAt: true },
+    select: { id: true, role: true, message: true, mediaUrl: true, mediaType: true, fileName: true, createdAt: true, deliveryStatus: true, quotedPreview: true, callStatus: true },
   });
   // Subir el chat al tope de la lista: TODO mensaje (entrante, del bot, del humano,
   // respuesta rápida o recordatorio) actualiza lastMessageAt. listConversations ordena
@@ -435,6 +435,11 @@ export async function recordMessage(opts: {
     mediaType: created.mediaType,
     fileName: created.fileName,
     createdAt: created.createdAt,
+    // El panel pinta el mensaje con este aviso, sin esperar la consulta: van los datos
+    // que ya se conocen al guardarlo (el resto llega con la confirmación).
+    deliveryStatus: created.deliveryStatus,
+    quotedPreview: created.quotedPreview,
+    callStatus: created.callStatus,
   });
   return created.id;
 }
