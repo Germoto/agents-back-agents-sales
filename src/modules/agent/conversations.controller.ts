@@ -28,6 +28,7 @@ import {
 } from "./conversation.service";
 import { CANCEL_REASON, cancelPendingReminders } from "../scheduler/scheduler.service";
 import { touchStickerByUrl } from "../stickers/stickers.service";
+import { answerPendingOnce } from "./agent.service";
 import { clearSpecialPrice, noteAdvisorMessage, setSpecialPrice } from "./advisor-offer";
 
 export const listConversationsController = asyncHandler(async (req: Request, res: Response) => {
@@ -61,6 +62,15 @@ export const listMessagesController = asyncHandler(async (req: Request, res: Res
   const q = req.query as { before?: string; limit?: number };
   const page = await listConversationMessages(companyId, String(req.params.id), { before: q.before, limit: q.limit });
   res.json({ success: true, data: page.items, hasMore: page.hasMore });
+});
+
+/**
+ * «Responder con el bot»: en un chat en atención humana, el agente contesta una vez lo
+ * que el cliente dejó sin responder (solo dudas). El chat sigue pausado.
+ */
+export const answerOnceConversationController = asyncHandler(async (req: Request, res: Response) => {
+  const data = await answerPendingOnce(req.user!.companyId, String(req.params.id));
+  res.json({ success: true, data });
 });
 
 export const pauseConversationController = asyncHandler(async (req: Request, res: Response) => {

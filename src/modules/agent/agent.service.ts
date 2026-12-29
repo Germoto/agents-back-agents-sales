@@ -11,6 +11,7 @@ import { PERSON_OFFER_SOURCES, noteAdvisorMessage } from "./advisor-offer";
 import { AGENT_OFFER_SOURCE, agreedPriceGuard } from "./agreed-price";
 import { Prisma, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
+import { AppError } from "../../lib/app-error";
 import { saleMuteDecision } from "./sale-mute";
 import { env } from "../../config/env";
 import { buildBotConfig } from "../bot/bot.service";
@@ -913,6 +914,8 @@ export interface TurnJob {
   customerId: string;
   customerPhone: string;
   account: string | null;
+  /** «Responder con el bot»: turno único en un chat en atención humana (solo dudas). */
+  answerOnly?: boolean;
 }
 
 interface PendingTurn {
@@ -1037,18 +1040,30 @@ async function applyPendingAdTouch(ctx: TurnContext): Promise<void> {
  * frescos (el turno está desfasado del inbound) y responde una sola vez con todo
  * el historial acumulado.
  */
-async function processConversationTurn(job: TurnJob): Promise<void> {
+/** Lo que deja un turno: cuántos mensajes salieron al cliente y, si la IA falló, el motivo. */
+interface TurnOutcome {
+  sent: number;
+  error?: string;
+}
+
+async function processConversationTurn(job: TurnJob): Promise<TurnOutcome> {
   const { companyId, conversationId, customerId, customerPhone, account } = job;
+  const answerOnly = job.answerOnly === true;
+  const none: TurnOutcome = { sent: 0 };
 
   // Estado fresco: pudo haber cambiado (p.ej. el dueño pausó el bot entre medio).
   const runtime = await getConversationRuntime(conversationId);
-  if (!runtime) return;
-  if (runtime.botPaused) return;
+  if (!runtime) return none;
+  // «Responder con el bot» corre justamente con el chat pausado; el turno normal no.
+  if (runtime.botPaused !== answerOnly) return none;
   // Defensivo: si el bot está activo pero el estado quedó con la derivación vieja
   // (chats pausados/reactivados antes de este fix), se limpia aquí mismo.
-  if (runtime.state.status === "ASESOR_HUMANO" || String(runtime.state.pendingAction ?? "").startsWith("HUMAN")) {
+  if (!answerOnly && (runtime.state.status === "ASESOR_HUMANO" || String(runtime.state.pendingAction ?? "").startsWith("HUMAN"))) {
     clearHumanHandoff(runtime.state);
   }
+  // El turno a pedido no cambia en qué quedó el chat: se repone al guardar.
+  const keptStatus = runtime.state.status;
+  const keptPendingAction = runtime.state.pendingAction;
 
   // Pedido de la tienda web sin cerrar: el agente lo recibe como contexto (productos, total,
   // método, estado y rechazo de Mercado Pago). Sin pedido web no cambia nada.
@@ -1063,7 +1078,7 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
     config = await buildBotConfig(companyId, account ?? undefined);
   } catch (err) {
     console.error("[agent] buildBotConfig (turno) falló:", err instanceof Error ? err.message : err);
-    return;
+    return answerOnly ? { sent: 0, error: "No se pudo cargar la configuración del agente." } : none;
   }
 
   // Canal web (widget embebido): el sender emite por socket al visitante; los
@@ -1074,7 +1089,7 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
   const sender = isWeb ? webSender(conversationId) : await senderForChat(companyId, conversationId, waSender);
   if (!sender) {
     console.warn(`[agent] empresa ${companyId} sin WhatsappConfig activa con account`);
-    return;
+    return answerOnly ? { sent: 0, error: "Este chat no tiene una línea de WhatsApp conectada." } : none;
   }
 
   const history = await buildHistory(conversationId);
@@ -1089,6 +1104,7 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
     outbox: [],
     reminders: [],
     adminNotices: [],
+    ...(answerOnly ? { answerOnly: true } : {}),
   };
 
   // Memoria durable de compras: productos ya comprados/entregados (comprobantes
@@ -1100,14 +1116,17 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
 
   // Clic de anuncio aún no atendido (primer mensaje del lead o cliente que vuelve
   // por otro anuncio): señal para los flujos y producto del anuncio en foco.
-  await applyPendingAdTouch(ctx);
+  if (!answerOnly) await applyPendingAdTouch(ctx);
 
   // Modo FLOW: corre el motor de flujos guiados en lugar del agente IA. El motor
   // envía todo por su propio IO (deliver) y deja el estado en ctx.state.
   // Modo HYBRID: el flujo va primero; si no habló (ningún flujo se disparó, o
   // terminó en «Pasar al agente IA» sin mensaje de transición) sigue el agente.
   const botMode = config.business.botMode;
-  if (botMode === "FLOW" || botMode === "HYBRID") {
+  // «Responder con el bot» va directo al agente IA: los flujos no corren en un chat pausado.
+  if (answerOnly) {
+    if (botMode === "HYBRID") ctx.customerFlowVars = await getCustomerFlowVars(customerId);
+  } else if (botMode === "FLOW" || botMode === "HYBRID") {
     const takeover = botMode === "HYBRID" && Boolean((ctx.state.flow as { aiTakeover?: unknown } | undefined)?.aiTakeover);
     let flowResult: FlowTurnResult | null = null;
     try {
@@ -1118,7 +1137,7 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
     const flowSpoke = Boolean(flowResult && (flowResult.paused || flowResult.awaiting || flowResult.emitted > 0));
     if (botMode === "FLOW" || flowSpoke) {
       await saveState(conversationId, ctx.state);
-      return;
+      return none;
     }
     // HYBRID → agente IA con lo que el flujo recogió (ficha del cliente).
     ctx.customerFlowVars = await getCustomerFlowVars(customerId);
@@ -1134,7 +1153,7 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
   if (aiQuota.exhausted) {
     console.warn(`[agent] IA de prueba agotada (${aiQuota.used}/${aiQuota.cap}) company=${companyId}; turno omitido`);
     void warnPlatformAiExhausted(companyId, aiQuota).catch(() => undefined);
-    return;
+    return answerOnly ? { sent: 0, error: "La IA de prueba ya llegó a su tope." } : none;
   }
 
   // Notas de voz activas: el agente sabe si lo último del cliente fue un audio.
@@ -1147,6 +1166,7 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
 
   const stopTyping = startTypingKeepalive(sender, customerPhone, ctx);
   let finalText: string;
+  let aiError: string | undefined;
   try {
     finalText = await runAgentTurn(ctx, history);
     // Cuenta la respuesta contra el tope de la IA de prueba (no hace nada con key propia).
@@ -1156,7 +1176,9 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
     void notifyAiProviderRecovered(companyId).catch(() => undefined);
   } catch (err) {
     console.error("[agent] runAgentTurn falló:", err instanceof Error ? err.message : err);
-    finalText = "Disculpa, estoy teniendo un inconveniente. En un momento te atiendo.";
+    // A pedido del asesor no sale la disculpa genérica: el error vuelve al panel.
+    finalText = answerOnly ? "" : "Disculpa, estoy teniendo un inconveniente. En un momento te atiendo.";
+    if (answerOnly) aiError = "La IA no pudo responder. Inténtalo de nuevo en un momento.";
     // Falla accionable del proveedor (sin créditos, key inválida): alertar al
     // dueño por WhatsApp al PRIMER fallo (anti-spam 6h). Fire-and-forget.
     void alertAiProviderFailure(companyId, err).catch(() => undefined);
@@ -1225,6 +1247,10 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
     if (ctx.outbox.length) await sleep(gapMs);
     await deliver(sender, customerPhone, { kind: "text", text: finalText }, ctx);
   }
+  const outcome: TurnOutcome = {
+    sent: ctx.outbox.length + (finalText ? 1 : 0) + (ctx.outboxAfter?.length ?? 0),
+    ...(aiError ? { error: aiError } : {}),
+  };
 
   // Mensajes que deben llegar DESPUÉS de la respuesta (p. ej. enlaces de calendario
   // tras confirmar una cita).
@@ -1234,7 +1260,7 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
   }
 
   // El agente le dijo un precio menor sin guardarlo: se guarda aquí (o se avisa si baja del mínimo).
-  await agreedPriceGuard(ctx, finalText);
+  if (!answerOnly) await agreedPriceGuard(ctx, finalText);
 
   // Notas internas de las guardias del sistema: quedan en el chat para el dueño, el cliente no las ve.
   for (const note of ctx.systemNotes ?? []) {
@@ -1246,6 +1272,17 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
       message: note,
       rawPayload: { source: "agent-guard" },
     }).catch(() => undefined);
+  }
+
+  if (answerOnly) {
+    // Turno a pedido: el chat sigue como estaba (atención humana) y no se programa nada.
+    (ctx.guardEvents ??= []).push("respuesta a pedido del asesor: solo dudas, el chat sigue en atención humana");
+    ctx.state.status = keptStatus;
+    ctx.state.pendingAction = keptPendingAction;
+    recordTurnLog(ctx);
+    await saveState(conversationId, ctx.state);
+    console.log(`[agent] respuesta a pedido del asesor convo=${conversationId} enviados=${outcome.sent}`);
+    return outcome;
   }
 
   recordTurnLog(ctx);
@@ -1333,6 +1370,87 @@ async function processConversationTurn(job: TurnJob): Promise<void> {
     });
     await notifyAdmin(companyId, config, customerPhone, ctx.state.pendingAction, { optOut, cancelled, conversationId });
   }
+  return outcome;
+}
+
+/**
+ * Motivo por el que «Responder con el bot» no puede correr en este chat, o null si puede.
+ * Puro: recibe los datos ya leídos.
+ */
+export function answerOnceBlock(input: {
+  found: boolean;
+  botPaused: boolean;
+  lastRole: string | null;
+  optedOut: boolean;
+  botMode: string | null | undefined;
+  running: boolean;
+}): string | null {
+  if (!input.found) return "No se encontró la conversación.";
+  if (!input.botPaused) return "El bot ya está activo en este chat: responde solo.";
+  if (input.optedOut) return "Este cliente pidió no ser contactado.";
+  if (input.botMode === "FLOW") return "Este negocio trabaja solo con flujos: no hay agente IA que responda.";
+  if (input.lastRole !== "USER") return "No hay nada pendiente del cliente: lo último del chat lo escribió el negocio.";
+  if (input.running) return "El bot ya está respondiendo en este chat.";
+  return null;
+}
+
+/**
+ * «Responder con el bot»: en un chat en atención humana, el agente contesta UNA vez lo
+ * que el cliente dejó sin responder (solo dudas) y el chat sigue pausado. Usa el mismo
+ * candado por conversación que los turnos normales.
+ */
+export async function answerPendingOnce(companyId: string, conversationId: string): Promise<{ sent: number }> {
+  const convo = await prisma.conversation.findFirst({
+    where: { id: conversationId, companyId },
+    select: {
+      botPaused: true,
+      customerId: true,
+      customer: { select: { phone: true, optOutAt: true } },
+      company: { select: { botMode: true } },
+    },
+  });
+  // Lo último del chat sin contar notas internas ni avisos del sistema.
+  const last = convo
+    ? await prisma.conversationMessage.findFirst({
+        where: { conversationId, role: { in: ["USER", "ASSISTANT", "ADMIN"] } },
+        orderBy: { createdAt: "desc" },
+        select: { role: true },
+      })
+    : null;
+  const block = answerOnceBlock({
+    found: !!convo,
+    botPaused: convo?.botPaused === true,
+    lastRole: last?.role ?? null,
+    optedOut: !!convo?.customer?.optOutAt,
+    botMode: convo?.company?.botMode,
+    running: pendingTurns.get(conversationId)?.running === true,
+  });
+  if (block || !convo) throw new AppError(block ?? "No se encontró la conversación.", convo ? 409 : 404);
+
+  const job: TurnJob = {
+    companyId,
+    conversationId,
+    customerId: convo.customerId,
+    customerPhone: convo.customer?.phone ?? "",
+    account: null,
+    answerOnly: true,
+  };
+  let p = pendingTurns.get(conversationId);
+  if (!p) {
+    p = { timer: null, running: false, dirty: false, job };
+    pendingTurns.set(conversationId, p);
+  }
+  p.running = true;
+  let outcome: TurnOutcome;
+  try {
+    outcome = await processConversationTurn(job);
+  } finally {
+    p.running = false;
+    // Con el chat pausado no hay turnos normales en cola: se suelta el candado.
+    if (!p.timer) pendingTurns.delete(conversationId);
+  }
+  if (outcome.error) throw new AppError(outcome.error, 422);
+  return { sent: outcome.sent };
 }
 
 function toReminderType(value: string): ScheduledMessageType {

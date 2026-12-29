@@ -42,6 +42,17 @@ import {
 import { deliveryDriveRefs } from "../../lib/google-drive";
 
 const MAX_ITERATIONS = 6;
+
+/**
+ * Nota del turno «Responder con el bot»: el asesor lleva el chat y pidió que el agente
+ * conteste lo que el cliente dejó sin respuesta. Genérica para todos los negocios.
+ */
+export const ANSWER_ONLY_NOTE =
+  "TURNO A PEDIDO DEL ASESOR: este chat lo atiende un asesor humano y te pidió responder SOLO lo que el cliente dejó sin contestar en sus últimos mensajes. " +
+  "Responde esa duda de forma breve y útil con la información que tienes (producto, archivos, lo que ya compró). " +
+  "En este turno NO cobras, NO envías métodos ni links de pago, NO validas pagos, NO entregas productos, NO registras pedidos ni citas y NO prometes escribirle después. " +
+  "Si el cliente pide algo de eso, dile en una línea que el asesor lo atiende enseguida. No ofrezcas otros productos ni cierres con una pregunta de venta. " +
+  "Si de verdad no hay nada pendiente que responder, no escribas nada.";
 /** Frases típicas de "no me escribas más" (sin acentos obligatorios). */
 const OPT_OUT_RE =
   /\b((ya )?no (me |nos |m)?(escrib|molest|insist|mand|envi)|dej(a|e|en|ar) de (escribir|molestar|insistir|mandar|enviar)|no (me )?(vuelv|vuelva|vuelvan|volver) a escribir|b[oó]rr(a|e|en)(me|nos)|elim[ií]n(a|e|en)(me|nos)|no (me )?interesa[,.! ]+(no|ya no|deja|dejen)|no quiero (que (me )?escrib|recibir|m[aá]s mensajes)|s[aá](c|q)(a|ame|anos|uenme|enme|uennos) de (la|su|tu) lista|^\s*stop\s*$)/i;
@@ -788,6 +799,9 @@ export async function driveRequestOf(ctx: TurnContext, customerText: string): Pr
  */
 export async function runAgentTurn(ctx: TurnContext, history: ChatMessage[]): Promise<string> {
   const final = await runAgentTurnCore(ctx, history);
+  // «Responder con el bot» no programa nada (el seguimiento sigue con el asesor) y nunca
+  // manda el genérico «tuve un problema»: si no hay respuesta, el panel lo avisa.
+  if (ctx.answerOnly) return final === FALLBACK_TEXT ? "" : final;
   // Respaldo aparte del turno: nunca cambia lo que se le responde al cliente.
   await customerPromiseBackup(ctx, history, final).catch((err) =>
     console.warn("[agent] promesa del cliente: la revisión falló (sin efecto):", err instanceof Error ? err.message : err),
@@ -1118,7 +1132,12 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
   // Opt-out determinista (red de seguridad): si el texto parece pedir que no le
   // escriban más, se recuerda al modelo la regla NO_CONTACTAR. El modelo decide
   // (evita falsos positivos tipo "no me escribas por ahora, te aviso").
-  if (inboundText && OPT_OUT_RE.test(inboundText)) {
+  const answerOnly = !!ctx.answerOnly;
+  // «Responder con el bot»: turno único a pedido del asesor. La nota va al final para que
+  // pese más que las reglas de venta del prompt.
+  if (answerOnly) messages.push({ role: "system", content: ANSWER_ONLY_NOTE });
+
+  if (!answerOnly && inboundText && OPT_OUT_RE.test(inboundText)) {
     messages.push({
       role: "system",
       content:
@@ -1134,12 +1153,12 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
   // resto del turno sigue normal con el resultado del tool.
   // «La reviso yo»: la captura no se valida ni pasa por el modelo. Se responde al
   // cliente, se avisa al dueño y el turno termina aquí (el cierre del turno pausa el bot).
-  if (shouldReportReceipt(ctx)) {
+  if (!answerOnly && shouldReportReceipt(ctx)) {
     console.log(`[agent] pago reportado al dueño (revisión manual) convo=${ctx.conversationId}`);
     await reportPaymentForReview(ctx);
     return "";
   }
-  const forceByReceipt = shouldForceValidation(ctx);
+  const forceByReceipt = !answerOnly && shouldForceValidation(ctx);
   if (forceByReceipt) {
     ctx.state.receiptAutoHandledAt = ctx.state.lastReceipt?.at ?? new Date().toISOString();
     console.log(
@@ -1149,7 +1168,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
   // El sistema pidió el nombre del titular y el cliente respondió: se valida sí o sí
   // (pasó en prod: dio el nombre, el modelo calló y el pago quedó sin validar).
   const forceByAsk =
-    !forceByReceipt && !ownerReviewsPayments(ctx.config.payment) && answeredValidationAsk(ctx.state, trailingUserText(history));
+    !answerOnly && !forceByReceipt && !ownerReviewsPayments(ctx.config.payment) && answeredValidationAsk(ctx.state, trailingUserText(history));
   if (forceByAsk) {
     ctx.state.validationAskForcedAt = ctx.state.lastValidationAsk?.at ?? null;
     (ctx.guardEvents ??= []).push("validación forzada: el cliente respondió el dato que se le pidió para validar el pago");
@@ -1162,7 +1181,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
   // No puede depender del modelo (pasó en prod: producto en foco perfecto y el
   // modelo saludó genérico sin presentar). Solo primer contacto real: campañas
   // y recordatorios ya tienen mensajes del negocio en el historial y se excluyen.
-  const forcePresentation = !forceValidation && shouldForcePresentation(ctx, history);
+  const forcePresentation = !answerOnly && !forceValidation && shouldForcePresentation(ctx, history);
   if (forcePresentation) {
     console.log(
       `[agent] forzando enviar_ficha (producto en foco ${ctx.state.selectedProductId} sin presentar, primer contacto) convo=${ctx.conversationId}`,
@@ -1177,7 +1196,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
   // pago YA está aprobado se fuerza entregar_por_correo en la 1ª iteración; si
   // el comprobante viene en el mismo lote, el pendiente lo cumple la aprobación.
   let forceEmailDelivery = false;
-  const inboundEmail = inboundText && emailDeliveryAvailable(ctx.config) ? extractEmail(inboundText) : null;
+  const inboundEmail = !answerOnly && inboundText && emailDeliveryAvailable(ctx.config) ? extractEmail(inboundText) : null;
   // El historial "trailing" puede seguir incluyendo el mensaje del correo si el
   // bot cerró el turno sin texto: si ya se entregó a ese correo y no hay un
   // comprobante nuevo desde entonces, no es un pedido nuevo.
@@ -1267,9 +1286,9 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
     const c = await prisma.customer.findUnique({ where: { id: ctx.customerId }, select: { adSourceId: true, lastAdSourceId: true } }).catch(() => null);
     ctx.adSourceIds = [c?.adSourceId, c?.lastAdSourceId].filter((x): x is string => !!x);
   }
-  const toolNames = new Set(toolDefinitionsFor(ctx.config).map((t) => t.function.name.toLowerCase()));
+  const toolNames = new Set(toolDefinitionsFor(ctx.config, undefined, { answerOnly }).map((t) => t.function.name.toLowerCase()));
   let mpLinkGuardTried = false;
-  const postponeGuardOn = postponeAvailable(ctx.config);
+  const postponeGuardOn = !answerOnly && postponeAvailable(ctx.config);
   let postponeGuardTried = false;
   let postponePromise = "";
   for (let i = 0; i < MAX_ITERATIONS; i++) {
@@ -1282,7 +1301,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
       cache,
       messages,
       // El producto en foco puede cambiar dentro del turno: el alcance se recalcula en cada vuelta.
-      tools: toolDefinitionsFor(ctx.config, chatScopeOf(ctx)),
+      tools: toolDefinitionsFor(ctx.config, chatScopeOf(ctx), { answerOnly }),
       toolChoice:
         i === 0 && forceValidation
           ? { type: "function", function: { name: "validar_pago" } }
@@ -1499,7 +1518,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
     // seguimiento). Ese texto no sale: si en el turno aún no se envió un link, se envía
     // uno nuevo con enviar_metodos_pago y el modelo reescribe su cierre sin la URL.
     // Comparte el intento único por turno con la guardia de la promesa.
-    if (final && mpGuardOn && pastesMpLink(final, systemPrompt)) {
+    if (final && mpGuardOn && !answerOnly && pastesMpLink(final, systemPrompt)) {
       if (!mpLinkGuardTried) {
         mpLinkGuardTried = true;
         let result = "";
@@ -1526,7 +1545,7 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
     // herramienta (pasó en prod: el cliente se quedó esperando el link). Se envía de
     // verdad con los controles de siempre de enviar_metodos_pago y el modelo reescribe
     // su cierre sabiendo el resultado. Una sola vez por turno.
-    if (final && mpGuardOn && promisesPaymentLink(final, ctx.state)) {
+    if (final && mpGuardOn && !answerOnly && promisesPaymentLink(final, ctx.state)) {
       if (!mpLinkGuardTried && !ctx.mpLinkSentThisTurn) {
         mpLinkGuardTried = true;
         const result = await executeTool("enviar_metodos_pago", { soloLink: true }, ctx).catch((err) =>

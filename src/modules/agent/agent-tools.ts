@@ -348,8 +348,12 @@ export function chatScopeOf(ctx: TurnContext): ChatScope {
  * una acción limitada a ciertos productos o anuncios solo aparece en los chats que
  * corresponden. Sin `chat` no se filtra nada (uso fuera de un turno).
  */
-export function toolDefinitionsFor(config: BotConfig, chat?: ChatScope): ToolDefinition[] {
+export function toolDefinitionsFor(config: BotConfig, chat?: ChatScope, opts?: { answerOnly?: boolean }): ToolDefinition[] {
   const hidden = new Set<string>();
+  // «Responder con el bot»: solo consulta. Todo lo que cobra, entrega, agenda o deriva se oculta.
+  if (opts?.answerOnly) {
+    for (const t of TOOL_DEFINITIONS) if (!ANSWER_ONLY_TOOLS.has(t.function.name)) hidden.add(t.function.name);
+  }
   if (!agencySearchAvailable(config)) hidden.add("buscar_agencias");
   if (!emailDeliveryAvailable(config)) hidden.add("entregar_por_correo");
   if (!crmToolAvailable(config)) hidden.add("actualizar_crm");
@@ -377,10 +381,37 @@ export function toolDefinitionsFor(config: BotConfig, chat?: ChatScope): ToolDef
       t.function.name === "registrar_pedido" || t.function.name === "registrar_pedido_carrito" ? orderToolWithShipping(t, shipCfg) : t,
     );
   }
+  // «Responder con el bot»: las acciones externas (otros sistemas) tampoco se ofrecen.
+  if (opts?.answerOnly) return base;
   const dynamic = agentHttpActionsOf(config)
     .filter((a) => !chat || actionInScope(a.scope, chat))
     .map(httpActionToolDef);
   return dynamic.length ? [...base, ...dynamic] : base;
+}
+
+/**
+ * Herramientas que quedan en «Responder con el bot» (turno único en un chat en atención
+ * humana): buscar y mostrar información. Nada que cobre, valide, entregue, agende,
+ * programe seguimientos o derive.
+ */
+export const ANSWER_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  "buscar_producto",
+  "enviar_ficha",
+  "enviar_catalogo",
+  "enviar_multimedia",
+  "buscar_agencias",
+  "buscar_en_drive",
+  "obtener_muestra",
+  "enviar_archivo_drive",
+  "ver_carrito",
+  "consultar_disponibilidad",
+  "enviar_sticker",
+  "enviar_nota_de_voz",
+]);
+
+/** ¿La herramienta se puede usar en «Responder con el bot»? Puro. */
+export function allowedInAnswerOnly(name: string): boolean {
+  return ANSWER_ONLY_TOOLS.has(name);
 }
 
 /** Variante de enviar_metodos_pago para negocios con Mercado Pago en el chat. */
@@ -767,6 +798,10 @@ export interface TurnContext {
    *  mismo turno de la presentación, "complete" mandando los archivos on-demand
    *  (showInPresentation=false) vía enviar_multimedia. Transitorio por turno. */
   presentedThisTurn?: string[];
+  /** «Responder con el bot»: turno único a pedido del asesor en un chat en atención humana.
+   *  Solo responde dudas: quedan las herramientas de consulta (ANSWER_ONLY_TOOLS) y el
+   *  cierre del turno no cobra, no programa seguimientos ni toca la derivación. */
+  answerOnly?: boolean;
   /** modo simulación (Pruebas): los tools que escriben datos compartidos/reales
    * (validar_pago, registrar pedidos, reservas) se stubean para no afectar datos. */
   simulate?: boolean;
@@ -3822,6 +3857,14 @@ export async function executeTool(
   args: Record<string, any>,
   ctx: TurnContext,
 ): Promise<string> {
+  // Segunda red de «Responder con el bot»: aunque el modelo (o una guardia) la nombre, no corre.
+  if (ctx.answerOnly && !allowedInAnswerOnly(name)) {
+    return JSON.stringify({
+      ok: false,
+      error: "No disponible en este turno.",
+      nota: "Este chat lo atiende un asesor. Responde solo la duda del cliente; si pide esta gestión, dile que el asesor la atiende.",
+    });
+  }
   if (name.startsWith("accion_")) {
     const action = agentHttpActionsOf(ctx.config).find((a) => a.toolName === name);
     if (!action) return JSON.stringify({ ok: false, error: `acción no disponible: ${name}` });

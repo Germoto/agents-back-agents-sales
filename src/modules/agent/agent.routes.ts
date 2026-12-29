@@ -9,6 +9,7 @@ import {
   getConversationController,
   listMessagesController,
   pauseConversationController,
+  answerOnceConversationController,
   pinConversationController,
   favoriteConversationController,
   starMessageController,
@@ -51,6 +52,7 @@ router.post("/conversations/start", requireAuth, startConversationController);
 router.post("/conversations/delete-bulk", requireAuth, deleteConversationsBulkController);
 router.get("/conversations/:id/messages", requireAuth, validate({ query: messagesQuerySchema }), listMessagesController);
 router.post("/conversations/:id/pause", requireAuth, pauseConversationController);
+router.post("/conversations/:id/answer-once", requireAuth, answerOnceConversationController);
 router.post("/conversations/:id/pin", requireAuth, pinConversationController);
 router.post("/conversations/:id/favorite", requireAuth, favoriteConversationController);
 router.post("/conversations/:id/star", requireAuth, starMessageController);

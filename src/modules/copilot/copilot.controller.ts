@@ -209,6 +209,7 @@ import { getAiReviewOverview } from "../scheduler/reminder-ai-review";
 import { ScheduledMessageStatus } from "@prisma/client";
 import { buildBotConfig } from "../bot/bot.service";
 import { buildFichaPreview, matchLevelArg } from "../agent/agent-tools";
+import { answerPendingOnce } from "../agent/agent.service";
 import {
   listAdCatalog,
   createAdCatalogEntry,
@@ -1244,6 +1245,23 @@ export const TOOLS: ToolDefinition[] = [
           phone: { type: "string", description: "teléfono (o id) del cliente" },
           activar: { type: "boolean", description: "true = pausar el bot (humano atiende); false = reactivar el bot" },
           motivo: { type: "string", description: "motivo corto al pausar (lo ve el dueño en el panel)" },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "responder_con_bot",
+      description:
+        "En un chat que está en ATENCIÓN HUMANA, hace que el agente IA conteste UNA sola vez lo que el cliente dejó sin responder, SIN reactivar el bot (botón «Responder con el bot» del panel). Sirve para dudas puntuales antes o después de la compra (cómo descargar, qué incluye, precio, un archivo). En ese turno el agente SOLO responde dudas: puede buscar productos, enviar la ficha, archivos y resultados de Drive, pero NO cobra, NO envía métodos ni links de pago, NO valida pagos, NO entrega, NO registra pedidos ni citas, NO programa recordatorios y NO deriva. El chat sigue en atención humana y no se repone ningún seguimiento. Es un mensaje REAL al cliente: llámala tras confirmación del dueño y antes lee el chat con leer_conversacion. Falla con el motivo si el bot ya está activo (ahí responde solo), si lo último del chat lo escribió el negocio (no hay nada pendiente), si el cliente pidió no ser contactado, si el negocio trabaja solo con flujos o si el bot ya está respondiendo. Devuelve enviados (0 = el agente no encontró nada que responder). Cada uso gasta una respuesta de IA. Para que el bot vuelva a atender del todo usa atencion_humana {activar:false}.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["phone"],
+        properties: {
+          phone: { type: "string", description: "teléfono (o id) del cliente" },
+          linea: { type: "string", description: "línea de WhatsApp del chat (nombre o «principal»); sin esto, el chat más reciente del cliente" },
         },
       },
     },
@@ -6363,6 +6381,26 @@ export async function runCopilotTool(
       }
     }
 
+    case "responder_con_bot": {
+      try {
+        const { customer, convo } = await findChatByRef(companyId, args.phone, args.linea);
+        const r = await answerPendingOnce(companyId, convo.id);
+        return {
+          result: JSON.stringify({
+            ok: true,
+            enviados: r.sent,
+            cliente: { phone: customer.phone, nombre: customer.name },
+            nota: r.sent
+              ? "El agente respondió la duda pendiente. El chat SIGUE en atención humana: no volverá a responder solo."
+              : "El agente no encontró nada que responder y no envió nada. El chat sigue en atención humana.",
+          }),
+          wrote: r.sent > 0,
+        };
+      } catch (err) {
+        return { result: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : "no se pudo responder" }), wrote: false };
+      }
+    }
+
     case "simular_conversacion": {
       const mensaje = String(args.mensaje ?? "").trim();
       if (!mensaje) return { result: JSON.stringify({ ok: false, error: "indica el mensaje del cliente de prueba" }), wrote: false };
@@ -9713,6 +9751,7 @@ export async function buildSystem(companyId: string, opts: { mode?: "panel" | "o
     "- RAZONAMIENTO DEL AGENTE: lo que el agente piensa para sí mismo nunca debe llegar al cliente. Si su texto trae una nota mental y debajo el mensaje (con o sin una etiqueta «Respuesta:»), el sistema envía solo el mensaje: la etiqueta se resuelve por la forma y, en textos de varias líneas, una consulta interna a la IA marca desde qué línea empieza el mensaje (la IA no reescribe nada y nada de esto se le escribe al cliente). Se ve en leer_conversacion → turnosDelAgente como «razonamiento quitado del texto…». Si un dueño reporta que el agente «pensó en voz alta» en un chat, revisa ese registro.",
     "- PROMESA DEL CLIENTE: con «Posponer cuando el cliente lo pide» encendido, si el cliente dice que pagará o escribirá después («mañana te yapeo») y el agente no agenda nada, el sistema lo revisa con la IA en una consulta interna (nunca le escribe al cliente) y programa el mensaje de respaldo del negocio: el día que dijo a la hora configurada, o tras la espera configurada si no dijo cuándo. Se ve en leer_conversacion → turnosDelAgente como «promesa del cliente: el sistema programó el mensaje de respaldo…» y en listar_recordatorios_programados.",
     "- ATENCIÓN HUMANA TRAS LA VENTA: al entregar una venta el número del cliente puede entrar a la lista «Números sin respuesta del bot» (interruptor del negocio o del producto, pauseHumanAfterSale). Esa lista es por número y, sin plazo, dura para siempre. Con varias líneas de WhatsApp y las compras sin compartir (por defecto), el comprador de una línea que escribe a OTRA línea sí recibe respuesta del bot en ese chat: ahí es un lead nuevo (un número puesto a mano, sin compras, sigue sin bot en todas). En la misma línea; por eso un comprador que vuelve por otro anuncio no recibe respuesta y el chat se pausa solo aunque lo reactives. Para que el bot lo atienda de nuevo, configurar_agente {reactivarBotTrasVentaHoras: 24} (null = nunca, valor por defecto): pasado ese tiempo desde su última compra y desde el último mensaje de un asesor, al escribir sale de la lista y el bot responde. ver_configuracion lo muestra como muteAfterSaleHours. No se liberan los números sin compra registrada ni los chats tomados o derivados.\n" +
+    "- RESPONDER CON EL BOT SIN REACTIVARLO: en un chat en atención humana, responder_con_bot (botón «Responder con el bot» en Conversaciones y en el chat del CRM) hace que el agente conteste UNA vez la duda que el cliente dejó sin responder y el chat sigue en atención humana. En ese turno solo responde dudas (información, ficha, archivos, Drive): no cobra, no valida pagos, no entrega, no agenda y no programa seguimientos. Úsalo cuando el dueño diga «que el bot le conteste eso nomás»; si quiere que el bot vuelva a vender y cobrar, es atencion_humana {activar:false}. No sirve si lo último del chat lo escribió el negocio.",
     "- ATENCIÓN HUMANA Y RECORDATORIOS: pasar un chat a atención humana (panel, atencion_humana, enviar_mensaje_cliente o enviar_respuesta_rapida) CANCELA los recordatorios automáticos pendientes de ese cliente; al devolver el chat al bot el sistema repone el seguimiento si el cliente escribió en las últimas 72 h, no tiene otro pendiente, no compró y no pidió no ser contactado. Por eso, si atiendes a alguien por aquí, devuélvelo al terminar. Si el dueño dice que un cliente «se quedó sin recordatorios», revisa PRIMERO si ese chat está o estuvo en atención humana. Y no confundas el ciclo normal con duplicados: cada mensaje del cliente cancela su serie y cada respuesta del agente crea otra, así que ver varias series CANCELADAS seguidas es lo esperado; solo sería un problema ver dos series PENDIENTES del mismo tipo para el mismo cliente.",
     "- RECORDATORIOS: los generales del negocio van por configurar_recordatorios; los PROPIOS de un producto (y la renovación de streaming) van en el campo reminderConfig del producto (actualizar_producto). REGLA: después de activar «posponer a pedido» (postpone) o el link de Mercado Pago «solo si lo piden» (mpChatMode ON_REQUEST), propón al dueño la línea para el prompt del agente y guárdala con configurar_agente tras su OK: el sistema le da la herramienta al agente, pero CUÁNDO usarla es política del negocio y vive en su prompt. Una secuencia post-venta PROGRAMADA (días después de la compra) NO existe como configuración: si te la piden, ofrece los mensajes post-entrega (digitalDelivery.followupMessages, inmediatos tras entregar) y dilo con honestidad.",
     "- PEDIDO WEB PAGADO POR EL CHAT Y PAGOS DE MÁS: si el cliente tiene un pedido de la tienda web sin cerrar (7 días) y paga por el chat una captura por el TOTAL de ese pedido (con su cupón), el agente lo reconoce como pago del pedido completo aunque el chat tuviera en foco uno solo de sus productos: el comprobante queda con TODOS los productos, se entregan todos y el pedido web queda «Pagado por chat». Si alguien paga DE MÁS y el monto no coincide con el precio vigente, el precio de lista, un plan del producto ni el total de su pedido web, el agente NO lo aprueba solo: lo deja EN_REVISION en Comprobantes y pasa el chat a un asesor (mismo camino que «La reviso yo»). Pagar el precio de lista cuando había oferta sigue aprobándose. Si el dueño pregunta por qué un pago quedó en revisión, revisa el monto esperado y el leído en listar_comprobantes.\n" +
