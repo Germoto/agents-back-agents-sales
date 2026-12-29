@@ -98,6 +98,16 @@ const okApi = api;
   del = await T.assignAndBuildDelivery(cfg({ ...on, assignmentMode: "MANUAL" }), ["p1"], opts());
   t("manual: sigue manual", [del.delivered, del.manualNeeded], [[], ["Megapack"]]);
 
+  // ---------- reenvío: sale la entrega, no la oferta de otro producto
+  const st = { business: { name: "Neg", timezone: "America/Lima" }, products: [
+    { id: "p1", slug: "dj", name: "Megapack", price: "10", productType: "digital", digitalDelivery: { instructions: "Tu acceso: https://drive/x", assignmentMode: "STATIC", crossSellProductId: "p2", crossSellPitch: "Oferta: Visuales a 17.50" } },
+    { id: "p2", slug: "vis", name: "Visuales", price: "25", productType: "digital", digitalDelivery: { instructions: "x" } },
+  ] };
+  del = await T.assignAndBuildDelivery(st, ["p1"], opts({ simulate: true }));
+  t("entrega normal: incluye la oferta del otro producto", [texts(del), del.offeredCrossSellId], [["Tu acceso: https://drive/x", "Oferta: Visuales a 17.50"], "p2"]);
+  del = await T.assignAndBuildDelivery(st, ["p1"], opts({ resend: true, receiptId: null }));
+  t("reenvío: solo la entrega, sin oferta ni invitación al catálogo", [texts(del), del.offeredCrossSellId, del.offeredCatalog, del.linkOffers], [["Tu acceso: https://drive/x"], null, false, []]);
+
   console.log(`entrega con acción opcional (completa): ${ok} ok, ${bad} fallas`);
   process.exit(bad ? 1 : 0);
 })().catch((e) => { console.log("FALLA", e); process.exit(1); });

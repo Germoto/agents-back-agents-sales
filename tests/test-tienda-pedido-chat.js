@@ -23,12 +23,14 @@ const def = (k, v) => Object.defineProperty(db, k, { configurable: true, value: 
 
   // ---------- se carga cuando el cliente usa su chat
   let found = order(), where = null;
-  def("storeOrder", { findFirst: async (q) => { where = q.where; return found; } });
+  def("storeOrder", { findMany: async (q) => { where = q.where; return found ? (Array.isArray(found) ? found : [found]) : []; } });
   def("company", { findUnique: async () => ({ slug: "pack" }) });
   let state = {};
   t("pedido pendiente: el estado cambia", await R.syncWebOrderContext("c1", "cu1", state, now), true);
   t("foco en el producto principal y precio del chat = TOTAL del pedido", [state.selectedProductId, state.activeOffer.productId, state.activeOffer.priceText, state.activeOffer.source, state.status, state.webCart.price], ["p1", "p1", "65.00", "web", "INTERESADO", 65]);
-  t("busca pedidos sin cerrar de los últimos 7 días, sin borradores ni tienda física", [where.customerId, where.status.in, now.getTime() - where.createdAt.gte.getTime(), where.NOT.length], ["cu1", ["PENDIENTE", "EN_REVISION"], 7 * 24 * 3600 * 1000, 2]);
+  t("busca pedidos sin cerrar de los últimos 7 días, sin filtros sobre el JSON en la consulta", [where.customerId, where.status.in, now.getTime() - where.createdAt.gte.getTime(), "NOT" in where], ["cu1", ["PENDIENTE", "EN_REVISION"], 7 * 24 * 3600 * 1000, false]);
+  t("borradores y tienda física no cuentan; un pedido sin esas claves sí", [R.isChatWebOrder({ draft: true }), R.isChatWebOrder({ kind: "PHYSICAL" }), R.isChatWebOrder({ pricing: { total: 65 } }), R.isChatWebOrder(null)], [false, false, true, true]);
+  { const s2 = {}; found = [order({ id: "borr", metadata: { draft: true } }), order({ id: "o1" })]; await R.syncWebOrderContext("c1", "cu1", s2, now); t("salta el borrador más nuevo y carga el pedido completo", s2.webCart.storeOrderId, "o1"); found = order(); }
   t("link para terminar: el carrito con sus productos", state.webCart.linkUrl, "https://pack.tienda.test/carrito?items=p1,p2");
   t("mismo pedido sin novedades: no vuelve a guardar", await R.syncWebOrderContext("c1", "cu1", state, new Date(now.getTime() + 60000)), false);
   found = order({ paymentMethod: "MANUAL", metadata: { payChoice: "WALLET", pricing: { total: 65 } } });
@@ -51,7 +53,7 @@ const def = (k, v) => Object.defineProperty(db, k, { configurable: true, value: 
   t("sin pedido web: el chat queda igual", [await R.syncWebOrderContext("c1", "cu1", state, now), state], [false, {}]);
   state = { webCart: { storeOrderId: "o7", productIds: ["p1"], productName: "x", price: 10, priceText: "S/ 10.00", linkUrl: "https://l", at: now.toISOString() } };
   t("contexto de un aviso de recuperación sin pedido pendiente: no se toca aquí", [await R.syncWebOrderContext("c1", "cu1", state, now), state.webCart.storeOrderId], [false, "o7"]);
-  def("storeOrder", { findFirst: async () => { throw new Error("db caída"); } });
+  def("storeOrder", { findMany: async () => { throw new Error("db caída"); } });
   const warn = console.warn; console.warn = () => {};
   t("si la consulta falla, el chat sigue igual", await R.syncWebOrderContext("c1", "cu1", {}, now), false);
   console.warn = warn;
@@ -59,6 +61,7 @@ const def = (k, v) => Object.defineProperty(db, k, { configurable: true, value: 
   // ---------- al pagar por el chat
   const st = { webCart: { ...c, at: new Date().toISOString() } };
   t("captura por el total: paga todos los productos del pedido", T.webOrderProductIds(st, 65), ["p1", "p2"]);
+  t("foco en un producto de 45 pero la captura es por el total del pedido: paga todos", [T.webOrderProductIds(st, 45, 65), T.webOrderProductIds(st, 45, 50), T.webOrderTotal(st), T.webOrderTotal({})], [["p1", "p2"], null, 65, null]);
   t("otro monto: el chat sigue con su producto en foco", [T.webOrderProductIds(st, 45), T.webOrderProductIds(st, null), T.webOrderProductIds({}, 65)], [null, null, null]);
   t("pedido de un solo producto: nada que agregar", T.webOrderProductIds({ webCart: { ...c, productIds: ["p1"], at: new Date().toISOString() } }, 65), null);
   t("en revisión no se cobra de nuevo", T.webOrderProductIds({ webCart: { ...c, status: "EN_REVISION", at: new Date().toISOString() } }, 65), null);

@@ -156,6 +156,15 @@ export function webOrderContext(order: OrderForContext, linkUrl: string | null, 
   };
 }
 
+/**
+ * ¿Este pedido web sirve de contexto en el chat? Solo con el checkout completo (no cuenta
+ * quien solo dejó su celular) y de la tienda digital. Puro.
+ */
+export function isChatWebOrder(metadata: unknown): boolean {
+  const md = (metadata ?? {}) as { kind?: unknown; draft?: unknown };
+  return md.kind !== "PHYSICAL" && md.draft !== true;
+}
+
 /** Cuánto hacia atrás se busca el pedido web de un cliente que usa su chat. */
 export const WEB_ORDER_CONTEXT_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -168,14 +177,15 @@ export const WEB_ORDER_CONTEXT_MS = 7 * 24 * 60 * 60 * 1000;
  */
 export async function syncWebOrderContext(companyId: string, customerId: string, state: ConversationState, now: Date = new Date()): Promise<boolean> {
   try {
-    const order = await prisma.storeOrder.findFirst({
-      where: { companyId, customerId, status: { in: ["PENDIENTE", "EN_REVISION"] }, createdAt: { gte: new Date(now.getTime() - WEB_ORDER_CONTEXT_MS) },
-        // Solo pedidos con el checkout completo (no cuenta quien solo dejó su celular) y de la tienda digital.
-        NOT: [{ metadata: { path: ["kind"], equals: "PHYSICAL" } }, { metadata: { path: ["draft"], equals: true } }],
-      },
+    // El filtro de borradores y tienda física va en código: en la consulta, un NOT sobre una
+    // clave JSON que no existe compara con nulo y descartaba TODOS los pedidos.
+    const recent = await prisma.storeOrder.findMany({
+      where: { companyId, customerId, status: { in: ["PENDIENTE", "EN_REVISION"] }, createdAt: { gte: new Date(now.getTime() - WEB_ORDER_CONTEXT_MS) } },
       orderBy: { createdAt: "desc" },
+      take: 20,
       select: { id: true, status: true, productId: true, productIds: true, productName: true, amount: true, currency: true, paymentMethod: true, accessToken: true, items: true, metadata: true },
     });
+    const order = recent.find((o) => isChatWebOrder(o.metadata)) ?? null;
     const prev = state.webCart ?? null;
     if (!order) {
       // El pedido ya se pagó o se borró: el contexto que quedó cargado por el chat sobra.
@@ -337,7 +347,9 @@ export async function prepareWebCartMessage(msg: {
       const webCart: WebCartState = { storeOrderId: order.id, productIds, productName: order.productName, price: total, priceText, linkUrl, at: new Date().toISOString() };
       state.webCart = webCart;
       const purchased = Array.isArray(state.purchasedProductIds) ? state.purchasedProductIds : [];
-      if (productIds.length === 1 && !purchased.includes(productIds[0])) {
+      // Con varios productos queda en foco el principal y, como precio del chat, el TOTAL del
+      // pedido (igual que syncWebOrderContext). No pisa un precio ya acordado con el cliente.
+      if (!purchased.includes(productIds[0]) && (productIds.length === 1 || !state.activeOffer || state.activeOffer.source === "web")) {
         state.selectedProductId = productIds[0];
         // Mismo precio en el chat que en la web (mecanismo de precio personal).
         state.activeOffer = { productId: productIds[0], priceText: total.toFixed(2), at: new Date().toISOString(), source: "web" };

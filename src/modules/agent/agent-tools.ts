@@ -23,7 +23,7 @@ import { cleanDriveQuery } from "../drive/drive-link-guard";
 import { prisma } from "../../lib/prisma";
 import type { ToolDefinition } from "../../lib/openai";
 import { AGREED_PRICE_TOOL, agreedPriceFromReceipt, priceDealOf, runAgreedPriceTool } from "./agreed-price";
-import { isUnderpaid, paidAmountToSearch } from "./payment-amount";
+import { isUnderpaid, isUnknownOverpay, paidAmountToSearch } from "./payment-amount";
 import { OPTIONAL_ACTION_WAIT_MS, actionVarPrefix, renderOptionalFollowups, savedDeliveryVars, stripActionParts, withDeadline } from "./delivery-optional";
 import type { getBotConfig } from "../bot/bot.service";
 import { symbolFor } from "../../lib/currency";
@@ -1795,7 +1795,9 @@ export async function assignAndBuildDelivery(
   // El cross-sell sale también cuando el producto pasa a atención humana tras vender:
   // primero la oferta y recién después la pausa (antes nunca se enviaba). La invitación
   // a la tienda lo sigue reemplazando.
-  const skipCrossSell = Boolean(storeInviteUrl);
+  // Reenvío de una entrega: sale la entrega, no la oferta de otro producto (el cliente
+  // puede ya tenerlo y la oferta le dejaría un precio especial en el chat).
+  const skipCrossSell = Boolean(storeInviteUrl) || Boolean(opts.resend);
 
   for (const id of productIds) {
     const p = find(id);
@@ -1978,7 +1980,7 @@ export async function assignAndBuildDelivery(
 
   // Invitación al resto del catálogo (solo si hubo entrega automática, sin cross-sell,
   // sin handoff pendiente y sin pasar a humano).
-  if (delivered.length && !offeredCrossSellId && !storeInviteUrl && !shouldPauseHuman && !manualNeeded.length) {
+  if (delivered.length && !opts.resend && !offeredCrossSellId && !storeInviteUrl && !shouldPauseHuman && !manualNeeded.length) {
     const deliveredIds = new Set(productIds);
     const remaining = catalogProducts(config.products).filter(
       (p) => !deliveredIds.has(p.id) && !deliveredIds.has(p.slug),
@@ -2098,7 +2100,7 @@ export function autoSaleNotice(s: AutoSaleInfo, customerPhone: string): string {
 export interface ApprovePaymentResult {
   approved: boolean;
   /** 'already' ya pagado; resto = motivo del no-aprobado para el mensaje. */
-  kind?: "already" | "confusion" | "needs_info" | "amount_mismatch" | "timing";
+  kind?: "already" | "confusion" | "needs_info" | "amount_mismatch" | "timing" | "review";
   /** Mensaje listo para el cliente (no-aprobado, o confirmación). */
   customerMessage?: string;
   /** Mensajes de entrega (solo cuando deliver=true y se aprobó un digital). */
@@ -2187,12 +2189,32 @@ async function registerStreamingSubscriptions(opts: {
 
 /**
  * Productos del pedido web cuando el pago del chat es por el TOTAL de ese pedido (varios
- * productos: el pack y su agregado). Con otro monto, el chat sigue con su producto en foco.
+ * productos: el pack y su agregado). Vale el monto esperado o lo que el cliente pagó según
+ * su captura: el total ya trae el cupón de la tienda. Con otro monto, el chat sigue con su
+ * producto en foco.
  */
-export function webOrderProductIds(state: ConversationState, amount: number | null | undefined): string[] | null {
+export function webOrderProductIds(state: ConversationState, amount: number | null | undefined, paid?: number | null): string[] | null {
   const w = webCartOf(state);
   if (!w || w.productIds.length < 2 || w.status === "EN_REVISION") return null;
-  return typeof amount === "number" && Math.abs(amount - w.price) < 0.011 ? w.productIds : null;
+  const hit = (n: number | null | undefined) => typeof n === "number" && Math.abs(n - w.price) < 0.011;
+  return hit(amount) || hit(paid) ? w.productIds : null;
+}
+
+/** Total del pedido web que el chat está retomando (null si no hay o ya está en revisión). */
+export function webOrderTotal(state: ConversationState): number | null {
+  const w = webCartOf(state);
+  return w && w.status !== "EN_REVISION" && w.price > 0 ? w.price : null;
+}
+
+/**
+ * Montos que un cliente puede pagar de más sin que sea un error: el precio de lista del
+ * producto en foco (cuando había oferta), sus planes y el total del pedido web.
+ */
+export function knownPayAmounts(config: BotConfig, state: ConversationState): number[] {
+  const p = config.products.find((x) => x.id === state.selectedProductId || x.slug === state.selectedProductId);
+  const list = parseAmountNumber(p?.priceText ?? p?.price);
+  const plans = p ? planOptions((p as { verticalData?: unknown }).verticalData, p.price).map((o) => o.price) : [];
+  return [list, ...plans, webOrderTotal(state)].filter((n): n is number => typeof n === "number" && Number.isFinite(n) && n > 0);
 }
 
 /** Entrega por correo de un pedido web que el cliente terminó pagando por el chat. Nunca lanza. */
@@ -2384,9 +2406,15 @@ export async function tryApprovePayment(opts: {
       ? cart.total
       : activeOfferFor(state, state.selectedProductId)?.num ??
         parseAmountNumber(findProductPrice(config, state.selectedProductId)));
+  // Pedido web pagado por el chat: si la captura es por el TOTAL del pedido (con su cupón),
+  // ese es el monto a validar aunque el chat tuviera en foco uno solo de sus productos.
+  const readPaid = parseAmountNumber(state.lastReceipt?.amountText);
+  const webTotal = !cart.items.length && !offerPick.viaOffer ? webOrderTotal(state) : null;
+  const paysWebOrder = webTotal !== null && typeof readPaid === "number" && Math.abs(readPaid - webTotal) < 0.011;
+  if (paysWebOrder) expected = webTotal!;
   // Comprobante por menos de lo esperado: si ese monto se lo ofreció el negocio a este
   // cliente en el chat y respeta el mínimo, se valida con él (ver agreed-price.ts).
-  if (!cart.items.length) {
+  if (!cart.items.length && !paysWebOrder) {
     const agreed = await agreedPriceFromReceipt({
       companyId,
       customerId,
@@ -2416,6 +2444,12 @@ export async function tryApprovePayment(opts: {
   // comprobante aprobado conserva su monto real.
   const readAmount = parseAmountNumber(state.lastReceipt?.amountText);
   let match = await findPayment(expected);
+  // Pagó de MÁS y el monto no calza con nada conocido (precio de lista, plan, pedido web):
+  // no se aprueba como si fuera este producto; lo revisa el dueño.
+  if (!match.hit && !cart.items.length && isUnknownOverpay(expected, readAmount, knownPayAmounts(config, state))) {
+    console.log(`[agent] pago por ${readAmount} no calza con el precio ${expected} ni con otro monto conocido: a revisión convo=${opts.conversationId}`);
+    return { approved: false, kind: "review" };
+  }
   if (!match.hit) {
     const paid = paidAmountToSearch(expected, readAmount);
     if (paid !== null) {
@@ -2430,7 +2464,7 @@ export async function tryApprovePayment(opts: {
 
   if (match.hit) {
     // Pedido web pagado por el chat: la captura por el TOTAL del pedido paga todos sus productos.
-    const webIds = webOrderProductIds(state, expected);
+    const webIds = webOrderProductIds(state, expected, paysWebOrder ? readPaid : null);
     const productIds = cart.productIds.length
       ? cart.productIds
       : webIds
@@ -4839,6 +4873,13 @@ export async function executeTool(
             ? `Pago aprobado. Entrega el producto con entregar_producto y LUEGO llama entregar_por_correo con email "${ctx.state.pendingDeliveryEmail}" (el cliente pidió recibirlo también por correo).`
             : "Pago aprobado. Ahora entrega el producto con entregar_producto.",
         });
+      }
+
+      // Pago de más que no calza con ningún monto conocido: no se aprueba solo. Queda en
+      // revisión para el dueño (mismo camino que «La reviso yo»).
+      if (result.kind === "review") {
+        const rep = await reportPaymentForReview(ctx);
+        return JSON.stringify({ ok: true, approved: false, kind: "review", note: rep.note });
       }
 
       // TIMING (hay un dato pero el comprobante aún no entró): reintento en 2º plano
