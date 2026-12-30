@@ -10,6 +10,7 @@ import { Prisma, ScheduledMessageStatus, ScheduledMessageType } from "@prisma/cl
 import { prisma } from "../../lib/prisma";
 import { setCartUnitPrice } from "../agent/cart.service";
 import { loadWhatsappSender, sendText, sendMedia, mediaKindFor } from "../agent/outbound";
+import { lineHourUsage } from "../whatsapp-lines/line-pace";
 import { companyHasLines, getLine } from "../whatsapp-lines/lines.core";
 import {
   HOLD_REASON_DOWN,
@@ -172,32 +173,28 @@ const LINE_HOLD_MS = 10 * 60_000;
 /**
  * Ritmo de UNA línea en un negocio con varias: cada número lleva su propia cuenta de la
  * última hora (así entre todos se ponen al día). `lineId` null = la línea principal.
- * Las campañas salen por la principal, así que el ritmo ×2 solo aplica ahí.
+ * La cuenta es compartida con las campañas que salen por esa línea (`lineHourUsage`), y
+ * el ritmo ×2 aplica solo a la línea que tiene contactos de campaña por salir.
  */
 async function getLinePace(companyId: string, lineId: string | null, key: string, now: Date, cache: Map<string, CompanyPace>): Promise<CompanyPace> {
   const hit = cache.get(key);
   if (hit) return hit;
-  const hourAgo = new Date(now.getTime() - 60 * 60_000);
-  const ofLine = lineId === null ? Prisma.sql`c."lineId" IS NULL` : Prisma.sql`c."lineId" = ${lineId}::uuid`;
-  const [rows, campaign] = await Promise.all([
-    prisma.$queryRaw<Array<{ n: bigint; oldest: Date | null }>>(Prisma.sql`
-      SELECT count(*) AS n, min(s."sentAt") AS oldest
-      FROM "ScheduledMessage" s
-      LEFT JOIN "Conversation" c ON c.id = s."conversationId"
-      WHERE s."companyId" = ${companyId}::uuid AND s.status = 'SENT' AND s."sentAt" >= ${hourAgo}
-        AND s.type NOT IN ('FLOW_TIMEOUT', 'PAYMENT_RECHECK') AND ${ofLine}`),
-    lineId === null
-      ? prisma.campaign.findFirst({
-          where: { companyId, status: "RUNNING", nextSendAt: { gte: new Date(now.getTime() - CAMPAIGN_ACTIVE_WINDOW_MS) } },
-          select: { id: true },
-        })
-      : Promise.resolve(null),
+  const [usage, campaign] = await Promise.all([
+    lineHourUsage(companyId, lineId, now),
+    prisma.campaign.findFirst({
+      where: {
+        companyId,
+        status: "RUNNING",
+        nextSendAt: { gte: new Date(now.getTime() - CAMPAIGN_ACTIVE_WINDOW_MS) },
+        recipients: { some: { status: "PENDING", lineId } },
+      },
+      select: { id: true },
+    }),
   ]);
-  const oldest = rows[0]?.oldest ?? null;
-  const capResetMs = oldest ? new Date(oldest).getTime() + 60 * 60_000 : now.getTime() + 5 * 60_000;
+  const capResetMs = usage.oldest ? usage.oldest.getTime() + 60 * 60_000 : now.getTime() + 5 * 60_000;
   const pace: CompanyPace = {
     nextSlotMs: 0,
-    sentLastHour: Number(rows[0]?.n ?? 0),
+    sentLastHour: usage.sent,
     campaignActive: Boolean(campaign),
     capSlotMs: Math.max(capResetMs, now.getTime() + 60_000),
   };

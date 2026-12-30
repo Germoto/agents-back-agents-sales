@@ -15,7 +15,10 @@ import {
 } from "./campaigns.types";
 import { startDriver, stopDriver, resumeRunningCampaigns } from "./campaign-driver";
 import { runRecipientActions } from "./campaign-runner";
-import { waChannelWhere } from "../../lib/wa-channel";
+import { lineIdOfChannel, waChannelWhere } from "../../lib/wa-channel";
+import { channelForLineRef, companyHasLines, getLine, listLines, MAIN_LINE_LABEL } from "../whatsapp-lines/lines.core";
+import { lineSendState, loadMainHealth } from "../whatsapp-lines/line-state";
+import { audienceLineSplit, findChatOnLine, resolveAudienceLines } from "./campaign-lines";
 
 export { resumeRunningCampaigns };
 
@@ -94,7 +97,7 @@ export async function listRecipients(companyId: string, id: string) {
   return prisma.campaignRecipient.findMany({
     where: { campaignId: id },
     orderBy: { sortOrder: "asc" },
-    select: { id: true, phone: true, name: true, status: true, sentAt: true, error: true },
+    select: { id: true, phone: true, name: true, status: true, sentAt: true, error: true, lineId: true },
   });
 }
 
@@ -295,6 +298,14 @@ export async function startCampaign(companyId: string, id: string) {
     throw new AppError("No quedaron destinatarios válidos tras aplicar los filtros", 400);
   }
 
+  // Con varias líneas: cada contacto queda atado al chat y la línea por la que sale. Los
+  // que no tienen chat (o su línea está apagada) nacen «Omitido» y no se envían.
+  const lineOf = await resolveAudienceLines(companyId, finalRecipients.map((r) => r.phone));
+  const sendable = lineOf ? lineOf.filter((l) => !l.skip).length : finalRecipients.length;
+  if (!sendable) {
+    throw new AppError("Ningún destinatario tiene chat en una línea que pueda enviar. En un negocio con varias líneas la campaña solo sale a contactos que ya escribieron a uno de tus números", 400);
+  }
+
   await prisma.$transaction(async (tx) => {
     await tx.campaignRecipient.deleteMany({ where: { campaignId: id } });
     await tx.campaignRecipient.createMany({
@@ -305,6 +316,13 @@ export async function startCampaign(companyId: string, id: string) {
         phone: r.phone,
         name: r.name ?? null,
         sortOrder: idx,
+        ...(lineOf
+          ? {
+              conversationId: lineOf[idx].conversationId,
+              lineId: lineOf[idx].lineId,
+              ...(lineOf[idx].skip ? { status: "SKIPPED" as const, error: lineOf[idx].skip } : {}),
+            }
+          : {}),
       })),
     });
     await tx.campaign.update({
@@ -313,7 +331,7 @@ export async function startCampaign(companyId: string, id: string) {
         status: "RUNNING",
         startedAt: new Date(),
         completedAt: null,
-        totalCount: finalRecipients.length,
+        totalCount: sendable,
         sentCount: 0,
         failedCount: 0,
       },
@@ -345,7 +363,7 @@ export async function resumeCampaign(companyId: string, id: string) {
   // Recupera destinatarios que quedaron a medias (SENDING) → PENDING.
   await prisma.campaignRecipient.updateMany({
     where: { campaignId: id, status: "SENDING" },
-    data: { status: "PENDING" },
+    data: { status: "PENDING", sentAt: null },
   });
   await prisma.campaign.update({ where: { id }, data: { status: "RUNNING", pauseReason: null } });
   startDriver(companyId, id);
@@ -366,18 +384,67 @@ export async function cancelCampaign(companyId: string, id: string) {
 }
 
 /**
+ * Reparto por línea de la audiencia guardada de una campaña (la misma lista que saldría
+ * al lanzarla, ya sin duplicados ni excluidos). `hasLines: false` = negocio de una línea.
+ */
+export async function campaignLinesPreview(companyId: string, id: string) {
+  const campaign = await ensureCampaign(companyId, id);
+  if (!(await companyHasLines(companyId))) return { hasLines: false as const };
+  const cfg = parseSendConfig(campaign.sendConfig);
+  const { recipients } = filterAudience(parseAudience(campaign.audience).recipients, await buildExclusionSets(companyId, cfg.excludeMuted));
+  const split = await audienceLineSplit(companyId, recipients.map((r) => r.phone));
+  return { hasLines: true as const, total: recipients.length, ...split! };
+}
+
+/**
+ * Línea por la que sale la prueba en un negocio con varias líneas: la elegida (id,
+ * nombre o «principal»); si no se elige, la que tiene más contactos de la audiencia; con
+ * la audiencia vacía, la del chat del número de prueba. Una línea desconectada o apagada
+ * corta aquí con un mensaje claro, sin intentar el envío.
+ */
+async function resolveTestLine(companyId: string, audiencePhones: string[], phone: string, linea?: string | null): Promise<{ lineId: string | null; label: string }> {
+  const lines = await listLines(companyId);
+  let lineId: string | null | undefined;
+  if (linea && linea.trim()) {
+    const channel = channelForLineRef(lines, linea);
+    if (!channel) throw new AppError(`No existe la línea «${linea}». Usa el nombre de una de tus líneas o «principal»`, 400);
+    lineId = lineIdOfChannel(channel);
+  } else {
+    const split = await audienceLineSplit(companyId, audiencePhones);
+    lineId = split?.mayoritaria;
+    if (lineId === undefined) {
+      // Audiencia vacía o sin contactos que salgan: la línea donde el número de prueba ya tiene chat.
+      const [own] = (await resolveAudienceLines(companyId, [phone])) ?? [];
+      lineId = own && !own.skip ? own.lineId : null;
+    }
+  }
+  const line = await getLine(companyId, lineId);
+  const label = lineId ? line?.label ?? "quitada" : MAIN_LINE_LABEL;
+  const state = lineSendState(lineId ?? null, line, await loadMainHealth(companyId));
+  if (state === "down") throw new AppError(`La línea ${label} está desconectada. Reconéctala o elige otra línea para la prueba`, 409);
+  if (state === "off") throw new AppError(`La línea ${label} está apagada. Elige otra línea para la prueba`, 409);
+  return { lineId: lineId ?? null, label };
+}
+
+/**
  * Ejecuta la secuencia de acciones UNA vez contra un teléfono de prueba (el dueño),
  * sin crear destinatarios ni cambiar el estado de la campaña ("Ejecutar prueba para mí").
+ * Con varias líneas sale por la línea elegida y nunca crea un chat: si el número de
+ * prueba no tiene chat en esa línea, salen solo los mensajes.
  */
 export async function testCampaign(
   companyId: string,
   id: string,
   phone: string,
   name?: string,
+  linea?: string | null,
 ) {
   const campaign = await ensureCampaign(companyId, id);
   const actions = parseActions(campaign.actions);
   if (!actions.length) throw new AppError("Agrega al menos una acción para probar", 400);
+  const testLine = (await companyHasLines(companyId))
+    ? await resolveTestLine(companyId, parseAudience(campaign.audience).recipients.map((r) => r.phone), phone, linea)
+    : null;
   await runRecipientActions(
     companyId,
     {
@@ -390,7 +457,8 @@ export async function testCampaign(
       metaTemplate: parseSendConfig(campaign.sendConfig).metaTemplate,
     },
     { phone, name: name ?? null },
-    { persist: false },
+    testLine ? { persist: false, testLineId: testLine.lineId } : { persist: false },
   );
-  return { success: true };
+  const sinChat = testLine ? !(await findChatOnLine(companyId, phone, testLine.lineId)) : false;
+  return { success: true, ...(testLine ? { linea: testLine.label, sinChat } : {}) };
 }

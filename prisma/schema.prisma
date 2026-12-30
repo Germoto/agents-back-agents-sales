@@ -1886,8 +1886,14 @@ model CampaignRecipient {
   updatedAt   DateTime                @updatedAt
   campaign    Campaign                @relation(fields: [campaignId], references: [id], onDelete: Cascade)
 
+  /// Con varias líneas: chat del contacto por el que sale el envío (nunca se crea uno). Sin FK.
+  conversationId String? @db.Uuid
+  /// Línea adicional de ese chat. Vacío = línea principal (y todo lo anterior al registro).
+  lineId         String? @db.Uuid
+
   @@index([campaignId, status])
   @@index([campaignId, sortOrder])
+  @@index([companyId, lineId, sentAt])
 }
 
 // ============================================================

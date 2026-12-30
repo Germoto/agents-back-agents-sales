@@ -15,6 +15,7 @@ import {
   resumeCampaignController,
   startCampaignController,
   testCampaignController,
+  linesPreviewController,
   updateCampaignController,
 } from "./campaigns.controller";
 import {
@@ -49,6 +50,7 @@ router.post("/:id/start", validate({ params: campaignIdParamsSchema }), asyncHan
 router.post("/:id/pause", validate({ params: campaignIdParamsSchema }), asyncHandler(pauseCampaignController));
 router.post("/:id/resume", validate({ params: campaignIdParamsSchema }), asyncHandler(resumeCampaignController));
 router.post("/:id/cancel", validate({ params: campaignIdParamsSchema }), asyncHandler(cancelCampaignController));
+router.post("/:id/lines-preview", validate({ params: campaignIdParamsSchema }), asyncHandler(linesPreviewController));
 router.post(
   "/:id/test",
   validate({ params: campaignIdParamsSchema, body: testCampaignSchema }),

@@ -178,7 +178,8 @@ import { CANCEL_REASON, cancelPendingReminders } from "../scheduler/scheduler.se
 import { Prisma, ScheduledMessageType } from "@prisma/client";
 import { createBooking, createScheduleBlock, deleteScheduleBlock, listBookings, listScheduleBlocks, rescheduleBooking, updateBookingStatus } from "../bookings/bookings.service";
 import type { OrderStatus, ServiceBookingStatus } from "@prisma/client";
-import { listCampaigns, getCampaign, listRecipients, createCampaign, updateCampaign, deleteCampaign, startCampaign, pauseCampaign, resumeCampaign, cancelCampaign, testCampaign, buildExclusionSets, filterAudience } from "../campaigns/campaigns.service";
+import { listCampaigns, getCampaign, listRecipients, createCampaign, updateCampaign, deleteCampaign, startCampaign, pauseCampaign, resumeCampaign, cancelCampaign, testCampaign, buildExclusionSets, filterAudience, campaignLinesPreview } from "../campaigns/campaigns.service";
+import { audienceLineSplit, describeLineSplit } from "../campaigns/campaign-lines";
 import type { CampaignAction } from "../campaigns/campaigns.types";
 import { listResourceLibrary, type ResourceType as LibraryResourceType } from "../products/resource-library";
 import { parseSendConfig, DEFAULT_SEND_CONFIG, AUTO_PAUSE_AFTER_FAILURES, type CampaignSendConfig, type CampaignMessageItem } from "../campaigns/campaigns.types";
@@ -1749,12 +1750,16 @@ export const TOOLS: ToolDefinition[] = [
     function: {
       name: "enviar_prueba_campana",
       description:
-        "Envía la secuencia de una campaña EN BORRADOR a UN número de prueba (el del dueño), sin tocar la audiencia ni las stats. Recomiéndala SIEMPRE antes de iniciar_campana.",
+        "Envía la secuencia de una campaña EN BORRADOR a UN número de prueba (el del dueño), sin tocar la audiencia ni las stats. Recomiéndala SIEMPRE antes de iniciar_campana. NEGOCIO CON VARIAS LÍNEAS de WhatsApp: `linea` elige por cuál sale (nombre de la línea, su id o 'principal'); si no la mandas sale por la línea con más contactos de la audiencia. Si esa línea está desconectada o apagada devuelve un error que lo dice («La línea X está desconectada») sin intentar el envío: ofrece otra línea. La prueba nunca crea un chat: si el número de prueba no tiene chat en esa línea, salen solo los mensajes. La respuesta dice por qué línea salió.",
       parameters: {
         type: "object",
         additionalProperties: false,
         required: ["campaignId", "phone"],
-        properties: { campaignId: { type: "string" }, phone: { type: "string" } },
+        properties: {
+          campaignId: { type: "string" },
+          phone: { type: "string" },
+          linea: { type: "string", description: "Solo con varias líneas: nombre de la línea, su id o 'principal'. Opcional." },
+        },
       },
     },
   },
@@ -1777,7 +1782,7 @@ export const TOOLS: ToolDefinition[] = [
     function: {
       name: "previsualizar_audiencia_campana",
       description:
-        "Cuenta cuántos contactos recibirían una campaña de WhatsApp con esa audiencia (misma forma que crear_campana.audiencia: tagIds, funnelStatus, adSourceId, phones) aplicando las MISMAS exclusiones del lanzamiento (no contactar, atención humana si excludeMuted, duplicados, números inválidos) y devuelve una muestra. Úsala ANTES de crear_campana para que el dueño sepa el total real. No escribe nada.",
+        "Cuenta cuántos contactos recibirían una campaña de WhatsApp con esa audiencia (misma forma que crear_campana.audiencia: tagIds, funnelStatus, adSourceId, phones) aplicando las MISMAS exclusiones del lanzamiento (no contactar, atención humana si excludeMuted, duplicados, números inválidos) y devuelve una muestra. Úsala ANTES de crear_campana para que el dueño sepa el total real. No escribe nada. NEGOCIO CON VARIAS LÍNEAS de WhatsApp: devuelve además `porLinea` (cuántos contactos salen por cada línea, si está conectada, su tope por hora y cuánto lleva usado), `sinLinea` (contactos sin chat en ninguna línea: NO se les envía) y `lineaApagada`; cada contacto sale siempre por la línea de su chat. Muéstrale ese reparto al dueño.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -1794,7 +1799,7 @@ export const TOOLS: ToolDefinition[] = [
     function: {
       name: "ver_campana",
       description:
-        "Detalle y SEGUIMIENTO de una campaña de WhatsApp (listar_campanas → id): estado, plan de envío interpretado, pasos en texto, ritmo (sendConfig), progreso (enviados/fallidos/pendientes), cuándo sale el próximo contacto y POR QUÉ espera (pausa entre lotes, tope diario, fuera de horario, pausada por fallos seguidos) y los últimos fallidos con su motivo. Úsala cuando el dueño pregunte cómo va, por qué está detenida o cuántos faltan.",
+        "Detalle y SEGUIMIENTO de una campaña de WhatsApp (listar_campanas → id): estado, plan de envío interpretado, pasos en texto, ritmo (sendConfig), progreso (enviados/fallidos/pendientes), cuándo sale el próximo contacto y POR QUÉ espera (pausa entre lotes, tope diario, fuera de horario, pausada por fallos seguidos, tope por hora de la línea, línea desconectada), los últimos fallidos con su motivo y los omitidos (con varias líneas: contactos sin chat en ninguna línea o con la línea apagada). Úsala cuando el dueño pregunte cómo va, por qué está detenida o cuántos faltan.",
       parameters: { type: "object", additionalProperties: false, required: ["campaignId"], properties: { campaignId: { type: "string" } } },
     },
   },
@@ -3895,6 +3900,7 @@ function describeSendPlan(cfg: CampaignSendConfig, total: number, actions?: Camp
 function describePauseReason(status: string, reason: string | null, nextSendAt: Date | null): string | null {
   const when = nextSendAt ? ` (próximo contacto: ${nextSendAt.toLocaleString("es-PE", { timeZone: "America/Lima" })})` : "";
   if (status === "PAUSED") {
+    if (reason === "line-down") return "Pausada AUTOMÁTICAMENTE: los contactos que faltan salen por una línea de WhatsApp desconectada. Hay que reconectarla (WhatsApp → Líneas) y luego reanudar_campana; esos contactos siguen pendientes";
     return reason === "failures"
       ? `Pausada AUTOMÁTICAMENTE: ${AUTO_PAUSE_AFTER_FAILURES} envíos seguidos fallaron (revisar la conexión de WhatsApp antes de reanudar_campana)`
       : "Pausada manualmente (reanudar_campana para continuar)";
@@ -3904,6 +3910,7 @@ function describePauseReason(status: string, reason: string | null, nextSendAt: 
     case "auto": return `Pausa automática entre lotes${when}`;
     case "daily-limit": return `Tope diario alcanzado${when}`;
     case "schedule": return `Fuera del horario de envío${when}`;
+    case "hourly-cap": return `Esperando hueco: la línea llegó a su tope por hora, que comparte con los recordatorios${when}`;
     default: return nextSendAt ? `Enviando${when}` : "Enviando";
   }
 }
@@ -7268,12 +7275,14 @@ export async function runCopilotTool(
           ...(ctxTags ? { contextTagIds: ctxTags } : {}),
           ...(ctxRemove ? { contextRemoveTagIds: ctxRemove } : {}),
         });
+        const lineas = await campaignLinesPreview(companyId, created.id).catch(() => null);
         return {
           result: JSON.stringify({
             ok: true,
             campaignId: created.id,
             estado: "BORRADOR",
             totalContactos: recipients.length,
+            ...(lineas?.hasLines ? describeLineSplit(lineas) : {}),
             resumenDeEnvio: describeSendPlan(cfg, recipients.length, actions),
             nota:
               "Campaña creada EN BORRADOR: aún NO envía nada. Muéstrale al usuario el total de contactos y el resumen; recomiéndale una prueba con enviar_prueba_campana a su propio número, y lanza con iniciar_campana SOLO cuando él confirme explícitamente.",
@@ -7393,9 +7402,11 @@ export async function runCopilotTool(
       const phone = String(args.phone ?? "").replace(/\D/g, "");
       if (phone.length < 8) return { result: JSON.stringify({ ok: false, error: "teléfono de prueba inválido" }), wrote: false };
       try {
-        await testCampaign(companyId, String(args.campaignId ?? ""), phone);
+        const tested = await testCampaign(companyId, String(args.campaignId ?? ""), phone, undefined, asStr(args.linea) ?? null);
+        const via = "linea" in tested && tested.linea ? ` por la línea ${tested.linea}` : "";
+        const noChat = "sinChat" in tested && tested.sinChat ? " Ese número no tiene chat en esa línea: salieron solo los mensajes, sin etiquetas ni CRM." : "";
         return {
-          result: JSON.stringify({ ok: true, nota: `Prueba enviada a ${phone}. Pide al usuario verificar cómo llegó antes de lanzar.` }),
+          result: JSON.stringify({ ok: true, ...("linea" in tested ? { linea: tested.linea } : {}), nota: `Prueba enviada a ${phone}${via}.${noChat} Pide al usuario verificar cómo llegó antes de lanzar.` }),
           wrote: true,
         };
       } catch (err) {
@@ -7427,10 +7438,12 @@ export async function runCopilotTool(
       const excludeMuted = typeof args.excludeMuted === "boolean" ? args.excludeMuted : true;
       const raw = await resolveCampaignAudience(companyId, audiencia);
       const { recipients, excluded } = filterAudience(raw, await buildExclusionSets(companyId, excludeMuted));
+      const lineSplit = await audienceLineSplit(companyId, recipients.map((r) => r.phone)).catch(() => null);
       return {
         result: JSON.stringify({
           totalSeleccionados: raw.length,
-          totalQueRecibiran: recipients.length,
+          totalQueRecibiran: lineSplit ? recipients.length - lineSplit.sinLinea - lineSplit.lineaApagada : recipients.length,
+          ...(lineSplit ? describeLineSplit(lineSplit) : {}),
           excluidos: { noContactar: excluded.optOut, atencionHumana: excluded.muted, duplicados: excluded.duplicates, invalidos: excluded.invalid },
           muestra: recipients.slice(0, 10).map((r) => ({ phone: r.phone, name: r.name ?? null })),
           nota: recipients.length ? "Muestra el total al dueño antes de crear_campana." : "Nadie recibiría la campaña: revisa los filtros.",
@@ -7447,6 +7460,7 @@ export async function runCopilotTool(
         const recipients = await listRecipients(companyId, campaignId);
         const pending = recipients.filter((r) => r.status === "PENDING" || r.status === "SENDING").length;
         const failed = recipients.filter((r) => r.status === "FAILED").slice(-10).map((r) => ({ phone: r.phone, motivo: r.error }));
+        const skipped = recipients.filter((r) => r.status === "SKIPPED");
         const sent24h = recipients.filter((r) => r.status === "SENT" && r.sentAt && Date.now() - new Date(r.sentAt).getTime() < 86_400_000).length;
         return {
           result: JSON.stringify({
@@ -7460,6 +7474,7 @@ export async function runCopilotTool(
             resumenDeEnvio: describeSendPlan(c.sendConfig, c.status === "DRAFT" ? c.audience.recipients.length : pending, c.actions),
             contactosEnBorrador: c.status === "DRAFT" ? c.audience.recipients.length : undefined,
             ultimosFallidos: failed,
+            ...(skipped.length ? { omitidos: skipped.length, ultimosOmitidos: skipped.slice(-10).map((r) => ({ phone: r.phone, motivo: r.error })) } : {}),
             inicio: c.startedAt,
             fin: c.completedAt,
           }),
@@ -9654,7 +9669,7 @@ const SYSTEM_GUIDE = [
   "- COLA DE RECORDATORIOS: cada respuesta del bot programa TODOS los pasos de la secuencia de golpe (delays desde ese momento). Cada paso puede llevar VARIOS MENSAJES seguidos (extraMessages, hasta 5: texto + audio + texto) y cuenta como uno; un audio con texto sale como audio + texto aparte. El worker respeta el tope por hora y el horario; dos pasos puestos seguidos a propósito salen los dos en orden (el segundo 1-2 min después); con atraso real (más de 10 min), si varios pasos de un cliente están vencidos envía solo el más reciente (activando el precio de la oferta escalonada más avanzada; nunca sube un precio ya ofrecido) y cancela los demás; un paso con más de 12 h de atraso vence si ya hay uno más nuevo (48 h si es el último); el paso 1 de cada lead tiene prioridad sobre pasos atrasados. listar_recordatorios_programados muestra el total real y los atrasados: si los atrasados crecen, la capacidad (tope/hora × horas) no cubre la demanda. cancelar_recordatorios cancela uno, una selección por ids o un lote por filtro (cliente, tipo, producto, atraso): en lote primero soloContar y confirmación del dueño. editar_recordatorio cambia el texto, la multimedia o la hora de UN recordatorio pendiente (en el panel: Recordatorios → Programados → ✎ Editar); para cambiar muchos, cambia la secuencia. El listado va por páginas (pagina, hayMas, siguientePagina): el total real es `total`, nunca el número de filas mostradas. SEGUIMIENTO INTELIGENTE (configurar_recordatorios {resume, postpone, aiReview}; las tres nacen apagadas): «no repetir pasos» hace que la secuencia continúe en el paso siguiente cuando el cliente responde y vuelve a callar; «posponer a pedido» da al agente la herramienta posponer_seguimiento (un ítem con pospuesto:true es ese mensaje; mientras está vigente no salen otros recordatorios a ese cliente) y trae una GUARDIA: si el agente promete escribir en una fecha («te escribo el lunes a las 9») sin llamar a la herramienta, ese texto no sale y el sistema le exige programarla; si aun así no lo hace, el sistema programa ese día el mensaje de respaldo (postpone.fallbackMessage) y, si no logra leer la fecha, deja una nota interna 🗓️ en el chat. Para saber si el agente llamó a una herramienta en un turno, leer_conversacion devuelve turnosDelAgente (ahí aparecen también las guardias: p. ej. «disculpa por mensaje anterior» = el agente quiso disculparse o desautorizar un mensaje ya enviado, casi siempre un recordatorio, y el sistema no dejó salir esa frase; el agente ve los recordatorios marcados como seguimientos automáticos del negocio y los trata como válidos; «turno cerrado por el sistema: ficha enviada…» = el producto tiene la ficha con cierre propio y por eso el agente no agregó texto tras la ficha, es lo esperado); «revisión con IA» lee el chat antes de enviar y puede omitir un paso (cancelado con motivo «Omitido por revisión IA: …»), gasta consultas de IA y tiene tope diario. Si el dueño se queja de recordatorios que ignoran la conversación o repiten mensajes, explícale estas tres opciones con ver_configuracion → recordatorios.seguimientoInteligente y actívalas solo con su confirmación.\n" +
   "- CRM (/crm): tablero kanban de clientes con columnas y etiquetas (módulo CRM). El Inbox del panel muestra los últimos 100 contactos sin colocar con «Cargar más» y búsqueda por nombre/teléfono; los clientes siguen existiendo aunque no estén en pantalla. CLIENTES por chat: ver_cliente (ficha + notas), actualizar_cliente (nombre, correo, número, datos), agregar_nota_cliente, gestionar_cliente_crm (columna/etiquetas; con quitarRespuestasFlujo borra las respuestas del chatbot 📝 que se ven en la tarjeta y en Contacto — el agente las volverá a preguntar; solo tras confirmación) y eliminar_cliente (solo tras confirmación). PEDIDOS: actualizar_pedido cambia el estado (avisa al cliente como el panel). CITAS: crear_cita, actualizar_cita (estado o reprogramar) y bloquear_horario (bloqueos de agenda: crear, listar, quitar). CALENDARIO: tras cada cita confirmada por el agente o un flujo, el cliente recibe por WhatsApp enlaces para agregarla a Google Calendar / iPhone (crear_cita devuelve esos enlaces en 'calendario' para que el dueño los pegue si la creó a mano) y, si tiene correo en su ficha, una invitación por email. El dueño ve TODAS sus citas y bloqueos en su propio calendario suscribiendo la URL ICS de Empresa → Agenda → «Calendario en tu teléfono» (iPhone: Ajustes → Calendario → Cuentas → Añadir cuenta → Otro → Añadir calendario suscrito; Google Calendar: Otros calendarios → + → Desde URL; Outlook: Agregar calendario → Suscribirse desde web). Es de UN solo sentido (FlowApp → calendario) y se refresca cada ~1 h según el dispositivo; no hay sincronización con Google OAuth. VIDEOLLAMADA (citas online): el dueño pega un enlace FIJO de Meet/Zoom en el servicio (actualizar_producto verticalData.meetingUrl) o uno por defecto para todo el negocio (configurar_empresa meetingUrl); con eso el cliente recibe '🎥 Enlace de la videollamada' junto con los enlaces de calendario al confirmar/reprogramar, en los recordatorios, en el evento del calendario (como ubicación) y en el correo. No se envía si la cita quedó como presencial (modality) o si no hay enlace. Para crear la sala fija de Meet: meet.google.com → «Nueva reunión» → «Crear una reunión para más tarde» → copiar el enlace (los clientes piden unirse y el dueño los admite; Google borra la sala si pasa 1 año sin usarse). crear_cita devuelve 'calendario.meetingUrl'. Aún no hay enlace único por cita (eso requeriría conectar Google con OAuth). REPROGRAMAR: el agente ve en su prompt la cita vigente del cliente y la MUEVE con reprogramar_cita; agendar_servicio no crea una segunda cita si ya hay una vigente (solo con adicional:true). Si el dueño ve citas duplicadas de antes de este cambio, cancele la vieja con actualizar_cita.",
   "- COBRO DADO POR TEXTO (guardia del sistema, todos los negocios, sin interruptor y sin costo de IA): si el agente escribe el número o el titular de un método de pago de Pagos sin llamar a la herramienta de cobro, FUERA del turno de presentación del producto, y además pide la captura o el cliente mostró intención de pagar en ese turno (sí, ok, dale, lo quiero, yape, plin, cuenta, cuánto es, cómo pago…), el sistema deja el chat en ESPERANDO_PAGO con el producto en foco: se cancela «dejó en visto» y arranca «no pagó» desde el paso 1 (respeta los recordatorios propios del producto). No envía nada ni cambia el texto del agente. NO se dispara con el número en la presentación inicial, ni con recordatorios o mensajes de la ficha, ni con un cierre suelto dentro de una respuesta de información, ni si el chat ya estaba cobrando, entregado o con un asesor. Se ve en leer_conversacion → turnosDelAgente como «cobro registrado por el sistema».",
-  "- Campañas (/campanas): envíos masivos por WhatsApp (módulo Campañas). Puedes crearlas tú con crear_campana (queda EN BORRADOR): audiencia por etiquetas del CRM, etapa del embudo, anuncio de origen o teléfonos; secuencia de mensajes con {nombre} y SPINTAX {Hola|Buenas|Qué tal} (cada destinatario recibe una variante — recomiéndalo siempre); y ritmo anti-ban con RANGOS aleatorios definidos por el usuario (intervalSec–intervalMaxSec entre contactos, pausa pauseSec–pauseMaxSec cada pauseEvery), tope diario y horario HH:mm. DEFAULTS SEGUROS si no se indica otra cosa: 45–90 s entre contactos, pausa 180–300 s cada 10, tope 60/día (cuenta todas las campañas del negocio), horario 09:00–21:00. GOTCHAS: sin sendFrom, el tope diario reanuda a MEDIANOCHE (recomienda horario 09:00–21:00); tiempos exactos sin rango son patrón detectable (recomienda rango, ej. 60–120 s); en números nuevos recomienda tope diario 30–50 y subirlo de a poco; sin spintax todos reciben el mismo texto (pide ≥3 variantes en saludo, verbo y cierre; nunca en precios ni links). PROTECCIONES AUTOMÁTICAS: solo UNA campaña en curso por negocio; si 5 envíos seguidos fallan se pausa sola (pauseReason failures) y avisa al dueño por WhatsApp. Flujo seguro OBLIGATORIO: previsualizar_audiencia_campana (total real tras exclusiones) → crear borrador → mostrar total + resumenDeEnvio al usuario → enviar_prueba_campana a su número → iniciar_campana SOLO tras su confirmación explícita (el envío masivo es irreversible) → ver_campana para el seguimiento (cómo va, por qué espera, fallidos) → pausar_campana / reanudar_campana (reversibles) o cancelar_campana (irreversible, confirmación con el nombre). MULTIMEDIA EN CAMPAÑAS: para adjuntar algo ya subido (archivo de producto, video de un recordatorio, banner de presentación) usa listar_recursos y pasa su url como mediaUrl en los mensajes — en el panel es el botón 'Insertar recurso' del paso Mensajes.",
+  "- Campañas (/campanas): envíos masivos por WhatsApp (módulo Campañas). Puedes crearlas tú con crear_campana (queda EN BORRADOR): audiencia por etiquetas del CRM, etapa del embudo, anuncio de origen o teléfonos; secuencia de mensajes con {nombre} y SPINTAX {Hola|Buenas|Qué tal} (cada destinatario recibe una variante — recomiéndalo siempre); y ritmo anti-ban con RANGOS aleatorios definidos por el usuario (intervalSec–intervalMaxSec entre contactos, pausa pauseSec–pauseMaxSec cada pauseEvery), tope diario y horario HH:mm. DEFAULTS SEGUROS si no se indica otra cosa: 45–90 s entre contactos, pausa 180–300 s cada 10, tope 60/día (cuenta todas las campañas del negocio), horario 09:00–21:00. GOTCHAS: sin sendFrom, el tope diario reanuda a MEDIANOCHE (recomienda horario 09:00–21:00); tiempos exactos sin rango son patrón detectable (recomienda rango, ej. 60–120 s); en números nuevos recomienda tope diario 30–50 y subirlo de a poco; sin spintax todos reciben el mismo texto (pide ≥3 variantes en saludo, verbo y cierre; nunca en precios ni links). VARIAS LÍNEAS DE WHATSAPP: cada contacto sale SIEMPRE por la línea de su chat (el más reciente si tiene varios) y nunca se crea un chat para enviar: quien no tiene chat en ninguna línea queda «Omitido: sin chat en ninguna línea» y no recibe nada (una lista de teléfonos que nunca escribieron no sale en un negocio con varias líneas). La campaña comparte el tope por hora de cada línea con los recordatorios y nunca lo pasa: si la línea ya llegó, el contacto espera el siguiente hueco (situación 'Esperando hueco') y la campaña sigue con las otras líneas; para que avance más rápido el dueño sube el tope de esa línea en WhatsApp → Líneas. Una línea desconectada no frena a las demás; si solo quedan contactos de líneas desconectadas la campaña se pausa (pauseReason line-down) y avisa. previsualizar_audiencia_campana y crear_campana devuelven el reparto `porLinea` y `sinLinea`: muéstralo. enviar_prueba_campana acepta `linea` y dice por cuál salió. PROTECCIONES AUTOMÁTICAS: solo UNA campaña en curso por negocio; si 5 envíos seguidos fallan se pausa sola (pauseReason failures) y avisa al dueño por WhatsApp. Flujo seguro OBLIGATORIO: previsualizar_audiencia_campana (total real tras exclusiones) → crear borrador → mostrar total + resumenDeEnvio al usuario → enviar_prueba_campana a su número → iniciar_campana SOLO tras su confirmación explícita (el envío masivo es irreversible) → ver_campana para el seguimiento (cómo va, por qué espera, fallidos) → pausar_campana / reanudar_campana (reversibles) o cancelar_campana (irreversible, confirmación con el nombre). MULTIMEDIA EN CAMPAÑAS: para adjuntar algo ya subido (archivo de producto, video de un recordatorio, banner de presentación) usa listar_recursos y pasa su url como mediaUrl en los mensajes — en el panel es el botón 'Insertar recurso' del paso Mensajes.",
   "- FLUJOS — secuencia OBLIGATORIA: (1) ver_bloques_flujo y ver_crm ANTES de diseñar (nunca inventes ids: usa nombres o los ids reales); (2) propón al dueño el flujo en lenguaje llano — qué pregunta y qué opciones numeradas verá el cliente (muéstrale el texto tal cual le llegará), qué etiqueta/columna pone cada rama, cuándo avisa al dueño, si agenda cita — y espera su confirmación; (3) crear_flujo con soloValidar=true para comprobar, luego sin él; (4) muéstrale el link /flujos/<id> y las warnings; (5) activar_flujo SOLO tras confirmación explícita, avisando que en modo FLOW el bot calla si ningún flujo se dispara (en HYBRID responde el agente) y que el modo se cambia con configurar_empresa botMode; (6) para modificar uno existente, ver_flujo primero y devuelve el grafo COMPLETO conservando ids y posiciones. GOTCHAS: en HYBRID termina el flujo de calificación con to-agent (clientText opcional + note con lo que el agente debe hacer) en vez de handoff, salvo que el dueño quiera atender él; las respuestas del flujo (saveVariable) quedan en la ficha del cliente (Conversaciones → Contacto, tarjeta del CRM, ver_cliente/leer_conversacion) y el agente las recibe como contexto; si el dueño capta leads por Meta Ads, propón trigger onAdLead (no keywords) y acciones CRM en el anuncio (configurar_anuncio); etiquetas según rango (presupuesto, tipo de cliente) requieren un bloque answers (opciones numeradas; el cliente responde con el número o el nombre) con una rama por opción, no question libre; en answers el message es SOLO la pregunta: la lista «1. … 2. …» la agrega el sistema y NUNCA se crean opciones separadas para «1»,«2»… (duplicarían ramas); para menús de 7+ opciones usa list; BOTONES: answers/list son texto numerado, pero el bloque poll envía una ENCUESTA NATIVA de WhatsApp (botonera real, 2-12 opciones, un tap; solo por SMS Tools, en Meta/chat web se degrada sola a menú numerado) — propón poll cuando el dueño pida botones; el agente IA NO envía encuestas (solo los flujos); las variables guardadas (saveVariable) solo llegan al dueño si el notifyText del handoff las incluye con {{variable}}; book-appointment necesita un servicio con durationMin; un flujo de captación típico: answers (qué necesita, una opción por servicio) → crm-add-tags → crm-move → answers (tipo/presupuesto) → crm-add-tags → question (descripción) → to-agent (HYBRID) o handoff con aviso que incluya {{nombre}} {{telefono}} y las variables (ver_bloques_flujo trae un EJEMPLO completo).",
   "- Campañas: además de mensajes, cada campaña puede llevar PASOS por contacto (esperar N segundos, etiquetar/quitar etiquetas, mover a una columna del CRM, pasar a modo humano) y etiquetas de contexto a cada alcanzado (crear_campana pasos / etiquetasContexto, actualizar_campana en borrador, eliminar_campana tras confirmación). Las respuestas rápidas también ejecutan ACCIONES al enviarse: mover al CRM, etiquetar/quitar etiquetas, marcar entregado y fijar el producto presentado (crear/actualizar_respuesta_rapida acciones por nombres).",
   "- Embudo (/embudo): embudo de ventas (módulo Embudo).",

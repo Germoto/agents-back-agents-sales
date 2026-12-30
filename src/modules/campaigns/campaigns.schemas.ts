@@ -95,6 +95,8 @@ export const campaignIdParamsSchema = z.object({ id: z.string().uuid() });
 export const testCampaignSchema = z.object({
   phone: z.string().trim().min(6, "Teléfono inválido").max(40),
   name: z.string().trim().max(160).optional(),
+  /** Con varias líneas: por cuál sale la prueba (id, nombre o «principal»). */
+  linea: z.string().trim().max(120).optional(),
 });
 
 export type CreateCampaignInput = z.infer<typeof createCampaignSchema>;

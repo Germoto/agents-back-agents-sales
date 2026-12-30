@@ -10,10 +10,18 @@
  * Para acciones que requieren un Customer/Conversation (enviar, etiquetar, mover,
  * handoff) se hace upsert con loadOrCreateConversation. Los números importados que
  * aún no eran Customer se materializan aquí, en el momento del envío.
+ *
+ * Negocio con varias líneas de WhatsApp: el envío sale por la línea del chat del
+ * contacto y NUNCA se crea un chat para enviar. Sin chat, el contacto se omite.
  */
 
 import { prisma } from "../../lib/prisma";
-import { loadWhatsappSender, mediaKindFor } from "../agent/outbound";
+import { loadWhatsappSender, mediaKindFor, sendMedia, sendText, type WhatsappSender } from "../agent/outbound";
+import { applyFirma } from "../agent/firma";
+import { companyHasLines, getLine } from "../whatsapp-lines/lines.core";
+import { isDisconnectedError } from "../whatsapp-lines/line-state";
+import { findChatOnLine, loadRecipientChat, resolveAudienceLines, SKIP_NO_CHAT, skipLineOff } from "./campaign-lines";
+import type { ConversationState } from "../agent/conversation.service";
 import { applySpintax } from "../agent/reminder-templates";
 import { flushOutbox, sleep, type DeliveryIds } from "../agent/delivery";
 import type { OutboxMessage } from "../agent/agent-tools";
@@ -36,6 +44,19 @@ export interface RunnerRecipient {
   customerId?: string | null;
   phone: string;
   name?: string | null;
+  /** Con varias líneas: chat y línea guardados al lanzar la campaña. */
+  conversationId?: string | null;
+  lineId?: string | null;
+}
+
+/** El contacto no se envía (sin chat, línea apagada…): el motor lo marca «Omitido». */
+export class CampaignSkipError extends Error {}
+
+/** La línea del contacto está desconectada: el contacto vuelve a esperar, no falla. */
+export class CampaignLineDownError extends Error {
+  constructor(public readonly lineId: string | null, message: string) {
+    super(message);
+  }
 }
 
 export interface RunnerCampaign {
@@ -90,20 +111,76 @@ function uniqueIds(ids: string[]): string[] {
  * cuenta de WhatsApp activa o si falla un envío crítico (el driver lo marca FAILED).
  * Cuando `persist` es true, va actualizando CampaignRecipient.actionIndex (reanudación).
  */
+/**
+ * Prueba sin chat en la línea elegida: salen solo los mensajes (con la firma), sin
+ * registrarlos en ningún chat, porque en campañas nunca se crea uno.
+ */
+async function sendUnrecorded(sender: WhatsappSender, to: string, outbox: OutboxMessage[], companyId: string): Promise<{ sent: number; failed: number; lastError?: string }> {
+  let sent = 0;
+  let failed = 0;
+  let lastError: string | undefined;
+  for (let i = 0; i < outbox.length; i++) {
+    const msg = outbox[i];
+    try {
+      if (msg.kind === "media" && msg.mediaUrl) {
+        const caption = await applyFirma(companyId, msg.caption);
+        await sendMedia(sender, to, msg.mediaKind ?? "image", msg.mediaUrl, caption ?? undefined, msg.fileName);
+      } else if (msg.text) {
+        await sendText(sender, to, (await applyFirma(companyId, msg.text)) ?? msg.text);
+      }
+      sent++;
+    } catch (err) {
+      failed++;
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+    if (i < outbox.length - 1) await sleep(900);
+  }
+  return { sent, failed, lastError };
+}
+
 export async function runRecipientActions(
   companyId: string,
   campaign: RunnerCampaign,
   recipient: RunnerRecipient,
-  opts: { persist: boolean } = { persist: true },
+  opts: { persist: boolean; /** Prueba: sale por esta línea (null = principal) y no exige chat. */ testLineId?: string | null } = { persist: true },
 ): Promise<void> {
   const actions = parseActions(campaign.actions);
   if (!actions.length) return;
 
-  const sender = await loadWhatsappSender(companyId);
-  if (!sender) throw new Error("No hay una cuenta de WhatsApp activa para enviar");
-
   const to = recipient.phone.replace(/\D/g, "");
   if (!to) throw new Error("Teléfono inválido");
+
+  // Negocio con varias líneas: el chat EXISTENTE del contacto decide la línea. Aquí nunca
+  // se crea un chat; esta guarda es aparte del filtro que se hace al lanzar la campaña.
+  const hasLines = await companyHasLines(companyId);
+  const isTest = opts.testLineId !== undefined;
+  let lineId: string | null = null;
+  let lineChat: { id: string; customerId: string; lineId: string | null; state: unknown } | null = null;
+  if (hasLines) {
+    if (isTest) {
+      lineId = opts.testLineId ?? null;
+      lineChat = await findChatOnLine(companyId, recipient.phone, lineId);
+    } else {
+      if (recipient.conversationId) {
+        lineChat = await loadRecipientChat(companyId, recipient.conversationId);
+        // El chat ya no existe o cambió de línea desde que se lanzó la campaña.
+        if (lineChat && (lineChat.lineId ?? null) !== (recipient.lineId ?? null)) lineChat = null;
+      } else {
+        // Destinatario anterior al registro por línea: se busca su chat, sin crear nada.
+        const [found] = (await resolveAudienceLines(companyId, [recipient.phone])) ?? [];
+        if (found?.skip && found.skip !== SKIP_NO_CHAT) throw new CampaignSkipError(found.skip);
+        lineChat = found?.conversationId ? await loadRecipientChat(companyId, found.conversationId) : null;
+      }
+      if (!lineChat) throw new CampaignSkipError(SKIP_NO_CHAT);
+      lineId = lineChat.lineId ?? null;
+    }
+  }
+
+  const sender = await loadWhatsappSender(companyId, hasLines && lineId ? { lineId } : undefined);
+  if (!sender) {
+    if (hasLines && lineId) throw new CampaignSkipError(skipLineOff((await getLine(companyId, lineId))?.label));
+    throw new Error("No hay una cuenta de WhatsApp activa para enviar");
+  }
 
   const contextTagIds = uniqueIds(campaign.contextTagIds ?? []);
   const contextRemoveTagIds = uniqueIds(campaign.contextRemoveTagIds ?? []);
@@ -113,8 +190,10 @@ export async function runRecipientActions(
   let customerId = recipient.customerId ?? null;
   let conversationId: string | null = null;
 
-  if (actionsNeedConversation(actions) || hasContext) {
-    const convo = await loadOrCreateConversation(companyId, recipient.phone, null);
+  if (hasLines ? Boolean(lineChat) : actionsNeedConversation(actions) || hasContext) {
+    const convo = lineChat
+      ? { customerId: lineChat.customerId, conversationId: lineChat.id, state: (lineChat.state as ConversationState) ?? {} }
+      : await loadOrCreateConversation(companyId, recipient.phone, null);
     customerId = convo.customerId;
     conversationId = convo.conversationId;
 
@@ -179,7 +258,13 @@ export async function runRecipientActions(
           customerId: customerId!,
           conversationId: conversationId!,
         };
-        const result = await flushOutbox(sender, to, outbox, ids);
+        // Sin chat (solo pasa en la prueba de un negocio con líneas): mensajes sin registrar.
+        const result = conversationId && customerId ? await flushOutbox(sender, to, outbox, ids) : await sendUnrecorded(sender, to, outbox, companyId);
+        // Línea desconectada y no salió nada: el contacto espera, no cuenta como fallo.
+        if (hasLines && result.failed > 0 && result.sent === 0 && isDisconnectedError(result.lastError)) {
+          const label = lineId ? (await getLine(companyId, lineId))?.label ?? "quitada" : "Principal";
+          throw new CampaignLineDownError(lineId, `La línea ${label} está desconectada`);
+        }
         // A diferencia del agente (donde el error se traga para no romper el
         // turno), en campañas un rechazo del gateway debe marcar el FAILED.
         if (result.failed > 0) {

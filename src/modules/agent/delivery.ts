@@ -77,6 +77,8 @@ export async function deliver(
   to: string,
   msg: OutboxMessage,
   ids: DeliveryIds,
+  /** Opcional: aquí queda el motivo del último fallo (las campañas lo leen para reconocer una línea desconectada). */
+  report?: { lastError?: string },
 ): Promise<boolean> {
   try {
     // Un sticker no lleva texto pegado: sale el sticker y después el texto, como dos
@@ -159,6 +161,7 @@ export async function deliver(
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     console.error("[agent] error enviando WhatsApp:", reason);
+    if (report) report.lastError = reason;
     // Con Meta, el fallo de media es síncrono (subida/tamaño rechazados): avisar
     // al dueño con el motivo claro (antes esto lo hacía el webhook de status).
     // Para SMS Tools se mantiene el comportamiento de solo loguear.
@@ -198,14 +201,15 @@ export async function flushOutbox(
   outbox: OutboxMessage[],
   ids: DeliveryIds,
   gapMs: number = OUTBOX_GAP_MS,
-): Promise<{ sent: number; failed: number }> {
+): Promise<{ sent: number; failed: number; lastError?: string }> {
   let sent = 0;
   let failed = 0;
+  const report: { lastError?: string } = {};
   for (let i = 0; i < outbox.length; i++) {
-    const ok = await deliver(sender, to, outbox[i], ids);
+    const ok = await deliver(sender, to, outbox[i], ids, report);
     if (ok) sent++;
     else failed++;
     if (i < outbox.length - 1) await sleep(gapMs);
   }
-  return { sent, failed };
+  return { sent, failed, ...(report.lastError ? { lastError: report.lastError } : {}) };
 }

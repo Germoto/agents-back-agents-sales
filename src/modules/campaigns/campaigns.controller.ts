@@ -12,6 +12,7 @@ import {
   resumeCampaign,
   startCampaign,
   testCampaign,
+  campaignLinesPreview,
   updateCampaign,
 } from "./campaigns.service";
 import { parseSpreadsheet } from "./campaign-import";
@@ -67,8 +68,13 @@ export async function testCampaignController(req: Request, res: Response) {
     String(req.params.id),
     req.body.phone,
     req.body.name,
+    req.body.linea,
   );
   return res.json(result);
+}
+
+export async function linesPreviewController(req: Request, res: Response) {
+  return res.json(await campaignLinesPreview(req.user!.companyId, String(req.params.id)));
 }
 
 export async function listRecipientsController(req: Request, res: Response) {
