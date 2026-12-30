@@ -9,6 +9,7 @@
 import { awayPaymentWaiting } from "./payment-methods";
 import { PERSON_OFFER_SOURCES, noteAdvisorMessage } from "./advisor-offer";
 import { AGENT_OFFER_SOURCE, agreedPriceGuard } from "./agreed-price";
+import { paymentTextGuard } from "./payment-text-guard";
 import { Prisma, ScheduledMessageType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { AppError } from "../../lib/app-error";
@@ -1261,6 +1262,9 @@ async function processConversationTurn(job: TurnJob): Promise<TurnOutcome> {
 
   // El agente le dijo un precio menor sin guardarlo: se guarda aquí (o se avisa si baja del mínimo).
   if (!answerOnly) await agreedPriceGuard(ctx, finalText);
+  // El agente dio el número o el titular de pago por texto, sin la herramienta de cobro:
+  // el chat queda en «esperando pago» para que nazca la serie «no pagó» (ver payment-text-guard.ts).
+  if (!answerOnly) paymentTextGuard(ctx, finalText, trailingUserText(history));
 
   // Notas internas de las guardias del sistema: quedan en el chat para el dueño, el cliente no las ve.
   for (const note of ctx.systemNotes ?? []) {
