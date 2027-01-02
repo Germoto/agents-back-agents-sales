@@ -269,8 +269,13 @@ function smallestAttachable(candidates: DriveEntry[]): DriveEntry {
  * pequeño que se pueda adjuntar, si no el primero). Si solo hay parecido débil
  * (o nada), devuelve file:null con sugerencias de carpetas/categorías.
  */
-export async function pickSample(product: DriveProductLike, tema: string, opts: { minCoincidencia?: MatchLevel } = {}): Promise<SamplePick> {
+export async function pickSample(
+  product: DriveProductLike,
+  tema: string,
+  opts: { minCoincidencia?: MatchLevel; /** Archivos que no pueden salir como muestra (documentos vedados a quien no compró). */ skip?: (e: DriveEntry) => boolean } = {},
+): Promise<SamplePick> {
   const min: MatchLevel = opts.minCoincidencia ?? "parcial";
+  const skip = opts.skip ?? (() => false);
   let bestSeen: MatchLevel | null = null;
   let bestPuntaje = 0;
   const note = (m: MatchInfo) => {
@@ -282,6 +287,7 @@ export async function pickSample(product: DriveProductLike, tema: string, opts: 
   const files = await searchProductDrive(product, tema, { filesOnly: true, limit: 10 });
   let bestFile: { file: DriveEntry; m: MatchInfo } | null = null;
   for (const f of files.entries) {
+    if (skip(f)) continue;
     const m = classifyMatch(tema, f);
     note(m);
     if (!meets(m.nivel, min)) continue;
@@ -299,14 +305,15 @@ export async function pickSample(product: DriveProductLike, tema: string, opts: 
     note(fm);
     if (!meets(fm.nivel, min)) continue;
     const inside = await browseProductFolder(product, folder.id, { filesOnly: true, limit: 100 });
-    let candidates = inside.entries;
+    let candidates = inside.entries.filter((e) => !skip(e));
     if (!candidates.length) {
       // Carpeta de carpetas: bajar un nivel más.
       const sub = (await browseProductFolder(product, folder.id, { limit: 20 })).entries.filter((e) => e.isFolder);
       for (const s of sub) {
         const r = await browseProductFolder(product, s.id, { filesOnly: true, limit: 50 });
-        if (r.entries.length) {
-          candidates = r.entries;
+        const usable = r.entries.filter((e) => !skip(e));
+        if (usable.length) {
+          candidates = usable;
           break;
         }
       }
@@ -320,6 +327,112 @@ export async function pickSample(product: DriveProductLike, tema: string, opts: 
   }
 
   return { file: null, coincidencia: bestSeen, puntaje: bestPuntaje, sugerencias: await suggestCategories(product, tema) };
+}
+
+// ---------------------------------------------------------------------------
+// Muestras propias del producto (archivos «a pedido» de la ficha)
+// ---------------------------------------------------------------------------
+
+export interface OwnFile {
+  id: string;
+  type?: string | null;
+  url?: string | null;
+  originalName?: string | null;
+  description?: string | null;
+  showInPresentation?: boolean | null;
+}
+
+/** Palabras con las que se PIDE una muestra; no dicen de qué tema. */
+const SAMPLE_WORDS = new Set("muestra muestras muestrita demo demos ejemplo ejemplos prueba adelanto preview pdf archivo archivos imagen foto completo completa".split(" "));
+const SAMPLE_LIKE_RE = /\b(muestra|muestras|demo|ejemplo|preview|adelanto)\b/;
+
+/** Archivos que solo salen a pedido (los de la presentación ya se mandaron con la ficha). Puro. */
+export function onDemandFiles<T extends OwnFile>(files: T[] | null | undefined): T[] {
+  return (files ?? []).filter((f) => f.showInPresentation === false && !!f.url);
+}
+
+/** Palabras del pedido que nombran el tema. Conserva los números sueltos («5 años», «grado 3»). */
+function topicTokens(tema: string): string[] {
+  return normalizeText(tema)
+    .split(" ")
+    .filter((t) => t && !SAMPLE_WORDS.has(t) && (t.length >= 2 || /\d/.test(t)));
+}
+
+/**
+ * Cuánto coincide un archivo propio con el tema: fracción de palabras del tema que están
+ * completas en su descripción o nombre. 0 si ninguna palabra con peso (4+ letras o con
+ * número) coincide: «de» o «el» solos no cuentan.
+ */
+function ownScore(tokens: string[], f: OwnFile): number {
+  if (!tokens.length) return 0;
+  const words = new Set(nameWords(`${f.description ?? ""} ${(f.originalName ?? "").replace(/\.[a-z0-9]{2,5}$/i, "")}`));
+  const hits = tokens.filter((t) => words.has(t));
+  if (!hits.some((t) => t.length >= 4 || /\d/.test(t))) return 0;
+  return Math.round((hits.length / tokens.length) * 100) / 100;
+}
+
+export type OwnSamplePick<T> = { file: T; coincidencia: MatchLevel } | { file: null; opciones: T[] } | null;
+
+/**
+ * La muestra propia que corresponde al tema. Devuelve el archivo si uno solo coincide mejor
+ * que el resto; las opciones si varios empatan (o si el pedido no nombra un tema: «una
+ * muestra»); null si ninguno coincide: ahí se busca en la entrega. Puro.
+ */
+export function pickOwnSample<T extends OwnFile>(files: T[], tema: string): OwnSamplePick<T> {
+  const own = onDemandFiles(files);
+  if (!own.length) return null;
+  const tokens = topicTokens(tema);
+  if (!tokens.length) {
+    // Pedido sin tema («una muestra»): solo cuentan los archivos que son muestras, no
+    // cualquier archivo a pedido (p. ej. una imagen de oferta de los recordatorios).
+    const samples = own.filter((f) => SAMPLE_LIKE_RE.test(normalizeText(`${f.description ?? ""} ${f.originalName ?? ""}`)));
+    if (!samples.length) return null;
+    return samples.length === 1 ? { file: samples[0], coincidencia: "parcial" } : { file: null, opciones: samples };
+  }
+  const scored = own
+    .map((f) => ({ f, s: ownScore(tokens, f) }))
+    .filter((x) => x.s > 0)
+    .sort((a, b) => b.s - a.s);
+  if (!scored.length) return null;
+  const top = scored.filter((x) => x.s === scored[0].s);
+  if (top.length > 1) return { file: null, opciones: top.map((x) => x.f) };
+  return { file: top[0].f, coincidencia: top[0].s === 1 ? "exacta" : "parcial" };
+}
+
+export type FallbackSample<T> = { kind: "propio"; file: T } | { kind: "ficha"; mediaUrl: string; mediaType: string } | null;
+
+/**
+ * Qué mandar cuando la muestra del PDF no se pudo preparar: primero un archivo propio que
+ * sea una muestra (el que mejor coincide con lo pedido; si ninguno, el primero), y si no
+ * hay, la imagen de muestra de la ficha (el mensaje de la presentación que dice «muestra»;
+ * si ninguno, la primera imagen de la presentación). null = el producto no tiene ninguna. Puro.
+ */
+export function fallbackSample<T extends OwnFile>(
+  product: {
+    files?: T[] | null;
+    presentationMessageMediaUrl?: string | null;
+    presentationMessageMediaType?: string | null;
+    presentationFollowups?: Array<{ message?: string | null; mediaUrl?: string | null; mediaType?: string | null }> | null;
+  },
+  tema: string,
+): FallbackSample<T> {
+  const samples = onDemandFiles(product.files).filter((f) => SAMPLE_LIKE_RE.test(normalizeText(`${f.description ?? ""} ${f.originalName ?? ""}`)));
+  if (samples.length) {
+    const tokens = topicTokens(tema);
+    const best = samples
+      .map((f) => ({ f, s: ownScore(tokens, f) }))
+      .filter((x) => x.s > 0)
+      .sort((a, b) => b.s - a.s)[0]?.f;
+    return { kind: "propio", file: best ?? samples[0] };
+  }
+  const followups = (product.presentationFollowups ?? []).filter((f) => !!f?.mediaUrl?.trim());
+  const tagged = followups.find((f) => SAMPLE_LIKE_RE.test(normalizeText(f.message ?? "")));
+  if (tagged) return { kind: "ficha", mediaUrl: tagged.mediaUrl!.trim(), mediaType: String(tagged.mediaType || "image").toLowerCase() };
+  const main = product.presentationMessageMediaUrl?.trim();
+  if (main) return { kind: "ficha", mediaUrl: main, mediaType: String(product.presentationMessageMediaType || "image").toLowerCase() };
+  const first = followups.find((f) => String(f.mediaType || "image").toLowerCase() === "image");
+  if (first) return { kind: "ficha", mediaUrl: first.mediaUrl!.trim(), mediaType: "image" };
+  return null;
 }
 
 export { driveViewLink, listFolder, isBuilding, getIndex };

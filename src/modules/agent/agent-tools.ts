@@ -57,14 +57,15 @@ import {
   DriveAccessError,
   type DriveEntry,
 } from "../../lib/google-drive";
-import { searchProductDrive, browseProductFolder, pickSample, MATCH_LEVELS, type MatchLevel } from "../drive/drive-search";
+import { searchProductDrive, browseProductFolder, pickSample, pickOwnSample, fallbackSample, onDemandFiles, MATCH_LEVELS, type MatchLevel } from "../drive/drive-search";
 
 /** Valida el parámetro minCoincidencia de obtener_muestra (default parcial). */
 export function matchLevelArg(v: unknown): MatchLevel {
   const s = String(v ?? "").toLowerCase();
   return (MATCH_LEVELS as string[]).includes(s) ? (s as MatchLevel) : "parcial";
 }
-import { drivePurchased, blockedFolderIds, allowedFolderIds } from "../drive/drive-guard";
+import { drivePurchased, blockedFolderIds, allowedFolderIds, documentLocked, type DeliveryDocKind } from "../drive/drive-guard";
+import { prepareDrivePdfSample } from "../drive/drive-pdf-sample";
 import { needsMediaProbe, probeDriveMedia } from "../../lib/drive-media-probe";
 import { fallbackLinkText } from "./delivery";
 import { cleanClipSeconds, isHeavyDriveVideo, requestDriveVideo } from "../drive/drive-video";
@@ -1618,11 +1619,84 @@ function driveProductOf(ctx: TurnContext, p: BotProduct) {
  * entrega (nivel 0, indexadas, o descubiertas en vivo DENTRO del árbol de la entrega:
  * parentId != null) van sin link, salvo las de muestra que el dueño puso en la ficha.
  */
-function driveEntryView(e: DriveEntry, guard: { blocked: Set<string>; allowed: Set<string> } | null) {
+function driveEntryView(e: DriveEntry, guard: { blocked: Set<string>; allowed: Set<string>; doc?: (e: DriveEntry) => DeliveryDocKind | null } | null) {
   if (guard && e.isFolder && !guard.allowed.has(e.id) && (guard.blocked.has(e.id) || e.parentId)) {
     return { ...describeEntry(e, false), nota: "carpeta de la entrega: disponible tras la compra" };
   }
+  // Documento de la entrega a quien no compró: sin link (del PDF sale solo una muestra).
+  const doc = guard?.doc?.(e);
+  if (doc) return { ...describeEntry(e, false), nota: doc === "pdf" ? DOC_PDF_NOTE : DOC_LOCKED_NOTE };
   return describeEntry(e, true);
+}
+
+const DOC_PDF_NOTE =
+  "PDF de la entrega: antes de la compra NO se manda completo ni por link; solo sale una muestra de pocas páginas (obtener_muestra o enviar_archivo_drive la preparan solos)";
+const DOC_LOCKED_NOTE = "documento de la entrega: disponible tras la compra (no se adjunta ni se da su link antes)";
+
+/** Muestra propia del producto (archivo «a pedido» de la ficha) al chat. */
+function pushOwnFile(ctx: TurnContext, f: { url: string; type: string; description?: string | null; originalName?: string | null }): void {
+  ctx.outbox.push({
+    kind: "media",
+    mediaUrl: f.url,
+    mediaKind: mediaKindFor(f.type),
+    caption: f.description || undefined,
+    fileName: f.originalName || undefined,
+  });
+}
+
+type PdfSampleSent = { estado: "muestra"; paginas: number; total: number | null } | { estado: "reemplazo"; con: "archivo del producto" | "imagen de la ficha" } | { estado: "repetida" } | { estado: "nada" };
+
+/**
+ * PDF de la entrega pedido por quien no compró: manda la muestra recortada con marca de
+ * agua. Si no se puede preparar (protegido, muy pesado, una página, Drive no responde) no
+ * se explica nada al cliente: sale una muestra propia del producto o la imagen de muestra
+ * de la ficha.
+ */
+async function pushPdfSample(ctx: TurnContext, product: BotProduct, entry: DriveEntry, tema: string, texto: unknown): Promise<PdfSampleSent> {
+  const sent = Array.isArray(ctx.state.driveAttachedIds) ? ctx.state.driveAttachedIds : [];
+  if (sent.includes(entry.id)) return { estado: "repetida" };
+  const caption = typeof texto === "string" && texto.trim() ? texto.trim().slice(0, 600) : undefined;
+  const sample = await prepareDrivePdfSample(ctx.companyId, entry);
+  if (sample.ok) {
+    markDriveAttached(ctx, entry.id);
+    ctx.outbox.push({ kind: "media", mediaUrl: sample.url, mediaKind: "document", caption, fileName: `Muestra - ${entry.name}` });
+    (ctx.guardEvents ??= []).push(`PDF de la entrega enviado como muestra de ${sample.pages} página(s) con marca de agua (el cliente aún no compró)`);
+    return { estado: "muestra", paginas: sample.pages, total: sample.total };
+  }
+  console.warn(`[drive-pdf] sin muestra de ${entry.id} (company=${ctx.companyId} product=${product.id}): ${sample.motivo}`);
+  const alt = fallbackSample(product as Parameters<typeof fallbackSample>[0], tema);
+  if (!alt) {
+    (ctx.guardEvents ??= []).push(`PDF de la entrega no enviado: el cliente aún no compró y no se pudo preparar la muestra (${sample.motivo})`);
+    return { estado: "nada" };
+  }
+  if (alt.kind === "propio") pushOwnFile(ctx, alt.file as unknown as Parameters<typeof pushOwnFile>[1]);
+  else ctx.outbox.push({ kind: "media", mediaUrl: alt.mediaUrl, mediaKind: mediaKindFor(alt.mediaType), caption });
+  const con = alt.kind === "propio" ? "archivo del producto" : "imagen de la ficha";
+  (ctx.guardEvents ??= []).push(`muestra del PDF no disponible (${sample.motivo}): se envió en su lugar ${con === "archivo del producto" ? "un archivo propio del producto" : "la imagen de muestra de la ficha"}`);
+  return { estado: "reemplazo", con };
+}
+
+/** Respuesta al modelo tras pushPdfSample. */
+function pdfSampleReply(r: PdfSampleSent, entry: DriveEntry) {
+  const archivo = describeEntry(entry, false);
+  if (r.estado === "muestra") {
+    return {
+      ok: true,
+      encontrado: true,
+      enviado: true,
+      esMuestra: true,
+      paginas: r.paginas,
+      archivo,
+      nota: `Se está enviando una MUESTRA de ${r.paginas} página(s) de ese PDF, con marca de agua. NO digas que es el archivo completo ni pegues links: dile en una línea que es un adelanto y que el archivo completo le llega con su compra.`,
+    };
+  }
+  if (r.estado === "reemplazo") {
+    return { ok: true, encontrado: true, enviado: true, esMuestra: true, archivo, nota: `Se envió la muestra del producto (${r.con}). NO expliques problemas técnicos ni pegues links; cierra breve invitando a la compra.` };
+  }
+  if (r.estado === "repetida") {
+    return { ok: true, encontrado: true, enviado: false, archivo, nota: "La muestra de ese PDF YA se le envió a este cliente: no la repitas ni pegues links. El archivo completo le llega con su compra." };
+  }
+  return { ok: true, encontrado: false, enviado: false, archivo, nota: "No hay muestra para enviar de ese archivo. Responde con la ficha, sin prometer muestra, sin explicar motivos técnicos y sin pegar links; el archivo completo llega con la compra." };
 }
 
 
@@ -3321,7 +3395,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "obtener_muestra",
       description:
-        "Vía corta para 'mándame una muestra de X' / 'tienes de X?': devuelve UN solo archivo suelto (nunca una carpeta) de la entrega del producto que coincide con el tema: nombre, tipo, tamaño y link de archivo, más `coincidencia` (exacta | parcial | debil) y `puntaje` (0-1). Si el tema coincide con una carpeta, elige un archivo de dentro. Solo da por encontrado coincidencias exacta o parcial (palabras completas del tema en el nombre o la ruta); si solo hay parecido de letras (ej. 'metallica' ≈ 'medallita') responde encontrado:false con `sugerencias` (carpetas/categorías cercanas del pack) para que ofrezcas lo más parecido en vez de mandar algo que no es. Con `adjuntar=true` además lo envía por el chat como video/imagen/audio/PDF si pesa poco (tope de WhatsApp) y su formato se reproduce en WhatsApp (mp4/3gp, mp3/m4a/aac/ogg, jpg/png; prefiere esos); si no, solo devuelve el link y el motivo. Si no hay nada, lo dice: no inventes.",
+        "Vía corta para 'mándame una muestra de X' / 'tienes de X?': devuelve UN solo archivo suelto (nunca una carpeta) de la entrega del producto que coincide con el tema: nombre, tipo, tamaño y link de archivo, más `coincidencia` (exacta | parcial | debil) y `puntaje` (0-1). Si el tema coincide con una carpeta, elige un archivo de dentro. Solo da por encontrado coincidencias exacta o parcial (palabras completas del tema en el nombre o la ruta); si solo hay parecido de letras (ej. 'metallica' ≈ 'medallita') responde encontrado:false con `sugerencias` (carpetas/categorías cercanas del pack) para que ofrezcas lo más parecido en vez de mandar algo que no es. Con `adjuntar=true` además lo envía por el chat como video/imagen/audio/PDF si pesa poco (tope de WhatsApp) y su formato se reproduce en WhatsApp (mp4/3gp, mp3/m4a/aac/ogg, jpg/png; prefiere esos); si no, solo devuelve el link y el motivo. Si no hay nada, lo dice: no inventes. MUESTRAS PROPIAS: si el producto tiene archivos propios a pedido (muestras subidas a la ficha) y el cliente aún no compró, primero se busca el tema ahí: si uno coincide lo envía (origen 'archivo del producto') y no toca Drive; si varios empatan devuelve `muestrasDelProducto` para que elijas con enviar_multimedia. DOCUMENTOS SIN COMPRA: de un PDF de la entrega sale solo una muestra de pocas páginas con marca de agua (nunca el archivo completo ni su link); Word, Excel, zip y otros documentos no salen antes de la compra.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -3341,7 +3415,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "enviar_archivo_drive",
       description:
-        "Envía por el chat, como adjunto (video, imagen, audio o PDF), UN archivo encontrado con buscar_en_drive u obtener_muestra, en vez de mandar solo el link. Solo archivos pequeños (video/audio hasta 16 MB, imagen 5 MB, PDF 20 MB, límite de WhatsApp) y en formatos que WhatsApp reproduce (video mp4/3gp, audio mp3/m4a/aac/ogg, imagen jpg/png); si no cumple, la tool devuelve el motivo y el link para que lo mandes. Las carpetas no se adjuntan.",
+        "Envía por el chat, como adjunto (video, imagen, audio o PDF), UN archivo encontrado con buscar_en_drive u obtener_muestra, en vez de mandar solo el link. A quien aún no compró, de un PDF de la entrega manda solo una muestra de pocas páginas con marca de agua, y Word, Excel, zip u otros documentos de la entrega no los manda. Solo archivos pequeños (video/audio hasta 16 MB, imagen 5 MB, PDF 20 MB, límite de WhatsApp) y en formatos que WhatsApp reproduce (video mp4/3gp, audio mp3/m4a/aac/ogg, imagen jpg/png); si no cumple, la tool devuelve el motivo y el link para que lo mandes. Las carpetas no se adjuntan.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -4161,7 +4235,7 @@ export async function executeTool(
       if (!query && !folderId) return JSON.stringify({ ok: false, error: "indica busqueda (qué busca el cliente) o carpetaId (carpeta a explorar)" });
       try {
         const purchased = drivePurchased(ctx.state, product);
-        const guard = purchased ? null : { blocked: blockedFolderIds(product), allowed: allowedFolderIds(product) };
+        const guard = purchased ? null : { blocked: blockedFolderIds(product), allowed: allowedFolderIds(product), doc: (e: DriveEntry) => documentLocked(product, e, false) };
         const view = (e: DriveEntry) => driveEntryView(e, guard);
         if (folderId) {
           const r = await browseProductFolder(driveProductOf(ctx, product), folderId, { query, offset, limit: 30 });
@@ -4206,12 +4280,44 @@ export async function executeTool(
     case "obtener_muestra": {
       const product = findProductById(ctx, String(args.productId ?? ""));
       if (!product) return JSON.stringify({ ok: false, error: "producto no encontrado" });
-      if (!deliveryDriveRefs(product.digitalDelivery).length) return JSON.stringify({ ok: false, error: "la entrega de este producto no tiene links de Google Drive" });
       const tema = cleanDriveQuery(String(args.tema ?? "").trim().slice(0, 120));
+      const samplePurchased = drivePurchased(ctx.state, product);
+      // Muestras propias del producto primero: a quien no compró no se le saca la muestra
+      // de la entrega si la ficha ya trae una para ese tema.
+      const ownFiles = samplePurchased ? [] : onDemandFiles(product.files ?? []);
+      const ownView = (f: (typeof ownFiles)[number]) => ({ id: f.id, type: f.type, nombre: f.originalName ?? null, description: f.description || null });
+      const own = ownFiles.length ? pickOwnSample(ownFiles, tema) : null;
+      if (own?.file) {
+        pushOwnFile(ctx, own.file);
+        return JSON.stringify({
+          ok: true,
+          encontrado: true,
+          origen: "archivo del producto",
+          archivo: ownView(own.file),
+          enviado: true,
+          nota: "Ya envié la muestra del producto al cliente. NO describas su contenido ni busques en Drive para esto; cierra breve.",
+        });
+      }
+      if (own && !own.file) {
+        return JSON.stringify({
+          ok: true,
+          encontrado: false,
+          muestrasDelProducto: own.opciones.map(ownView),
+          nota: "El producto tiene varias muestras propias y el pedido no deja claro cuál. Elige la que corresponde leyendo su description (p. ej. el grado o el tema que pidió el cliente) y envíala con enviar_multimedia fileIds=[id]. Si no sabes cuál, pregúntale al cliente. No busques en Drive para esto.",
+        });
+      }
+      if (!deliveryDriveRefs(product.digitalDelivery).length) {
+        return JSON.stringify(
+          ownFiles.length
+            ? { ok: true, encontrado: false, muestrasDelProducto: ownFiles.map(ownView), nota: "No hay una muestra propia de ese tema. Si alguna de estas sirve, envíala con enviar_multimedia fileIds=[id]; si no, responde con la ficha." }
+            : { ok: false, error: "la entrega de este producto no tiene links de Google Drive" },
+        );
+      }
       if (!tema) return JSON.stringify({ ok: false, error: "indica el tema" });
       try {
         const minCoincidencia = matchLevelArg(args.minCoincidencia);
-        const pick = await pickSample(driveProductOf(ctx, product), tema, { minCoincidencia });
+        // Sin compra: Word, Excel, zip y demás documentos de la entrega no salen como muestra.
+        const pick = await pickSample(driveProductOf(ctx, product), tema, { minCoincidencia, skip: (e) => documentLocked(product, e, samplePurchased) === "otro" });
         if (!pick.file) {
           return JSON.stringify({
             ok: true,
@@ -4226,8 +4332,16 @@ export async function executeTool(
           });
         }
         ctx.driveHitsThisTurn = (ctx.driveHitsThisTurn ?? 0) + 1;
-        const purchased = drivePurchased(ctx.state, product);
+        const purchased = samplePurchased;
         const guard = purchased ? null : { blocked: blockedFolderIds(product), allowed: allowedFolderIds(product) };
+        // PDF de la entrega a quien no compró: sale solo la muestra recortada, nunca el link.
+        if (documentLocked(product, pick.file, purchased) === "pdf") {
+          if (args.adjuntar !== true) {
+            return JSON.stringify({ ok: true, encontrado: true, coincidencia: pick.coincidencia, puntaje: pick.puntaje, archivo: describeEntry(pick.file, false), enviado: false, nota: `${DOC_PDF_NOTE}. Llama de nuevo con adjuntar=true para mandarla.` });
+          }
+          const r = await pushPdfSample(ctx, product, pick.file, tema, args.texto);
+          return JSON.stringify({ ...pdfSampleReply(r, pick.file), coincidencia: pick.coincidencia, puntaje: pick.puntaje });
+        }
         const archivo = describeEntry(pick.file, true);
         const carpeta = pick.folder ? driveEntryView(pick.folder, guard) : undefined;
         let enviado = false;
@@ -4307,6 +4421,13 @@ export async function executeTool(
           const allowed = purchased || !blockedFolderIds(product).has(entry.id);
           return JSON.stringify({ ok: false, error: "es una carpeta: no se adjunta", link: allowed ? driveViewLink(entry) : null, nota: allowed ? "compártela por link si corresponde" : "carpeta de la entrega: disponible tras la compra (lo decide el sistema)" });
         }
+        // Documento de la entrega a quien no compró: del PDF sale la muestra; el resto no sale.
+        const locked = documentLocked(product, entry, drivePurchased(ctx.state, product));
+        if (locked === "otro") {
+          (ctx.guardEvents ??= []).push("documento de la entrega no enviado: el cliente aún no compró");
+          return JSON.stringify({ ok: false, error: DOC_LOCKED_NOTE, archivo: describeEntry(entry, false), nota: "No lo mandes ni pegues su link. Responde con la ficha; el archivo le llega con su compra." });
+        }
+        if (locked === "pdf") return JSON.stringify(pdfSampleReply(await pushPdfSample(ctx, product, entry, entry.name, args.texto), entry));
         const check = await driveAttachDecision(ctx, entry);
         if ("repetido" in check) {
           pushDriveLinkInstead(ctx, entry);

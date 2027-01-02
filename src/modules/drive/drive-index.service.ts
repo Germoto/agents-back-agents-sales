@@ -113,6 +113,11 @@ export function allIndexes(): ProductDriveIndex[] {
   return Array.from(indexes.values());
 }
 
+/** Solo para tests: deja un índice armado a mano. */
+export function _setDriveIndex(idx: ProductDriveIndex): void {
+  indexes.set(idx.productId, idx);
+}
+
 /** Solo para tests. */
 export function _resetDriveIndexes(): void {
   indexes.clear();

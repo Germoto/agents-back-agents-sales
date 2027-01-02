@@ -69,7 +69,7 @@ import {
 import { createReviewReceipt, paymentPickFor, parseAmountNumber, tryApprovePayment, approveExternalPayment, muteCustomerToHuman, driveVideoInstead, autoSaleNotice, shouldDropFinalTextAfterPayment, shouldDropFinalTextAfterVoice, shippingOf, creditOrderPayment, voiceToolAvailable, type TurnContext } from "./agent-tools";
 import { orderDueFor } from "../orders/order-money";
 import { recordSaleForMeta } from "../meta-capi/meta-sales.service";
-import { blockedFolderIdsFor, stripBlockedFolderLinks, drivePurchased } from "../drive/drive-guard";
+import { blockedFolderIdsFor, stripBlockedFolderLinks, drivePurchased, driveDocIdsIn, lockedDocumentIdsFor, stripLockedDocumentLinks } from "../drive/drive-guard";
 import { driveFileIdsIn, stripDriveFileLinks, pickSiblingVideo } from "../drive/drive-link-guard";
 import { getIndex } from "../drive/drive-index.service";
 import { isHeavyDriveVideo } from "../drive/drive-video";
@@ -2609,15 +2609,20 @@ async function applyDriveVideoLinkGuard(ctx: TurnContext, finalText: string): Pr
  */
 async function applyDriveFolderGuard(ctx: TurnContext, finalText: string): Promise<string> {
   const candidates = [finalText, ...ctx.outbox.map((m) => m.text ?? m.caption ?? ""), ...(ctx.outboxAfter ?? []).map((m) => m.text ?? m.caption ?? "")];
-  if (!candidates.some((t) => t && t.includes("drive.google.com"))) return finalText;
+  if (!candidates.some((t) => t && t.includes("google.com"))) return finalText;
   const blocked = blockedFolderIdsFor(ctx.config.products, ctx.state);
-  if (!blocked.size) return finalText;
+  // Links de DOCUMENTOS de la entrega (PDF, Word, zip…) de productos que el cliente no compró.
+  const lockedDocs = lockedDocumentIdsFor(ctx.config.products, ctx.state, [...new Set(candidates.flatMap((t) => driveDocIdsIn(t)))]);
+  if (!blocked.size && !lockedDocs.size) return finalText;
   let removed = 0;
+  let removedDocs = 0;
   const clean = (t: string | undefined) => {
     if (!t) return t;
     const r = stripBlockedFolderLinks(t, blocked);
     removed += r.removed;
-    return r.text;
+    const d = stripLockedDocumentLinks(r.text, lockedDocs);
+    removedDocs += d.removed;
+    return d.text;
   };
   const text = clean(finalText) ?? "";
   for (const list of [ctx.outbox, ctx.outboxAfter ?? []]) {
@@ -2637,6 +2642,18 @@ async function applyDriveFolderGuard(ctx: TurnContext, finalText: string): Promi
       role: "SYSTEM",
       message: `🔒 Se retiró ${removed === 1 ? "un link de carpeta" : `${removed} links de carpetas`} de la entrega de Drive: el cliente aún no compró.`,
       rawPayload: { source: "drive-guard", removed },
+    }).catch(() => undefined);
+  }
+  if (removedDocs) {
+    console.warn(`[drive-guard] ${removedDocs} link(s) de documento retirado(s) (cliente sin compra) convo=${ctx.conversationId}`);
+    (ctx.guardEvents ??= []).push(`${removedDocs === 1 ? "link de documento" : `${removedDocs} links de documentos`} de la entrega retirado(s): el cliente aún no compró`);
+    await recordMessage({
+      companyId: ctx.companyId,
+      customerId: ctx.customerId,
+      conversationId: ctx.conversationId,
+      role: "SYSTEM",
+      message: `🔒 Se retiró ${removedDocs === 1 ? "un link de documento" : `${removedDocs} links de documentos`} de la entrega de Drive: el cliente aún no compró.`,
+      rawPayload: { source: "drive-guard", removedDocs },
     }).catch(() => undefined);
   }
   return text;

@@ -14,7 +14,7 @@ import { buildHistory, saveState, resetConversation, type ConversationState } fr
 import { runFlowTurn, trailingUserText, getCustomerFlowVars, type FlowIO, type FlowTraceEntry, type FlowTurnResult } from "../flows/flow-engine";
 import { shouldDropFinalTextAfterPayment, shouldDropFinalTextAfterVoice, type TurnContext, type OutboxMessage } from "./agent-tools";
 import { pollRecordText } from "./delivery";
-import { blockedFolderIdsFor, stripBlockedFolderLinks } from "../drive/drive-guard";
+import { blockedFolderIdsFor, stripBlockedFolderLinks, driveDocIdsIn, lockedDocumentIdsFor, stripLockedDocumentLinks } from "../drive/drive-guard";
 import { summarizeCart } from "./cart.service";
 import { resolveReminderSequence, applySpintax, type ReminderType } from "./reminder-templates";
 import { resolveAdCatalog, adCatalogEntryFor } from "../ad-catalog/ad-catalog.service";
@@ -267,13 +267,17 @@ export async function simulateTurn(
   finalText = applySpintax(finalText);
   // Guarda de sistema (igual que en producción): sin links de carpetas de la entrega a quien no compró.
   const blockedFolders = blockedFolderIdsFor(config.products, ctx.state);
+  // Y sin links de documentos de la entrega (PDF, Word, zip…).
+  const simTexts = [finalText, ...ctx.outbox.map((m) => m.text ?? m.caption ?? ""), ...(ctx.outboxAfter ?? []).map((m) => m.text ?? m.caption ?? "")];
+  const lockedDocs = lockedDocumentIdsFor(config.products, ctx.state, [...new Set(simTexts.flatMap((t) => driveDocIdsIn(t)))]);
   let driveLinksRemoved = 0;
-  if (blockedFolders.size) {
+  if (blockedFolders.size || lockedDocs.size) {
     const strip = (t: string | undefined) => {
       if (!t) return t;
       const r = stripBlockedFolderLinks(t, blockedFolders);
-      driveLinksRemoved += r.removed;
-      return r.text;
+      const d = stripLockedDocumentLinks(r.text, lockedDocs);
+      driveLinksRemoved += r.removed + d.removed;
+      return d.text;
     };
     finalText = strip(finalText) ?? "";
     for (const list of [ctx.outbox, ctx.outboxAfter ?? []]) {
@@ -324,7 +328,7 @@ export async function simulateTurn(
   // los efectos reales pero deja constancia de lo que ocurriría en producción.
   const baseNotices = [...ctx.adminNotices, ...(ctx.systemNotes ?? [])];
   const notices = driveLinksRemoved
-    ? [...baseNotices, `🔒 Se retiró ${driveLinksRemoved === 1 ? "un link de carpeta" : `${driveLinksRemoved} links de carpetas`} de la entrega de Drive: el cliente aún no compró.`]
+    ? [...baseNotices, `🔒 Se retiró ${driveLinksRemoved === 1 ? "un link" : `${driveLinksRemoved} links`} de la entrega de Drive: el cliente aún no compró.`]
     : baseNotices;
   return { replies, reminders, notices, ...(hybridTrace ? { trace: hybridTrace } : {}) };
 }
