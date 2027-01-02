@@ -29,6 +29,11 @@ import { voiceToolAvailable } from "./agent-tools";
 import { claimsEmailSent, emailPendingRetryNote } from "./chat-receipt";
 import {
   deniesHavingIt,
+  claimsSearched,
+  refusesSample,
+  asksForSample,
+  stripSearchClaims,
+  sampleRetryNote,
   driveDenialRetryNote,
   DRIVE_REQUEST_PARAMS,
   DRIVE_REQUEST_SYSTEM,
@@ -1243,6 +1248,8 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
   let forceVoiceNext = false;
   let driveDenialRetried = false;
   let emailClaimRetried = false;
+  let sampleGuardRetried = false;
+  let forceSampleNext = false;
 
   // El historial debe terminar en el cliente (ver TRAILING_ASSISTANT_NOTE). Va al final,
   // después de las notas de sistema, para que sea el último mensaje de la petición.
@@ -1311,9 +1318,12 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
               ? { type: "function", function: { name: "entregar_por_correo" } }
               : forceVoiceNext
                 ? { type: "function", function: { name: "enviar_nota_de_voz" } }
-                : "auto",
+                : forceSampleNext
+                  ? { type: "function", function: { name: "obtener_muestra" } }
+                  : "auto",
     });
     forceVoiceNext = false;
+    forceSampleNext = false;
 
     if (res.toolCalls.length) {
       messages.push({ role: "assistant", content: res.content, tool_calls: res.toolCalls });
@@ -1416,6 +1426,36 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
         messages.push({ role: "assistant", content: final });
         messages.push({ role: "user", content: driveDenialRetryNote(query, result ?? "(revisa los resultados de tu búsqueda de este turno)", systemHits > 0) });
         continue;
+      }
+    }
+    // Guardia de muestras (siempre activa, sin IA): el modelo dice que buscó, o se niega a
+    // mandar una muestra, sin haber llamado a ninguna herramienta en el turno. Ese texto no
+    // sale: si el cliente pidió una muestra se le obliga a llamar obtener_muestra (el sistema
+    // decide si sale la muestra propia, el PDF recortado o nada) y responde de nuevo. Si
+    // tras el reintento sigue diciendo que buscó sin haber buscado, esa frase se quita.
+    if (final && !(ctx.turnLog ?? []).some((t) => !t.sistema)) {
+      const canSample = toolNames.has("obtener_muestra");
+      const refused = canSample && refusesSample(final);
+      if (claimsSearched(final) || refused) {
+        if (!sampleGuardRetried) {
+          sampleGuardRetried = true;
+          forceSampleNext = canSample && (refused || asksForSample(trailingUserText(history)));
+          (ctx.guardEvents ??= []).push(
+            refused
+              ? "negó una muestra sin pedirla al sistema: la respuesta no salió y se le exigió llamar a obtener_muestra"
+              : "dijo que buscó sin usar ninguna herramienta: la respuesta no salió y se le exigió buscar",
+          );
+          console.warn(`[agent] «busqué»/negativa de muestra sin herramienta (reintento) convo=${ctx.conversationId}: ${final.slice(0, 160)}`);
+          messages.push({ role: "assistant", content: final });
+          messages.push({ role: "user", content: sampleRetryNote(forceSampleNext) });
+          continue;
+        }
+        const cleaned = stripSearchClaims(final);
+        if (cleaned.removed) {
+          (ctx.guardEvents ??= []).push("insistió en que buscó sin usar ninguna herramienta: se quitó esa frase");
+          console.warn(`[agent] «busqué» sin herramienta tras el reintento: frase retirada convo=${ctx.conversationId}`);
+          final = cleaned.text;
+        }
       }
     }
     // Guardia del correo: entregar_por_correo respondió «pendiente de pago» (no salió ningún

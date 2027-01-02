@@ -208,6 +208,28 @@ const pagesOf = async (bytes) => (await PDFDocument.load(bytes)).getPageCount();
   out = await run("enviar_archivo_drive", { productId: "mate", fileId: mp3.id }, ctx);
   t("mp3 sin compra: se adjunta como hoy", [out.enviado, ctx.outbox[0].mediaKind, ctx.outbox[0].mediaUrl], [true, "audio", D.driveDownloadUrl(mp3.id)]);
 
+  // ---------- 10. «Busqué» sin buscar y negativa de muestra (simulación de Caligrafía, 2-ene-2027)
+  const L = require(base + "modules/drive/drive-link-guard.js");
+  const caso1 = "Eso que pides, el cuadernillo de 4to grado, no lo puedo mandar antes del pago. Lo que sí trae el pack es de 1ero a 6to.";
+  const caso2 = "Busqué la muestra de 4to grado en el pack pero no tengo una muestra suelta de ese nivel que pueda mandarte ahora. Lo que sí te puedo pasar son las dos muestras de zurdos.\n\n¿lo llevas? te llega el pack completo por drive al instante.";
+  t("caso real 1: negativa de muestra", [L.refusesSample(caso1), L.claimsSearched(caso1)], [true, false]);
+  t("caso real 2: dice que buscó", L.claimsSearched(caso2), true);
+  t("sin tilde", L.claimsSearched("ya busque y no aparece"), true);
+  t("«he buscado»", L.claimsSearched("he buscado en todo el pack"), true);
+  t("«revisé el pack»", L.claimsSearched("revise el pack y no esta"), true);
+  t("«que te busque» no es afirmar que buscó", L.claimsSearched("dime cual quieres que te busque"), false);
+  t("«quieres que busque» tampoco", L.claimsSearched("si quieres que busque otro me dices"), false);
+  t("texto normal", [L.claimsSearched("te paso el yape?"), L.refusesSample("te paso el yape?")], [false, false]);
+  t("«no tengo muestra»", L.refusesSample("no tengo muestra de ese nivel"), true);
+  t("«no se puede enviar sin pagar»", L.refusesSample("eso no se puede enviar sin pagar primero"), true);
+  t("«no hay problema» no es negativa", L.refusesSample("no hay problema, te espero"), false);
+  t("«no puedo bajar más el precio» no es negativa de muestra", L.refusesSample("ya no puedo bajar mas, es lo minimo"), false);
+  t("el cliente pidió muestra", [L.asksForSample("ok pero pasame una muestra de 4to"), L.asksForSample("y de 4to grado? mandame el cuadernillo"), L.asksForSample("cuanto cuesta")], [true, false, false]);
+  t("quita solo la frase del «busqué»", L.stripSearchClaims(caso2), { text: "Lo que sí te puedo pasar son las dos muestras de zurdos.\n\n¿lo llevas? te llega el pack completo por drive al instante.", removed: 1 });
+  t("si todo era el «busqué», queda vacío", L.stripSearchClaims("busque y no hay").text, "");
+  t("sin «busqué» no toca nada", L.stripSearchClaims(caso1), { text: caso1, removed: 0 });
+  t("la nota exige la herramienta", [/obtener_muestra con adjuntar=true/.test(L.sampleRetryNote(true)), /NO se envió/.test(L.sampleRetryNote(false))], [true, true]);
+
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log(`muestras sin regalar: ${ok} ok, ${bad} fallas`);
   process.exit(bad ? 1 : 0);

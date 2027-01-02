@@ -133,6 +133,69 @@ export function pickPromisedFile<T extends { id: string; name: string }>(hits: T
 
 export const DRIVE_SEARCH_TOOLS = ["buscar_en_drive", "obtener_muestra", "enviar_archivo_drive"];
 
+// ---------------------------------------------------------------------------
+// «Busqué» sin buscar y negativa de muestra por cuenta propia (2-ene-2027)
+// ---------------------------------------------------------------------------
+
+// Primera persona: «busqué», «ya busque», «he buscado», «revisé en el pack». No cuenta
+// «dime cuál quieres que te busque».
+const SEARCH_CLAIM_RE =
+  /(?<!\bque\s)(?<!\bque\s(?:te|lo|la|le|se|les)\s)\b(?:busqu[eé]|he\s+buscado|hemos\s+buscado|estuve\s+buscando|acabo\s+de\s+buscar|revis[eé]\s+(?:en\s+)?(?:el|la|los|las|tu|mi)\s+(?:pack|carpetas?|drive|archivos?|contenido|entrega))(?![a-záéíóúñ])/i;
+
+/** ¿El texto le dice al cliente que el agente buscó? */
+export function claimsSearched(text: string | null | undefined): boolean {
+  return !!text && SEARCH_CLAIM_RE.test(text);
+}
+
+const SAMPLE_REFUSAL_RE =
+  /\bno\s+(?:(?:te|se|lo|la|los|las|le)\s+)*(?:puedo|podemos|podr[ií]a|se\s+puede)\s+(?:mandar|enviar|pasar|compartir|adjuntar|mostrar)[^.\n]{0,80}(?:antes\s+del?\s+(?:pago|pagar|la\s+compra|comprar|yapear)|sin\s+(?:el\s+|tu\s+)?pag|hasta\s+que\s+pag|hasta\s+(?:el|tu)\s+pago)|\bno\s+(?:tengo|hay|tenemos|cuento\s+con|contamos\s+con)\s+(?:una?\s+|ninguna\s+|m[aá]s\s+)?muestras?(?![a-záéíóúñ])/i;
+
+/** ¿El texto se niega a mandar una muestra o dice que no hay muestra? */
+export function refusesSample(text: string | null | undefined): boolean {
+  return !!text && SAMPLE_REFUSAL_RE.test(text);
+}
+
+const SAMPLE_ASK_RE = /\b(?:muestras?|muestrita|demos?|ejemplos?|adelanto|preview)(?![a-záéíóúñ])/i;
+
+/** ¿El cliente pidió una muestra en su mensaje? */
+export function asksForSample(text: string | null | undefined): boolean {
+  return !!text && SAMPLE_ASK_RE.test(text);
+}
+
+/** Quita las oraciones donde el agente dice que buscó. Puede devolver texto vacío. */
+export function stripSearchClaims(text: string): { text: string; removed: number } {
+  if (!claimsSearched(text)) return { text, removed: 0 };
+  let removed = 0;
+  const out = text
+    .split("\n")
+    .map((line) =>
+      line
+        .split(/(?<=[.!?…])\s+/)
+        .filter((sentence) => {
+          if (!claimsSearched(sentence)) return true;
+          removed++;
+          return false;
+        })
+        .join(" "),
+    )
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return { text: out, removed };
+}
+
+/** Nota para el reintento: dijo que buscó o negó una muestra sin usar ninguna herramienta. */
+export function sampleRetryNote(forced: boolean): string {
+  return (
+    "[SISTEMA · no visible para el cliente] Tu respuesta anterior NO se envió: decías que buscaste, o te negabas a mandar una muestra, " +
+    "sin haber llamado a ninguna herramienta en este turno. Tú no decides si una muestra se puede mandar: lo decide el sistema. " +
+    (forced
+      ? "Llama ahora a obtener_muestra con adjuntar=true y el tema exacto que pidió el cliente (p. ej. el grado, el nivel o el nombre). "
+      : "Si el cliente pide una muestra o un archivo, llama a obtener_muestra con adjuntar=true; si pregunta por contenido, a buscar_en_drive. ") +
+    "Luego responde según lo que devuelva la herramienta. Nunca digas que buscaste, que no hay o que no se puede sin haberla llamado."
+  );
+}
+
 /** Nota para el reintento: el modelo negó tener algo y la búsqueda del sistema sí trajo resultados. */
 export function driveDenialRetryNote(query: string, toolResult: string, searchedBySystem: boolean): string {
   return (
