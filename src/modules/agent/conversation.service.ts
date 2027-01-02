@@ -129,6 +129,8 @@ export interface ConversationState {
   /** Mercado Pago: preference del último link de pago enviado y su monto (para el webhook). */
   mpPreferenceId?: string | null;
   mpAmount?: number | null;
+  /** Muestras que ya salieron en este chat (propias, de Drive o recortes). */
+  samplesSent?: number;
   /** Archivos de Drive ya adjuntados a este cliente (un adjunto repetido sale como link). */
   driveAttachedIds?: string[];
   /** Mercado Pago: cuándo recibió el cliente el último link de pago (el agente lo ve en su contexto). */

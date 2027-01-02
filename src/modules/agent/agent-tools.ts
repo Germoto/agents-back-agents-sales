@@ -1635,6 +1635,7 @@ const DOC_LOCKED_NOTE = "documento de la entrega: disponible tras la compra (no 
 
 /** Muestra propia del producto (archivo «a pedido» de la ficha) al chat. */
 function pushOwnFile(ctx: TurnContext, f: { url: string; type: string; description?: string | null; originalName?: string | null }): void {
+  noteSampleSent(ctx);
   ctx.outbox.push({
     kind: "media",
     mediaUrl: f.url,
@@ -3005,13 +3006,20 @@ async function driveAttachDecision(
   return check;
 }
 
+/** Lleva la cuenta de las muestras que salieron en este chat. */
+function noteSampleSent(ctx: TurnContext): void {
+  ctx.state.samplesSent = (Number(ctx.state.samplesSent) || 0) + 1;
+}
+
 function markDriveAttached(ctx: TurnContext, fileId: string): void {
+  noteSampleSent(ctx);
   const sent = Array.isArray(ctx.state.driveAttachedIds) ? ctx.state.driveAttachedIds : [];
   ctx.state.driveAttachedIds = [...sent.filter((id) => id !== fileId), fileId].slice(-DRIVE_ATTACHED_MAX);
 }
 
 /** Adjunto repetido: el sistema manda el link del archivo en vez de volver a adjuntarlo. */
 function pushDriveLinkInstead(ctx: TurnContext, entry: DriveEntry): void {
+  noteSampleSent(ctx);
   ctx.outbox.push({ kind: "text", text: fallbackLinkText(driveViewLink(entry)) });
 }
 
@@ -4160,6 +4168,8 @@ export async function executeTool(
           }
         }
         for (const f of files.slice(0, MAX_FILES_PER_SEND)) {
+          // Un archivo «a pedido» que sale por el chat cuenta como muestra enviada.
+          if (f.showInPresentation === false) noteSampleSent(ctx);
           ctx.outbox.push({
             kind: "media",
             mediaUrl: f.url,

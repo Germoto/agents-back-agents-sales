@@ -29,11 +29,10 @@ import { voiceToolAvailable } from "./agent-tools";
 import { claimsEmailSent, emailPendingRetryNote } from "./chat-receipt";
 import {
   deniesHavingIt,
-  claimsSearched,
-  refusesSample,
-  asksForSample,
+  sampleGuardDecision,
   stripSearchClaims,
   sampleRetryNote,
+  sampleAlreadySent,
   driveDenialRetryNote,
   DRIVE_REQUEST_PARAMS,
   DRIVE_REQUEST_SYSTEM,
@@ -1433,15 +1432,25 @@ async function runAgentTurnCore(ctx: TurnContext, history: ChatMessage[]): Promi
     // sale: si el cliente pidió una muestra se le obliga a llamar obtener_muestra (el sistema
     // decide si sale la muestra propia, el PDF recortado o nada) y responde de nuevo. Si
     // tras el reintento sigue diciendo que buscó sin haber buscado, esa frase se quita.
-    if (final && !(ctx.turnLog ?? []).some((t) => !t.sistema)) {
-      const canSample = toolNames.has("obtener_muestra");
-      const refused = canSample && refusesSample(final);
-      if (claimsSearched(final) || refused) {
+    // Solo se fuerza si en el chat aún no salió ninguna muestra: con muestras ya enviadas la
+    // negativa puede ser el tope que el negocio puso en su prompt y se respeta.
+    {
+      const decision = sampleGuardDecision({
+        final,
+        usedTool: (ctx.turnLog ?? []).some((t) => !t.sistema),
+        toolAvailable: toolNames.has("obtener_muestra"),
+        sampled: sampleAlreadySent(
+          ctx.state,
+          history.filter((m) => m.role === "assistant").map((m) => (typeof m.content === "string" ? m.content : "")),
+        ),
+        customerText: trailingUserText(history),
+      });
+      if (decision.discard) {
         if (!sampleGuardRetried) {
           sampleGuardRetried = true;
-          forceSampleNext = canSample && (refused || asksForSample(trailingUserText(history)));
+          forceSampleNext = decision.force;
           (ctx.guardEvents ??= []).push(
-            refused
+            decision.motivo === "negativa"
               ? "negó una muestra sin pedirla al sistema: la respuesta no salió y se le exigió llamar a obtener_muestra"
               : "dijo que buscó sin usar ninguna herramienta: la respuesta no salió y se le exigió buscar",
           );

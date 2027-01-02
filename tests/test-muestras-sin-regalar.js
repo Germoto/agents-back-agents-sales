@@ -230,6 +230,29 @@ const pagesOf = async (bytes) => (await PDFDocument.load(bytes)).getPageCount();
   t("sin «busqué» no toca nada", L.stripSearchClaims(caso1), { text: caso1, removed: 0 });
   t("la nota exige la herramienta", [/obtener_muestra con adjuntar=true/.test(L.sampleRetryNote(true)), /NO se envió/.test(L.sampleRetryNote(false))], [true, true]);
 
+  // ---------- 11. Tope de muestras del negocio: con muestras ya enviadas no se fuerza
+  t("chat sin muestras", L.sampleAlreadySent({}, ["hola, te cuento..", null]), false);
+  t("el sistema ya contó una muestra", L.sampleAlreadySent({ samplesSent: 1 }, []), true);
+  t("hay un adjunto de Drive anterior", L.sampleAlreadySent({ driveAttachedIds: ["x"] }, []), true);
+  t("el agente ya pegó un link de archivo", L.sampleAlreadySent({}, ["mira este https://drive.google.com/file/d/1UyiIEzBu-PCtxOdGcJ4Xctre4To-KJuU/view"]), true);
+  t("un link de carpeta no es una muestra", L.sampleAlreadySent({}, ["https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUv"]), false);
+  const D0 = { usedTool: false, toolAvailable: true, sampled: false, customerText: "pasame una muestra de 4to" };
+  t("negativa sin muestras en el chat: no sale y se fuerza la herramienta", L.sampleGuardDecision({ ...D0, final: caso1, customerText: "mandame el cuadernillo" }), { discard: true, force: true, motivo: "negativa" });
+  const tope = "ya te pase dos videos amigo, no te puedo mandar mas antes del pago.. todo lo demas te llega apenas confirmes, lo quieres ya?";
+  t("caso del tope (Pack Digital, 2 videos): ya hubo muestras, la negativa se respeta", L.sampleGuardDecision({ ...D0, final: tope, sampled: true, customerText: "pasame otra muestra" }), { discard: false });
+  t("misma negativa sin ninguna muestra enviada: se fuerza", L.sampleGuardDecision({ ...D0, final: tope }), { discard: true, force: true, motivo: "negativa" });
+  t("«busqué» con muestras ya enviadas: no sale, pero no se fuerza la herramienta", L.sampleGuardDecision({ ...D0, final: caso2, sampled: true }), { discard: true, force: false, motivo: "busque" });
+  t("«busqué» sin muestras y el cliente pidió muestra: se fuerza", L.sampleGuardDecision({ ...D0, final: "busque y no aparece" }), { discard: true, force: true, motivo: "busque" });
+  t("«busqué» y el cliente no pidió muestra: no sale, sin forzar", L.sampleGuardDecision({ ...D0, final: "busque y no aparece", customerText: "trae salsa?" }), { discard: true, force: false, motivo: "busque" });
+  t("si usó una herramienta en el turno, la guardia no actúa", L.sampleGuardDecision({ ...D0, final: caso2, usedTool: true }), { discard: false });
+  t("negocio sin obtener_muestra: la negativa sale", L.sampleGuardDecision({ ...D0, final: caso1, toolAvailable: false }), { discard: false });
+  t("respuesta normal", L.sampleGuardDecision({ ...D0, final: "dale.. te paso el yape?" }), { discard: false });
+  t("la nota sin forzar deja aplicar el tope del negocio", /ya se llegó a ese tope/.test(L.sampleRetryNote(false)), true);
+  // El sistema cuenta las muestras que salen.
+  ctx = ctxOf(mate);
+  await run("obtener_muestra", { productId: "mate", tema: "muestra de 3er grado", adjuntar: true }, ctx);
+  t("una muestra propia enviada queda contada en el chat", [ctx.state.samplesSent, L.sampleAlreadySent(ctx.state, [])], [1, true]);
+
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log(`muestras sin regalar: ${ok} ok, ${bad} fallas`);
   process.exit(bad ? 1 : 0);

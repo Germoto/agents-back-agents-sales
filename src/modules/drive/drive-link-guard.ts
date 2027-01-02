@@ -162,6 +162,37 @@ export function asksForSample(text: string | null | undefined): boolean {
   return !!text && SAMPLE_ASK_RE.test(text);
 }
 
+/**
+ * ¿En este chat ya salió alguna muestra? Cuenta las que registró el sistema, los adjuntos
+ * de Drive y los links de archivo que el agente pegó en mensajes anteriores. Con una
+ * muestra ya enviada, una negativa puede ser un tope del negocio escrito en su prompt
+ * («máximo 2 muestras por chat»): el sistema no conoce ese número y no la fuerza. Puro.
+ */
+export function sampleAlreadySent(state: { samplesSent?: number; driveAttachedIds?: string[] } | null | undefined, botTexts: Array<string | null | undefined>): boolean {
+  if ((state?.samplesSent ?? 0) > 0) return true;
+  if (Array.isArray(state?.driveAttachedIds) && state.driveAttachedIds.length > 0) return true;
+  return botTexts.some((t) => driveFileIdsIn(t).length > 0);
+}
+
+export type SampleGuardDecision = { discard: false } | { discard: true; force: boolean; motivo: "negativa" | "busque" };
+
+/**
+ * Qué hace la guardia con una respuesta en la que el modelo no usó herramientas:
+ * - dice que buscó: no sale (siempre);
+ * - niega una muestra y en el chat aún no salió ninguna: no sale y se fuerza obtener_muestra;
+ * - niega una muestra y ya salieron muestras: se respeta (tope del negocio).
+ * Solo se fuerza la herramienta si está disponible, no salió ninguna muestra y el cliente
+ * la pidió o el texto era una negativa. Puro.
+ */
+export function sampleGuardDecision(input: { final: string; usedTool: boolean; toolAvailable: boolean; sampled: boolean; customerText: string }): SampleGuardDecision {
+  if (!input.final || input.usedTool) return { discard: false };
+  const canForce = input.toolAvailable && !input.sampled;
+  const refused = canForce && refusesSample(input.final);
+  const claimed = claimsSearched(input.final);
+  if (!refused && !claimed) return { discard: false };
+  return { discard: true, force: canForce && (refused || asksForSample(input.customerText)), motivo: refused ? "negativa" : "busque" };
+}
+
 /** Quita las oraciones donde el agente dice que buscó. Puede devolver texto vacío. */
 export function stripSearchClaims(text: string): { text: string; removed: number } {
   if (!claimsSearched(text)) return { text, removed: 0 };
@@ -191,7 +222,7 @@ export function sampleRetryNote(forced: boolean): string {
     "sin haber llamado a ninguna herramienta en este turno. Tú no decides si una muestra se puede mandar: lo decide el sistema. " +
     (forced
       ? "Llama ahora a obtener_muestra con adjuntar=true y el tema exacto que pidió el cliente (p. ej. el grado, el nivel o el nombre). "
-      : "Si el cliente pide una muestra o un archivo, llama a obtener_muestra con adjuntar=true; si pregunta por contenido, a buscar_en_drive. ") +
+      : "Si el cliente pide una muestra o un archivo y las reglas del negocio lo permiten, llama a obtener_muestra con adjuntar=true; si pregunta por contenido, a buscar_en_drive. Si una regla del negocio limita las muestras y en este chat ya se llegó a ese tope, aplícala sin decir que buscaste. ") +
     "Luego responde según lo que devuelva la herramienta. Nunca digas que buscaste, que no hay o que no se puede sin haberla llamado."
   );
 }
